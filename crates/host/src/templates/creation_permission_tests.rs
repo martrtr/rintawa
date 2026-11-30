@@ -129,8 +129,8 @@ secret-read = ["connector.credentials.*"]
         "name": "Create World",
         "components": [
             {"slot": "alpha", "artifact": digest, "enabled": true},
-            {"slot": "beta", "artifact": digest, "enabled": true},
-            {"slot": "gamma", "artifact": digest, "enabled": false}
+            {"slot": "beta", "artifact": digest, "enabled": true, "defaultSlot": false},
+            {"slot": "gamma", "artifact": digest, "enabled": false, "defaultSlot": false}
         ],
         "composition": {"requestedGrants": [
             {"slot": "alpha", "componentId": "backend", "permission": "http-request"},

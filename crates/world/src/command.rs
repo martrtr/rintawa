@@ -13,6 +13,8 @@ use crate::{SchemaRegistry, WorldResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorldCommandOrigin {
+    /// A trusted local Host administrator submitted this owner command.
+    Administrative,
     /// A Host-approved active System submitted this command.
     System,
     /// A trusted Host ingress authenticated this outside principal.
@@ -29,6 +31,16 @@ pub struct WorldCommand {
 }
 
 impl WorldCommand {
+    /// Creates an owner command at the trusted Host administration boundary.
+    /// Guest submit imports always construct `System`, never this origin.
+    pub fn administrative(schema: SchemaKey, payload: serde_json::Value) -> Self {
+        Self {
+            id: CommandId::new(),
+            schema,
+            origin: WorldCommandOrigin::Administrative,
+            payload,
+        }
+    }
     /// Creates a command submitted by one Host-approved active System.
     pub fn system(schema: SchemaKey, payload: serde_json::Value) -> Self {
         Self {
@@ -71,7 +83,7 @@ impl WorldCommand {
     /// Returns the authenticated outside principal for an interactive command.
     pub const fn interactive_principal(&self) -> Option<PrincipalId> {
         match self.origin {
-            WorldCommandOrigin::System => None,
+            WorldCommandOrigin::System | WorldCommandOrigin::Administrative => None,
             WorldCommandOrigin::Interactive(principal) => Some(principal),
         }
     }

@@ -87,6 +87,22 @@ struct State {
 }
 
 impl State {
+    fn permits_target(
+        &self,
+        scope: &RuntimeScopeId,
+        point: &str,
+        expected: &ComponentPrincipal,
+        mode: &polled::RecipientMode,
+    ) -> bool {
+        match mode {
+            polled::RecipientMode::Authoritative => self.matches_pin(scope, point, expected),
+            polled::RecipientMode::Peer => self
+                .authoritative
+                .get(&(scope.clone(), point.into()))
+                .is_none_or(|pin| *pin == expected.component()),
+            polled::RecipientMode::Broadcast => false,
+        }
+    }
     fn matches_pin(
         &self,
         scope: &RuntimeScopeId,
@@ -101,8 +117,10 @@ impl State {
         recipient: &ExecutionContext,
         point: &str,
         expected: &ComponentPrincipal,
+        mode: &polled::RecipientMode,
     ) -> bool {
-        recipient.principal == *expected && self.matches_pin(&recipient.scope, point, expected)
+        recipient.principal == *expected
+            && self.permits_target(&recipient.scope, point, expected, mode)
     }
 }
 
@@ -394,8 +412,12 @@ impl Transport {
                             let admitted = match &request.expected {
                                 Some(expected) => shared.upgrade().is_some_and(|state| {
                                     state.lock().is_ok_and(|state| {
-                                        state.admits_recipient(&executing, &point, expected)
-                                            && contexts_are_live()
+                                        state.admits_recipient(
+                                            &executing,
+                                            &point,
+                                            expected,
+                                            &request.mode,
+                                        ) && contexts_are_live()
                                             && request.deadline > Instant::now()
                                     })
                                 }),
@@ -472,7 +494,12 @@ impl Transport {
             }
             session(&mut state)?
         };
-        let metadata = polled::metadata(&executing.principal, Instant::now() + timeout, None)?;
+        let metadata = polled::metadata(
+            &executing.principal,
+            Instant::now() + timeout,
+            None,
+            polled::RecipientMode::Broadcast,
+        )?;
         let replies = zenoh
             .get(key)
             .payload(payload.to_vec())
@@ -797,7 +824,7 @@ mod tests {
                 .map_err(|_| TransportError::Unavailable)?;
             session(&mut state)?
         };
-        for metadata in [None, Some(polled::metadata(&foreign.principal,Instant::now()+QUERY_TIMEOUT,None).expect("foreign metadata")), Some(polled::metadata(&stale,Instant::now()+QUERY_TIMEOUT,None).expect("stale metadata")), Some(br#"{"instance_id":"caller","component_id":"component","activation":0,"scope":"world-a"}"#.to_vec())] {
+        for metadata in [None, Some(polled::metadata(&foreign.principal,Instant::now()+QUERY_TIMEOUT,None,polled::RecipientMode::Broadcast).expect("foreign metadata")), Some(polled::metadata(&stale,Instant::now()+QUERY_TIMEOUT,None,polled::RecipientMode::Broadcast).expect("stale metadata")), Some(br#"{"instance_id":"caller","component_id":"component","activation":0,"scope":"world-a"}"#.to_vec())] {
             let request = zenoh.get(scoped_key(&scope, point)?).payload(b"claim-caller".to_vec()).timeout(QUERY_TIMEOUT);
             let replies = match metadata { Some(bytes) => request.attachment(bytes).wait(), None => request.wait() }.map_err(|_| TransportError::Unavailable)?;
             let replies: Vec<_> = replies.into_iter().collect();

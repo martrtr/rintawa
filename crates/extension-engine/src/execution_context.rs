@@ -386,6 +386,51 @@ impl ExecutionContexts {
             .scopes = scopes;
     }
 
+    /// Resolves one exact same-scope eligible provider without role selection.
+    pub(crate) fn resolve_provider(
+        &self,
+        executing: &ExecutionContext,
+        contract: &ContractKey,
+        target: &ComponentRef,
+        secrets: &SecretManager,
+    ) -> Result<Option<ComponentPrincipal>, TransportError> {
+        self.validate(executing)?;
+        let view = self.0.lock().map_err(|_| TransportError::Unavailable)?;
+        let scope = view
+            .scopes
+            .get(&executing.scope)
+            .ok_or(TransportError::Unavailable)?;
+        if !scope.definitions.contains_key(contract) {
+            return Err(TransportError::InvalidName);
+        }
+        // Filter before resolving so unrelated providers/ambiguity cannot hide an
+        // exact match or allocate an unbounded intermediate result.
+        let providers: Vec<_> = scope
+            .providers
+            .iter()
+            .filter(|candidate| {
+                candidate.owner == *target && candidate.provider.contract == *contract
+            })
+            .cloned()
+            .collect();
+        if providers.is_empty() {
+            return Ok(None);
+        }
+        let owners = resolve_contract_providers(
+            contract,
+            rintawa_sdk::contracts::ContractResolutionPolicy::Multiple,
+            &providers,
+            None,
+            secrets,
+        )
+        .map_err(|_| TransportError::Unavailable)?;
+        Ok(owners
+            .first()
+            .and_then(|owner| view.bindings.get(owner))
+            .filter(|binding| binding.active && binding.context.scope == executing.scope)
+            .map(|binding| binding.context.principal.clone()))
+    }
+
     pub(crate) fn selected(
         &self,
         executing: &ExecutionContext,
@@ -465,6 +510,96 @@ mod tests {
             second.principal.activation,
             another_engine.context(&owner, true)?.principal.activation
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_lookup_preserves_role_grants_scope_and_activation() -> Result<(), TransportError> {
+        use rintawa_sdk::contracts::ContractGrantRequirement;
+        let contexts = ExecutionContexts::default();
+        let scope = RuntimeScopeId::new("world-a");
+        let foreign_scope = RuntimeScopeId::new("world-b");
+        let key = ContractKey::new("fixture.single", ContractVersion::new(1));
+        let caller = ComponentRef::new("caller", "runtime");
+        let a = ComponentRef::new("a", "runtime");
+        let b = ComponentRef::new("b", "runtime");
+        let foreign = ComponentRef::new("foreign", "runtime");
+        for owner in [&caller, &a, &b] {
+            contexts.begin(owner.clone(), scope.clone())?;
+            contexts.activate_instance(&owner.instance_id);
+        }
+        contexts.begin(foreign.clone(), foreign_scope)?;
+        contexts.activate_instance(&foreign.instance_id);
+        let mut selection = ScopeSelection::default();
+        selection.definitions.insert(
+            key.clone(),
+            ContractDefinition::new(key.clone(), ContractResolutionPolicy::Single),
+        );
+        selection.preferred.insert(key.clone(), a.clone());
+        let pattern: rintawa_sdk::secrets::SecretPathPattern =
+            rintawa_sdk::secrets::SecretPathPattern::parse("fixture.api_key")
+                .expect("valid secret pattern");
+        for owner in [&a, &b] {
+            let provider = if owner == &b {
+                ContractProvider::new(key.clone()).requiring(ContractGrantRequirement::SecretRead {
+                    pattern: pattern.clone(),
+                })
+            } else {
+                ContractProvider::new(key.clone())
+            };
+            selection.providers.push(OwnedContractProvider {
+                owner: owner.clone(),
+                provider,
+            });
+        }
+        contexts.replace_selection(HashMap::from([(scope.clone(), selection)]));
+        let executing = contexts.context(&caller, false)?;
+        let secrets = SecretManager::default();
+        assert!(matches!(
+            contexts.resolve_provider(&executing, &key, &b, &secrets),
+            Err(TransportError::Unavailable)
+        ));
+        secrets.grant_read(b.clone(), pattern).expect("grant");
+        assert_eq!(
+            contexts.selected(&executing, &key, &secrets)?,
+            vec![contexts.context(&a, false)?.principal]
+        );
+        let original = contexts
+            .resolve_provider(&executing, &key, &b, &secrets)?
+            .expect("unselected exact provider");
+        assert_eq!(original.component(), b);
+        assert!(
+            contexts
+                .resolve_provider(&executing, &key, &foreign, &secrets)?
+                .is_none()
+        );
+        assert!(
+            contexts
+                .resolve_provider(&executing, &key, &ComponentRef::new("a", "other"), &secrets)?
+                .is_none()
+        );
+        contexts.revoke_instance_if(&b.instance_id, None).dispose();
+        assert!(
+            contexts
+                .resolve_provider(&executing, &key, &b, &secrets)?
+                .is_none()
+        );
+        contexts.begin(b.clone(), scope)?;
+        contexts.activate_instance(&b.instance_id);
+        assert_ne!(
+            contexts
+                .resolve_provider(&executing, &key, &b, &secrets)?
+                .expect("fresh provider")
+                .activation,
+            original.activation
+        );
+        contexts
+            .revoke_instance_if(&caller.instance_id, None)
+            .dispose();
+        assert!(matches!(
+            contexts.resolve_provider(&executing, &key, &a, &secrets),
+            Err(TransportError::Inactive)
+        ));
         Ok(())
     }
 

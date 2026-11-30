@@ -24,11 +24,12 @@ static RESOURCE_PROBE: std::sync::Mutex<Option<ResourceProbe>> = std::sync::Mute
 impl exports::rintawa::engine::guest::Guest for Fixture {
     fn register() {
         assert!(rintawa::engine::user_resources::take_resource(&dummy_resource()).is_err());
-        use rintawa::engine::world_registration::{self, SchemaKind};
+        use rintawa::engine::world_registration::{self, SchemaKind, SchemaOwnership};
         world_registration::register_world_schema(
             "fixture.value",
             1,
             SchemaKind::Property,
+            SchemaOwnership::Exclusive,
             r#"{"type":"integer"}"#,
         )
         .expect("value property schema");
@@ -38,8 +39,14 @@ impl exports::rintawa::engine::guest::Guest for Fixture {
             ("fixture.edge", 1, r#"{"type":"boolean"}"#),
             ("fixture.asset", 1, r#"{"type":"object"}"#),
         ] {
-            world_registration::register_world_schema(name, version, SchemaKind::Property, schema)
-                .unwrap();
+            world_registration::register_world_schema(
+                name,
+                version,
+                SchemaKind::Property,
+                SchemaOwnership::Exclusive,
+                schema,
+            )
+            .unwrap();
         }
         for command in [
             "fixture.graph",
@@ -55,6 +62,7 @@ impl exports::rintawa::engine::guest::Guest for Fixture {
                 command,
                 1,
                 SchemaKind::Command,
+                SchemaOwnership::Exclusive,
                 r#"{"type":"object"}"#,
             )
             .unwrap();
@@ -73,6 +81,7 @@ impl exports::rintawa::engine::guest::Guest for Fixture {
                 command,
                 1,
                 SchemaKind::Command,
+                SchemaOwnership::Exclusive,
                 r#"{"type":"object","properties":{"item":{"type":"string"}},"required":["item"],"additionalProperties":false}"#,
             )
             .expect("command schema");

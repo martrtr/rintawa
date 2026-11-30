@@ -153,7 +153,7 @@ struct OwnedContribution {
 /// The core engine managing extensions, native components, and contributions.
 pub struct ExtensionEngine {
     extensions: HashMap<ExtensionInstanceId, ManagedExtension>,
-    active_contributions: HashSet<(RuntimeScopeId, ContributionId)>,
+    active_contributions: HashSet<(RuntimeScopeId, ExtensionInstanceId, ContributionId)>,
     runtime_permissions: RuntimePermissionManager,
     secrets: SecretManager,
     transport: Transport,
@@ -213,6 +213,25 @@ impl Drop for ExtensionEngine {
 }
 
 impl ExtensionEngine {
+    /// Creates an isolated registration stage with the currently live component
+    /// hosts. It never owns or revokes the source Engine's target registry.
+    pub fn registration_preflight_engine(&self) -> Self {
+        let mut stage = Self::new();
+        stage.execution_targets = self.execution_targets.snapshot_for_registration();
+        stage
+    }
+
+    /// Returns a factory that snapshots live execution-target hosts at each use.
+    /// The factory captures the target registry, not the Engine. Retirement removes
+    /// source hosts; each invocation owns a separate temporary registration map.
+    pub fn registration_preflight_factory(&self) -> Arc<dyn Fn() -> Self + Send + Sync> {
+        let targets = self.execution_targets.clone();
+        Arc::new(move || {
+            let mut stage = Self::new();
+            stage.execution_targets = targets.snapshot_for_registration();
+            stage
+        })
+    }
     /// Creates a new, empty [`ExtensionEngine`].
     pub fn new() -> Self {
         Self::default()
@@ -363,6 +382,12 @@ impl ExtensionEngine {
                 component_id: owner.component_id.to_string(),
             });
         }
+        let execution_context = self.transport.contexts.context(owner, false).map_err(|_| {
+            EngineError::WorldSystemUnavailable {
+                instance_id: owner.instance_id.to_string(),
+                component_id: owner.component_id.to_string(),
+            }
+        })?;
         let component = extension
             .components
             .iter()
@@ -382,7 +407,7 @@ impl ExtensionEngine {
         component
             .as_any()
             .downcast_ref::<crate::runtime::WasmComponent>()
-            .and_then(crate::runtime::WasmComponent::world_system_endpoint)
+            .and_then(|component| component.world_system_endpoint(execution_context))
             .ok_or_else(|| EngineError::WorldSystemUnavailable {
                 instance_id: owner.instance_id.to_string(),
                 component_id: owner.component_id.to_string(),
@@ -603,6 +628,15 @@ impl ExtensionEngine {
         owner: &ComponentRef,
     ) -> Result<ComponentPrincipal, TransportError> {
         Ok(self.transport.contexts.context(owner, false)?.principal)
+    }
+
+    /// Returns verified immutable provenance for an installed RTW instance.
+    /// Native instances without verified RTW bytes return `None`.
+    pub fn verified_artifact_digest(
+        &self,
+        instance_id: &ExtensionInstanceId,
+    ) -> Option<&rintawa_artifacts::ArtifactDigest> {
+        self.extensions.get(instance_id)?.verified_artifact.as_ref()
     }
 
     fn transport_context(
@@ -875,8 +909,11 @@ impl ExtensionEngine {
             .collect();
 
         for contrib in &extension_contributions {
-            self.active_contributions
-                .insert((scope_id.clone(), contrib.descriptor.id.clone()));
+            self.active_contributions.insert((
+                scope_id.clone(),
+                instance_id.clone(),
+                contrib.descriptor.id.clone(),
+            ));
         }
 
         let managed = ManagedExtension {
@@ -1186,7 +1223,11 @@ impl ExtensionEngine {
 
         if ext.state == ExtensionState::Stopped {
             for contrib in &ext.contributions {
-                let key = (ext.scope_id.clone(), contrib.descriptor.id.clone());
+                let key = (
+                    ext.scope_id.clone(),
+                    instance_id.clone(),
+                    contrib.descriptor.id.clone(),
+                );
                 if self.active_contributions.contains(&key) {
                     return Err(EngineError::LifecycleFailed {
                         extension_id: ext.manifest.id.to_string(),
@@ -1222,8 +1263,11 @@ impl ExtensionEngine {
         }
         if ext.state == ExtensionState::Stopped {
             for contribution in &ext.contributions {
-                self.active_contributions
-                    .insert((ext.scope_id.clone(), contribution.descriptor.id.clone()));
+                self.active_contributions.insert((
+                    ext.scope_id.clone(),
+                    instance_id.clone(),
+                    contribution.descriptor.id.clone(),
+                ));
             }
         }
 
@@ -1292,8 +1336,11 @@ impl ExtensionEngine {
 
                 if ext.state == ExtensionState::Stopped {
                     for contrib in &ext.contributions {
-                        self.active_contributions
-                            .remove(&(scope_id.clone(), contrib.descriptor.id.clone()));
+                        self.active_contributions.remove(&(
+                            scope_id.clone(),
+                            concrete_instance_id.clone(),
+                            contrib.descriptor.id.clone(),
+                        ));
                     }
                 }
 
@@ -1464,8 +1511,11 @@ impl ExtensionEngine {
         }
 
         for contrib in &ext.contributions {
-            self.active_contributions
-                .remove(&(scope_id.clone(), contrib.descriptor.id.clone()));
+            self.active_contributions.remove(&(
+                scope_id.clone(),
+                concrete_instance_id.clone(),
+                contrib.descriptor.id.clone(),
+            ));
         }
 
         self.execution_targets
@@ -1527,6 +1577,7 @@ impl ExtensionEngine {
             for contribution in &extension.contributions {
                 self.active_contributions.remove(&(
                     extension.scope_id.clone(),
+                    instance_id.clone(),
                     contribution.descriptor.id.clone(),
                 ));
             }

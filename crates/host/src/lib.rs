@@ -566,6 +566,8 @@ pub type HostResult<T> = Result<T, HostError>;
 pub struct InstalledActivation {
     /// Handler-defined stable identity. For `rintawa.extension@1` this is the extension ID.
     pub subject: String,
+    /// Explicit copy name, or `None` for the package default.
+    pub slot: Option<String>,
     /// RTW content type that owns this activation.
     pub content: ContentType,
     /// Human-readable extension name.
@@ -583,6 +585,30 @@ pub struct InstalledActivation {
     /// Whether this exact enabled baseline artifact is selected in the independent
     /// default-World recipe. Always false outside the baseline view.
     pub world_default: bool,
+}
+
+/// Expected persisted state of a World activation before one group edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldActivationExpectation {
+    /// Exact runtime instance; stale replacements are rejected.
+    pub instance_id: ExtensionInstanceId,
+    /// Exact artifact selected when the edit was prepared.
+    pub artifact: ArtifactDigest,
+    /// Exact enabled state selected when the edit was prepared.
+    pub enabled: bool,
+}
+
+/// One activation update in an atomic stopped-World composition change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldActivationEdit {
+    /// Package identity declared by the chosen artifact.
+    pub subject: String,
+    /// Named copy; `None` selects the package default.
+    pub slot: Option<String>,
+    /// Existing state required to match; `None` requires the slot to be absent.
+    pub expected: Option<WorldActivationExpectation>,
+    /// Desired artifact and enabled state; `None` removes the copy.
+    pub selection: Option<(ArtifactDigest, bool)>,
 }
 
 /// Requested and granted runtime permissions for one exact composition component.
@@ -1002,7 +1028,192 @@ impl HostHome {
         digest: &ArtifactDigest,
         enabled: Option<bool>,
     ) -> HostResult<InstalledActivation> {
-        self.select_stored_rtw_in_scope(world_runtime_scope_id(world_id), digest, enabled)
+        self.select_world_stored_rtw_with_preflight(world_id, None, digest, enabled, |candidate| {
+            crate::runtime::preflight_world_composition(self, candidate, world_id)
+        })
+    }
+
+    pub(crate) fn select_world_stored_rtw_with_preflight(
+        &self,
+        world_id: WorldId,
+        slot: Option<&str>,
+        digest: &ArtifactDigest,
+        enabled: Option<bool>,
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<InstalledActivation> {
+        let manifest = self.extension_manifest(digest)?;
+        let subject = manifest.id.to_string();
+        let previous = self
+            .load_world_composition(world_id)?
+            .activations
+            .into_iter()
+            .find(|activation| match (activation.slot.as_deref(), slot) {
+                (None, None) => activation.subject == subject,
+                (Some(left), Some(right)) => left == right,
+                _ => false,
+            });
+        let selected_enabled =
+            enabled.unwrap_or_else(|| previous.as_ref().is_none_or(|a| a.enabled));
+        let committed = self.configure_world_activation_group_with_preflight(
+            world_id,
+            &[WorldActivationEdit {
+                subject: subject.clone(),
+                slot: slot.map(str::to_string),
+                expected: previous.map(|activation| WorldActivationExpectation {
+                    instance_id: activation.instance_id,
+                    artifact: activation.artifact,
+                    enabled: activation.enabled,
+                }),
+                selection: Some((digest.clone(), selected_enabled)),
+            }],
+            preflight,
+        )?;
+        let activation = committed
+            .into_iter()
+            .find(|activation| activation.subject == subject && activation.slot.as_deref() == slot)
+            .ok_or_else(|| HostError::ActivationNotFound(subject.clone()))?;
+        Ok(InstalledActivation {
+            subject,
+            slot: activation.slot,
+            content: activation.content,
+            name: manifest.name,
+            version: Some(manifest.version),
+            digest: activation.artifact,
+            instance_id: activation.instance_id,
+            scope_id: activation.scope_id,
+            enabled: activation.enabled,
+            world_default: false,
+        })
+    }
+
+    /// Applies a checked group edit under the stopped World's lifecycle and
+    /// composition locks, then publishes the complete candidate once.
+    pub(crate) fn configure_world_activation_group_with_preflight(
+        &self,
+        world_id: WorldId,
+        edits: &[WorldActivationEdit],
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<Vec<ActivationRecord>> {
+        if edits.is_empty() {
+            return Err(HostError::InvalidTemplate(
+                "empty activation group edit".into(),
+            ));
+        }
+        let scope = world_runtime_scope_id(world_id);
+        let _lifecycle = self.lock_world_lifecycle(world_id)?;
+        let _profile_lock = self.lock_composition_scope(&scope)?;
+        let mut candidate = self.load_composition_for_scope_locked(&scope)?;
+        let mut edited = std::collections::HashSet::new();
+        for edit in edits {
+            if edit
+                .slot
+                .as_ref()
+                .is_some_and(|slot| !profile::valid_activation_slot(slot))
+            {
+                return Err(HostError::InvalidTemplate("invalid activation slot".into()));
+            }
+            let key = match &edit.slot {
+                Some(slot) => (true, slot.as_str()),
+                None => (false, edit.subject.as_str()),
+            };
+            if !edited.insert(key) {
+                return Err(HostError::InvalidTemplate(
+                    "duplicate activation group edit".into(),
+                ));
+            }
+            let existing = candidate
+                .activations
+                .iter()
+                .find(|activation| {
+                    activation.scope_id == scope
+                        && match (&activation.slot, &edit.slot) {
+                            (None, None) => activation.subject == edit.subject,
+                            (Some(left), Some(right)) => left == right,
+                            _ => false,
+                        }
+                })
+                .cloned();
+            let observed = existing
+                .as_ref()
+                .map(|activation| WorldActivationExpectation {
+                    instance_id: activation.instance_id.clone(),
+                    artifact: activation.artifact.clone(),
+                    enabled: activation.enabled,
+                });
+            if observed != edit.expected
+                || existing
+                    .as_ref()
+                    .is_some_and(|activation| activation.subject != edit.subject)
+            {
+                return Err(HostError::InvalidTemplate(
+                    "stale activation group edit".into(),
+                ));
+            }
+            match &edit.selection {
+                Some((digest, enabled)) => {
+                    let manifest = self.extension_manifest(digest)?;
+                    if manifest.id.to_string() != edit.subject {
+                        return Err(HostError::InvalidTemplate(
+                            "activation artifact declares another package".into(),
+                        ));
+                    }
+                    let instance_id = existing.map_or_else(
+                        || ExtensionInstanceId::new(Uuid::now_v7().to_string()),
+                        |activation| activation.instance_id,
+                    );
+                    candidate.upsert(
+                        ActivationRecord {
+                            subject: edit.subject.clone(),
+                            slot: edit.slot.clone(),
+                            content: EXTENSION_CONTENT_V1.parse()?,
+                            artifact: digest.clone(),
+                            instance_id: instance_id.clone(),
+                            scope_id: scope.clone(),
+                            enabled: *enabled,
+                        },
+                        Some(*enabled),
+                    );
+                    candidate.runtime_permissions.retain(|grant| {
+                        grant.instance_id != instance_id
+                            || manifest.components.iter().any(|component| {
+                                component.id == grant.component_id
+                                    && component.permissions.runtime.contains(&grant.permission)
+                            })
+                    });
+                    candidate.http_loopback_origins.retain(|grant| {
+                        grant.instance_id != instance_id
+                            || candidate.runtime_permissions.iter().any(|permission| {
+                                permission.instance_id == grant.instance_id
+                                    && permission.component_id == grant.component_id
+                                    && permission.permission == RuntimePermission::HttpRequest
+                            })
+                    });
+                    candidate.secret_read_grants.retain(|grant| {
+                        grant.instance_id != instance_id
+                            || manifest.components.iter().any(|component| {
+                                component.id == grant.component_id
+                                    && component
+                                        .permissions
+                                        .secret_read
+                                        .iter()
+                                        .any(|pattern| pattern.matches(&grant.path))
+                            })
+                    });
+                }
+                None => {
+                    if edit.slot.is_some() {
+                        candidate.remove_named_activation(edit.slot.as_deref().unwrap())?;
+                    } else {
+                        candidate.remove_activation(&edit.subject)?;
+                    }
+                }
+            }
+        }
+        candidate.validate_scope(&scope)?;
+        candidate.validate()?;
+        preflight(&candidate)?;
+        self.save_composition_for_scope(&scope, &candidate)?;
+        Ok(candidate.activations)
     }
 
     fn select_stored_rtw_in_scope(
@@ -1041,7 +1252,9 @@ impl HostHome {
                     .activations
                     .iter()
                     .find(|activation| {
-                        activation.subject == subject && activation.scope_id == scope_id
+                        activation.scope_id == scope_id
+                            && activation.subject == subject
+                            && activation.slot.is_none()
                     })
                     .map(|activation| activation.instance_id.clone())
                     .unwrap_or_else(|| ExtensionInstanceId::new(Uuid::now_v7().to_string()))
@@ -1050,6 +1263,7 @@ impl HostHome {
         let enabled = profile.upsert(
             ActivationRecord {
                 subject: subject.clone(),
+                slot: None,
                 content: content.clone(),
                 artifact: digest.clone(),
                 instance_id: instance_id.clone(),
@@ -1096,6 +1310,7 @@ impl HostHome {
 
         Ok(InstalledActivation {
             subject,
+            slot: None,
             content,
             name: manifest.name,
             version: Some(manifest.version),
@@ -1114,12 +1329,68 @@ impl HostHome {
         subject: &str,
         enabled: bool,
     ) -> HostResult<()> {
-        self.set_enabled_in_scope(&world_runtime_scope_id(world_id), subject, enabled)
+        self.set_world_enabled_with_preflight(world_id, subject, None, enabled, |candidate| {
+            crate::runtime::preflight_world_composition(self, candidate, world_id)
+        })
+    }
+
+    pub(crate) fn set_world_enabled_with_preflight(
+        &self,
+        world_id: WorldId,
+        subject: &str,
+        slot: Option<&str>,
+        enabled: bool,
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<()> {
+        self.edit_world_activation_with_preflight(world_id, subject, slot, Some(enabled), preflight)
     }
 
     /// Removes one activation and its scoped policy from a world overlay.
     pub fn remove_world_activation(&self, world_id: WorldId, subject: &str) -> HostResult<()> {
-        self.remove_activation_in_scope(&world_runtime_scope_id(world_id), subject)
+        self.remove_world_activation_with_preflight(world_id, subject, None, |candidate| {
+            crate::runtime::preflight_world_composition(self, candidate, world_id)
+        })
+    }
+
+    pub(crate) fn remove_world_activation_with_preflight(
+        &self,
+        world_id: WorldId,
+        subject: &str,
+        slot: Option<&str>,
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<()> {
+        self.edit_world_activation_with_preflight(world_id, subject, slot, None, preflight)
+    }
+
+    fn edit_world_activation_with_preflight(
+        &self,
+        world_id: WorldId,
+        subject: &str,
+        slot: Option<&str>,
+        enabled: Option<bool>,
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<()> {
+        let previous = self
+            .load_world_composition(world_id)?
+            .activations
+            .into_iter()
+            .find(|activation| activation.subject == subject && activation.slot.as_deref() == slot)
+            .ok_or_else(|| HostError::ActivationNotFound(subject.into()))?;
+        self.configure_world_activation_group_with_preflight(
+            world_id,
+            &[WorldActivationEdit {
+                subject: previous.subject,
+                slot: slot.map(str::to_string),
+                expected: Some(WorldActivationExpectation {
+                    instance_id: previous.instance_id,
+                    artifact: previous.artifact.clone(),
+                    enabled: previous.enabled,
+                }),
+                selection: enabled.map(|enabled| (previous.artifact, enabled)),
+            }],
+            preflight,
+        )?;
+        Ok(())
     }
 
     /// Changes the baseline enabled state for one handler-defined activation subject.
@@ -1135,7 +1406,7 @@ impl HostHome {
         let activation = baseline
             .activations
             .iter()
-            .find(|activation| activation.subject == subject)
+            .find(|activation| activation.subject == subject && activation.slot.is_none())
             .ok_or_else(|| HostError::ActivationNotFound(subject.to_string()))?;
         let default_scope = RuntimeScopeId::new(DEFAULT_WORLD_SCOPE);
         let _profile_lock = self.lock_composition_scope(&default_scope)?;
@@ -1143,7 +1414,7 @@ impl HostHome {
         let has_recipe_activation = recipe
             .activations
             .iter()
-            .any(|candidate| candidate.subject == subject);
+            .any(|candidate| candidate.subject == subject && candidate.slot.is_none());
 
         if !world_default {
             if has_recipe_activation {
@@ -1693,6 +1964,7 @@ impl HostHome {
             .iter()
             .any(|activation| {
                 activation.subject == subject
+                    && activation.slot.is_none()
                     && activation.artifact == *digest
                     && activation.enabled
             }))
@@ -1745,12 +2017,14 @@ impl HostHome {
                 let is_world_default = default_world.as_ref().is_some_and(|recipe| {
                     recipe.activations.iter().any(|candidate| {
                         candidate.subject == activation.subject
+                            && candidate.slot == activation.slot
                             && candidate.artifact == activation.artifact
                             && candidate.enabled
                     })
                 });
                 Ok(InstalledActivation {
                     subject: manifest.id.to_string(),
+                    slot: activation.slot,
                     content: activation.content,
                     name: manifest.name,
                     version: Some(manifest.version),
@@ -1913,6 +2187,82 @@ mod creation_review_tests {
         assert!(!runtime.is_world_active(world.id));
         runtime.shutdown()?;
         home.delete_world(world.id)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod group_publication_tests {
+    use super::*;
+
+    #[test]
+    fn group_save_failure_does_not_publish_a_partial_candidate() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path())?;
+        let world = home.create_world()?.id;
+        let directory = home.root.join("worlds").join(world.to_string());
+        let path = directory.join(WORLD_COMPOSITION_FILE);
+        let backup = directory.join("composition-test-backup");
+        let scope = world_runtime_scope_id(world);
+        let mut profile = home.load_world_composition(world)?;
+        assert!(profile.activations.is_empty());
+        // Removal must work even if the removed artifact is no longer available.
+        // Neither removed copy participates in the resulting empty composition.
+        for name in ["first", "second"] {
+            profile.activations.push(ActivationRecord {
+                subject: format!("test.{name}"),
+                slot: Some(name.into()),
+                content: EXTENSION_CONTENT_V1.parse()?,
+                artifact: ArtifactDigest::sha256(name.as_bytes()),
+                instance_id: ExtensionInstanceId::new(Uuid::now_v7().to_string()),
+                scope_id: scope.clone(),
+                enabled: false,
+            });
+        }
+        profile.save(&path)?;
+        let before_profile = std::fs::read(&path)?;
+        let before_database = std::fs::read(directory.join("world.sqlite"))?;
+        let edits: Vec<_> = profile
+            .activations
+            .iter()
+            .map(|activation| WorldActivationEdit {
+                subject: activation.subject.clone(),
+                slot: activation.slot.clone(),
+                expected: Some(WorldActivationExpectation {
+                    instance_id: activation.instance_id.clone(),
+                    artifact: activation.artifact.clone(),
+                    enabled: activation.enabled,
+                }),
+                selection: None,
+            })
+            .collect();
+        let result =
+            home.configure_world_activation_group_with_preflight(world, &edits, |candidate| {
+                assert!(candidate.activations.is_empty());
+                crate::runtime::preflight_world_composition(&home, candidate, world)?;
+                // Inject a real persist/rename failure, without a product fault hook.
+                // The existing writer has no fallible step after successful persist.
+                std::fs::rename(&path, &backup)?;
+                std::fs::create_dir(&path)?;
+                Ok(())
+            });
+        assert!(matches!(result, Err(HostError::Io(_))), "{result:?}");
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(&backup)?, before_profile);
+        assert_eq!(
+            std::fs::read(directory.join("world.sqlite"))?,
+            before_database
+        );
+        assert!(!std::fs::read_dir(&directory)?.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with(".tmp"))
+        }));
+        std::fs::remove_dir(&path)?;
+        std::fs::rename(&backup, &path)?;
+        assert_eq!(std::fs::read(&path)?, before_profile);
+        assert_eq!(
+            home.load_world_composition(world)?.activations,
+            profile.activations
+        );
         Ok(())
     }
 }

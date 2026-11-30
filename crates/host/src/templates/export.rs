@@ -50,14 +50,28 @@ impl HostHome {
         let layout = stage.path().join("package");
         std::fs::create_dir(&layout)?;
         storage.export_snapshot(layout.join("seed.sqlite"))?;
-        let slots = profile
+        // Named copies keep their stable slot; generated aliases for defaults
+        // must not collide with an explicit name elsewhere in the composition.
+        let mut used_slots = profile
             .activations
             .iter()
-            .enumerate()
-            .map(|(index, activation)| {
-                (activation.instance_id.clone(), format!("instance-{index}"))
-            })
-            .collect::<std::collections::HashMap<_, _>>();
+            .filter_map(|activation| activation.slot.clone())
+            .collect::<BTreeSet<_>>();
+        let mut slots = std::collections::HashMap::new();
+        let mut next_default = 0usize;
+        for activation in &profile.activations {
+            let slot = match &activation.slot {
+                Some(name) => name.clone(),
+                None => loop {
+                    let candidate = format!("instance-{next_default}");
+                    next_default += 1;
+                    if used_slots.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                },
+            };
+            slots.insert(activation.instance_id.clone(), slot);
+        }
         let mut manifests = BTreeMap::new();
         let mut components = Vec::new();
         for activation in &profile.activations {
@@ -65,6 +79,7 @@ impl HostHome {
             let slot = slots[&activation.instance_id].clone();
             components.push(Slot {
                 slot: slot.clone(),
+                default_slot: activation.slot.is_none(),
                 artifact: activation.artifact.clone(),
                 enabled: activation.enabled,
                 package_id: Some(manifest.id.to_string()),
@@ -124,6 +139,14 @@ impl HostHome {
         let _ = recipe(&data, &manifests)?; // Refuse unrecorded target providers, never infer baseline ownership.
         let references =
             self.portable_resources(&data, &manifests, Some(&layout.join("seed.sqlite")))?;
+        {
+            let exported = rintawa_storage::SqliteWorldStorage::open(layout.join("seed.sqlite"))?;
+            let mapping = slots
+                .iter()
+                .map(|(instance, slot)| (instance.to_string(), slot.clone()))
+                .collect();
+            self.rewrite_portable_instances(&exported, &profile.activations, &mapping)?;
+        }
         std::fs::create_dir(layout.join("assets"))?;
         for reference in references.values() {
             let path = ArtifactPath::parse(format!("assets/{}", reference.digest.hex()))?;

@@ -1,0 +1,81 @@
+# Public API guide
+
+Rustdoc answers “what does this type/method guarantee?”; this guide answers “where
+does it fit and which API should I use?”. The [C4 model](../architecture/c4.md)
+shows code boundaries.
+
+## Choose the correct layer
+
+| Developer | Interface |
+| --- | --- |
+| Native Host integrator | HostHome/HostRuntime for lifecycle; SDK identity and policy types |
+| Native System implementation | WorldSystem, scoped WorldSnapshot and WorldTransaction |
+| WASM extension author | engine.wit imports/exports and owner service protocols |
+| Browser extension author | rtwKit Client/DomainClient and contribution contracts |
+
+[Host](../../crates/host/src/lib.rs) · [System](../../crates/world-runtime/src/system.rs) ·
+[WIT](../../crates/extension-engine/wit/engine.wit) ·
+[Browser Client](https://github.com/martrtr/rtwKit/blob/main/web/bridge/src/index.ts).
+
+## World command lifecycle
+
+Host registers runtime command schemas and their exact executing components in
+WorldRuntimeBuilder, then starts one writer. A registered System implements
+`command_schema` and `evaluate`; it reads permitted data and proposes a transaction.
+It does not own the commit. WorldRuntime validates output before Storage applies it.
+
+Native callers submit `target` separately from `WorldCommand`. The returned ticket
+means admission to the queue. `wait` blocks; `try_wait` observes without blocking.
+A committed outcome is authoritative; disconnect/unknown is not evidence of no effect.
+Dropping the observation does not undo a command. Guest code uses the Host import
+which binds its true executor; it cannot grant itself Administrative origin by JSON.
+
+Inspect [runtime](../../crates/world-runtime/src/runtime.rs),
+[command](../../crates/world/src/command.rs),
+[System](../../crates/world-runtime/src/system.rs) and
+[transaction](../../crates/world/src/transaction.rs). Runnable examples of authority
+and failure behavior are in [runtime tests](../../crates/world-runtime/tests/runtime_authority_test.rs)
+and [headless extension acceptance](../../crates/host/tests/execution_composition_test.rs).
+
+## Identity, resolution and invocation
+
+`ComponentRef` names an installed instance/component. `ComponentPrincipal` adds
+an activation discriminator. Configuration stores stable references; admitted operations capture a principal.
+Their tokens remain bound to that activation. Schema identity, package digest, selected role and permission are
+separate checks.
+
+`selected-providers` answers a default-role question. `resolve-provider` checks an
+explicit eligible live provider. Neither authorizes its domain operations.
+Sourced discovery identifies the responder. Directed authoritative/peer calls choose
+the recipient before application data is delivered; checking a reply after broadcast
+is not equivalent. See [contract types](../../crates/sdk/src/contracts.rs) and
+[transport](../../crates/extension-engine/src/transport/polled.rs).
+
+## Sharing is a trusted Host decision
+
+WorldRuntime's shared-owner arguments carry a Host-validated decision. The runtime
+is not an RTW provenance verifier. Host/Engine must establish same verified artifact
+and declaring component before granting shared schema access. Native callers are trusted to supply the validated decision. Shared schemas
+create one data trust domain rather than per-copy row isolation.
+
+## Local package files
+
+Host components with `composition-read` can call `artifact-store.read-rtw-file`
+with an exact digest, canonical archive path and byte bound. Each read verifies
+the archive and returns complete bytes within Host limits. The API reads arbitrary
+small documents and binary files; consumers interpret their contents. It does not
+activate a package or access files outside the RTW. Package bytes are not secret
+storage. World-scoped components cannot use this administrative interface.
+
+## API reference
+
+Build from the rintawa root:
+
+```sh
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+The generated entry points are `target/doc/rintawa_host/index.html` and
+`target/doc/rintawa_world_runtime/index.html`. Guest imports are specified by WIT;
+[browser and execution protocols](https://github.com/martrtr/rtwKit/blob/main/docs/architecture.md)
+are maintained in rtwKit.

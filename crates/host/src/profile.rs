@@ -24,6 +24,20 @@ use crate::{HostError, HostResult};
 /// Current host composition profile schema.
 pub const PROFILE_SCHEMA: u32 = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ActivationKey<'a> {
+    Default(&'a str),
+    Named(&'a str),
+}
+
+pub(crate) fn valid_activation_slot(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 const MAX_HTTP_ORIGINS_PER_COMPONENT: usize = 32;
 const MAX_AUTHORITATIVE_PROVIDERS_PER_PROFILE: usize = 64;
 const MAX_HTTP_ORIGINS_PER_PROFILE: usize = 512;
@@ -64,6 +78,9 @@ pub struct CompositionEntry {
 pub struct ActivationRecord {
     /// Handler-defined stable identity for this activation.
     pub subject: String,
+    /// Named copy within its composition. Absent selects the package default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
     /// RTW content type that owns interpretation and activation semantics.
     pub content: ContentType,
     /// Exact immutable RTW bytes selected for this activation.
@@ -416,7 +433,32 @@ impl CompositionProfile {
         Ok(())
     }
 
-    fn validate(&self) -> HostResult<()> {
+    pub(crate) fn validate(&self) -> HostResult<()> {
+        let mut activation_keys = HashSet::new();
+        let mut instance_ids = HashSet::new();
+        for activation in &self.activations {
+            if let Some(slot) = &activation.slot
+                && !valid_activation_slot(slot)
+            {
+                return Err(HostError::InvalidTemplate(format!(
+                    "invalid activation slot `{slot}`"
+                )));
+            }
+            let key = (
+                activation.scope_id.clone(),
+                match &activation.slot {
+                    Some(slot) => ActivationKey::Named(slot.as_str()),
+                    None => ActivationKey::Default(activation.subject.as_str()),
+                },
+            );
+            if !activation_keys.insert(key)
+                || !instance_ids.insert((activation.scope_id.clone(), &activation.instance_id))
+            {
+                return Err(HostError::InvalidTemplate(
+                    "duplicate activation slot or instance identity".into(),
+                ));
+            }
+        }
         let mut targets = HashSet::new();
         for requirement in &self.execution_requirements {
             rintawa_sdk::manifest::validate_component_target(&requirement.target)
@@ -852,6 +894,7 @@ impl CompositionProfile {
                 instance_map.insert(activation.instance_id.clone(), instance_id.clone());
                 ActivationRecord {
                     subject: activation.subject.clone(),
+                    slot: activation.slot.clone(),
                     content: activation.content.clone(),
                     artifact: activation.artifact.clone(),
                     instance_id,
@@ -963,7 +1006,12 @@ impl CompositionProfile {
         override_enabled: Option<bool>,
     ) -> bool {
         if let Some(existing) = self.activations.iter_mut().find(|existing| {
-            existing.subject == activation.subject && existing.scope_id == activation.scope_id
+            existing.scope_id == activation.scope_id
+                && match (&existing.slot, &activation.slot) {
+                    (None, None) => existing.subject == activation.subject,
+                    (Some(left), Some(right)) => left == right,
+                    _ => false,
+                }
         }) {
             let enabled = override_enabled.unwrap_or(existing.enabled);
             *existing = ActivationRecord {
@@ -984,7 +1032,7 @@ impl CompositionProfile {
         let activation = self
             .activations
             .iter_mut()
-            .find(|activation| activation.subject == subject)
+            .find(|activation| activation.subject == subject && activation.slot.is_none())
             .ok_or_else(|| HostError::ActivationNotFound(subject.to_string()))?;
         activation.enabled = enabled;
         Ok(())
@@ -994,8 +1042,23 @@ impl CompositionProfile {
         let index = self
             .activations
             .iter()
-            .position(|activation| activation.subject == subject)
+            .position(|activation| activation.subject == subject && activation.slot.is_none())
             .ok_or_else(|| HostError::ActivationNotFound(subject.to_string()))?;
+        self.remove_activation_at(index);
+        Ok(())
+    }
+
+    pub(crate) fn remove_named_activation(&mut self, slot: &str) -> HostResult<()> {
+        let index = self
+            .activations
+            .iter()
+            .position(|activation| activation.slot.as_deref() == Some(slot))
+            .ok_or_else(|| HostError::ActivationNotFound(slot.to_string()))?;
+        self.remove_activation_at(index);
+        Ok(())
+    }
+
+    fn remove_activation_at(&mut self, index: usize) {
         let removed = self.activations.remove(index);
         if self
             .entry
@@ -1024,7 +1087,6 @@ impl CompositionProfile {
         self.preferences.retain(|preference| {
             preference.scope_id != removed.scope_id || preference.instance_id != removed.instance_id
         });
-        Ok(())
     }
 }
 
@@ -1032,6 +1094,55 @@ impl CompositionProfile {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn named_copies_do_not_replace_or_enable_the_package_default() -> anyhow::Result<()> {
+        let scope = RuntimeScopeId::new("world:fixture");
+        let make = |slot: Option<&str>, id: &str| ActivationRecord {
+            subject: "fixture.ai".into(),
+            slot: slot.map(str::to_string),
+            content: ContentType::parse("rintawa.extension@1").unwrap(),
+            artifact: ArtifactDigest::sha256(id.as_bytes()),
+            instance_id: ExtensionInstanceId::new(id),
+            scope_id: scope.clone(),
+            enabled: true,
+        };
+        let mut profile = CompositionProfile::default();
+        profile.upsert(make(None, "default"), None);
+        profile.upsert(make(Some("fixture-ai"), "named"), None);
+        profile.upsert(make(None, "default-repoint"), None);
+        assert_eq!(profile.activations.len(), 2);
+        assert_eq!(
+            profile.activations[0].instance_id.as_str(),
+            "default-repoint"
+        );
+        profile.set_enabled("fixture.ai", false)?;
+        assert!(!profile.activations[0].enabled);
+        assert!(profile.activations[1].enabled);
+        profile.remove_activation("fixture.ai")?;
+        assert_eq!(profile.activations.len(), 1);
+        assert_eq!(profile.activations[0].slot.as_deref(), Some("fixture-ai"));
+        profile.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_named_slot_is_rejected_even_for_another_package() -> anyhow::Result<()> {
+        let mut profile = CompositionProfile::default();
+        for (subject, instance) in [("fixture.a", "one"), ("fixture.b", "two")] {
+            profile.activations.push(ActivationRecord {
+                subject: subject.into(),
+                slot: Some("shared-name".into()),
+                content: ContentType::parse("rintawa.extension@1")?,
+                artifact: ArtifactDigest::sha256(instance.as_bytes()),
+                instance_id: ExtensionInstanceId::new(instance),
+                scope_id: RuntimeScopeId::new("world:fixture"),
+                enabled: true,
+            });
+        }
+        assert!(profile.validate().is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_should_preserve_profile_when_temporary_publication_fails() -> anyhow::Result<()> {

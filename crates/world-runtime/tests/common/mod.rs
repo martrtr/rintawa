@@ -14,7 +14,8 @@ use std::sync::{
 
 use anyhow::Result;
 use rintawa_sdk::{
-    types::{ExtensionId, ExtensionInstanceId},
+    contracts::ComponentPrincipal,
+    types::{ComponentId, ExtensionId, ExtensionInstanceId},
     world::{ItemId, PrincipalId, SchemaKey, WorldId},
 };
 use rintawa_storage::SqliteWorldStorage;
@@ -29,6 +30,15 @@ use tempfile::TempDir;
 
 /// Extension that owns every fixture schema definition.
 pub const EXTENSION: &str = "rintawa.runtime-test";
+
+/// Exact fixture executor. Submitted user principals never select a System.
+pub fn target() -> ComponentPrincipal {
+    ComponentPrincipal {
+        instance_id: ExtensionInstanceId::new(EXTENSION),
+        component_id: ComponentId::new("runtime"),
+        activation: 1,
+    }
+}
 /// Primary fixture command schema.
 pub const COMMAND: &str = "runtime-test.command@1";
 /// Fixture property holding an object's display name.
@@ -117,12 +127,13 @@ pub fn activate_fixture_properties(
 /// Binds test metadata to explicit runtime instance identities.
 pub fn property_bindings(
     definitions: &[PropertyDefinition],
-) -> Vec<(ExtensionInstanceId, PropertyDefinition)> {
+) -> Vec<(ExtensionInstanceId, bool, PropertyDefinition)> {
     definitions
         .iter()
         .map(|definition| {
             (
                 ExtensionInstanceId::new(definition.owner().as_str()),
+                false,
                 definition.clone(),
             )
         })
@@ -151,6 +162,7 @@ pub fn runtime_builder(
     for schema in command_schemas {
         builder.register_runtime_schema(
             ExtensionInstanceId::new(EXTENSION),
+            false,
             RuntimeSchemaDefinition::new(
                 (*schema).clone(),
                 SchemaKind::Command,

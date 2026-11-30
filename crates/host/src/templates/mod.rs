@@ -1,6 +1,7 @@
 //! Offline immutable World templates, with no guest installer or implicit grants.
 mod export;
 mod format;
+mod instance_refs;
 mod publication;
 mod resources;
 
@@ -542,12 +543,20 @@ fn recipe(
             .collect(),
         ..CompositionProfile::default()
     };
+    let mut package_defaults = BTreeSet::new();
     for slot in &data.components {
         let manifest = manifests
             .get(&slot.slot)
             .ok_or_else(|| invalid("unresolved slot"))?;
+        if slot.default_slot && !package_defaults.insert(manifest.id.to_string()) {
+            return Err(invalid(format!(
+                "more than one default activation for package {}",
+                manifest.id
+            )));
+        }
         recipe.activations.push(ActivationRecord {
             subject: manifest.id.to_string(),
+            slot: (!slot.default_slot).then(|| slot.slot.clone()),
             content: ContentType::parse("rintawa.extension@1")?,
             artifact: slot.artifact.clone(),
             instance_id: ExtensionInstanceId::new(&slot.slot),

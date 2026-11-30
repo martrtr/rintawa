@@ -48,10 +48,10 @@ pub use errors::{ComponentStopFailure, EngineError, EngineResult};
 pub use host_access::{
     ArtifactStoreAccess, AssetStoreAccess, CompositionAccess, CompositionActivation,
     HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset, PreferenceAccess,
-    RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant, RuntimePolicyAccess,
-    RuntimePolicyComponent, RuntimePolicyRequest, SecretAccess, StoredArtifact, UserResourceAccess,
-    UserResourceRef, WorldDataAccess, WorldSessionAccess, WorldSessionAssetRef,
-    WorldSessionSummary,
+    RtwFileError, RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant,
+    RuntimePolicyAccess, RuntimePolicyComponent, RuntimePolicyRequest, SecretAccess,
+    StoredArtifact, UserResourceAccess, UserResourceRef, WorldDataAccess, WorldSessionAccess,
+    WorldSessionAssetRef, WorldSessionSummary,
 };
 pub use loader::ExtensionLoader;
 pub use runtime::{WasmComponent, WasmExecutionBudget, WasmRuntimeEngine, WasmWorldSystemEndpoint};

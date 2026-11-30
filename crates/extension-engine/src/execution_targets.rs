@@ -30,7 +30,7 @@ pub(crate) struct ExecutionTargetDependency {
     pub(crate) provider: ComponentRef,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExecutionTargetRegistryState {
     hosts: BTreeMap<String, RegisteredExecutionTargetHost>,
 }
@@ -42,6 +42,18 @@ pub(crate) struct ExecutionTargetRegistry {
 }
 
 impl ExecutionTargetRegistry {
+    /// Copies active target hosts into an independent registry for register-only
+    /// composition preflight. Dropping the staging Engine cannot revoke live hosts.
+    pub(crate) fn snapshot_for_registration(&self) -> Self {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self {
+            state: Arc::new(RwLock::new(state)),
+        }
+    }
     pub(crate) fn register(
         &self,
         owner: ComponentRef,

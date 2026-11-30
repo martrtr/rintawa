@@ -154,6 +154,20 @@ impl HostHome {
             None => SqliteWorldStorage::create_with_manifest(&database, world, manifest)?,
         };
         let mut profile = recipe.materialize_all(world_runtime_scope_id(world));
+        if seed.is_some() {
+            let mapping = recipe
+                .activations
+                .iter()
+                .zip(&profile.activations)
+                .map(|(source, target)| {
+                    (
+                        source.instance_id.to_string(),
+                        target.instance_id.to_string(),
+                    )
+                })
+                .collect();
+            self.rewrite_portable_instances(&storage, &recipe.activations, &mapping)?;
+        }
         configure(&mut profile);
         #[cfg(test)]
         crate::BEFORE_INITIAL_COMPOSITION.with(|hook| {

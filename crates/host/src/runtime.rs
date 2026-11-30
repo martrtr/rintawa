@@ -1,7 +1,7 @@
 //! Runtime orchestration for exact artifact activations in a local Rintawa host.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -24,11 +24,14 @@ use rintawa_sdk::{
         ComponentPrincipal, ComponentRef, ContractKey, ContractResolutionPolicy, ContractVersion,
         host_shell_contract_key,
     },
+    contributions::WorldSchemaOwnership,
     runtime_permissions::RuntimePermission,
     types::{ExtensionId, ExtensionInstanceId, RuntimeScopeId},
     world::{PrincipalId, SchemaKey, WorldId},
 };
-use rintawa_world::{PropertyDefinition, RuntimeSchemaDefinition, SchemaKind, WorldCommand};
+use rintawa_world::{
+    PropertyDefinition, RuntimeSchemaDefinition, SchemaKind, SchemaRegistry, WorldCommand,
+};
 use rintawa_world_runtime::{
     SystemResult, WorldCommandOutcome, WorldRuntime, WorldRuntimeBuilder, WorldRuntimeClient,
     WorldSnapshot, WorldSystem,
@@ -85,7 +88,7 @@ struct WorldDataRuntimeState {
 
 struct ActiveWorldData {
     client: WorldRuntimeClient,
-    command_owners: BTreeMap<SchemaKey, ComponentRef>,
+    command_owners: BTreeMap<SchemaKey, BTreeSet<ComponentPrincipal>>,
 }
 
 #[derive(Clone, Default)]
@@ -98,7 +101,7 @@ impl WorldDataRuntimeControl {
         &self,
         world_id: WorldId,
         client: WorldRuntimeClient,
-        command_owners: BTreeMap<SchemaKey, ComponentRef>,
+        command_owners: BTreeMap<SchemaKey, BTreeSet<ComponentPrincipal>>,
     ) -> HostResult<()> {
         self.state
             .lock()
@@ -136,7 +139,7 @@ impl WorldDataRuntimeControl {
     fn command_client(
         &self,
         scope: &RuntimeScopeId,
-        owner: &ComponentRef,
+        owner: &ComponentPrincipal,
         schema: &SchemaKey,
     ) -> HostAccessResult<WorldRuntimeClient> {
         let Some(world_id) = canonical_scope_world_id(scope) else {
@@ -150,7 +153,11 @@ impl WorldDataRuntimeControl {
             .worlds
             .get(&world_id)
             .ok_or(HostAccessError::Unavailable)?;
-        if world.command_owners.get(schema) != Some(owner) {
+        if !world
+            .command_owners
+            .get(schema)
+            .is_some_and(|owners| owners.contains(owner))
+        {
             return Err(HostAccessError::Rejected);
         }
         Ok(world.client.clone())
@@ -471,6 +478,7 @@ struct LocalHostAccess {
     #[cfg(target_os = "linux")]
     secrets: Option<crate::shared_secrets::ManagedSecrets>,
     live_policy: Mutex<Option<LivePolicyControl>>,
+    registration_preflight: Mutex<Option<Arc<dyn Fn() -> ExtensionEngine + Send + Sync>>>,
     home_root: PathBuf,
     user_resources: UserResourceRuntimeControl,
     world_sessions: WorldSessionRuntimeControl,
@@ -478,6 +486,15 @@ struct LocalHostAccess {
 }
 
 impl LocalHostAccess {
+    fn registration_preflight_factory(
+        &self,
+    ) -> HostAccessResult<Arc<dyn Fn() -> ExtensionEngine + Send + Sync>> {
+        self.registration_preflight
+            .lock()
+            .map_err(|_| HostAccessError::Unavailable)?
+            .clone()
+            .ok_or(HostAccessError::Unavailable)
+    }
     fn new(
         home_root: &Path,
         user_resources: UserResourceRuntimeControl,
@@ -490,6 +507,7 @@ impl LocalHostAccess {
             #[cfg(target_os = "linux")]
             secrets: None,
             live_policy: Mutex::new(None),
+            registration_preflight: Mutex::new(None),
             home_root: home_root.to_path_buf(),
             user_resources,
             world_sessions,
@@ -609,6 +627,29 @@ fn canonical_scope_world_id(scope_id: &RuntimeScopeId) -> Option<WorldId> {
 }
 
 impl WorldDataAccess for WorldDataRuntimeControl {
+    fn submit_administrative(
+        &self,
+        world_id: &str,
+        target: &ComponentPrincipal,
+        schema: SchemaKey,
+        payload: serde_json::Value,
+    ) -> HostAccessResult<rintawa_world_runtime::WorldCommandTicket> {
+        let world: WorldId = world_id
+            .parse()
+            .map_err(|_| HostAccessError::InvalidWorldId)?;
+        self.command_client(&world_runtime_scope_id(world), target, &schema)?
+            .submit(
+                target.clone(),
+                WorldCommand::administrative(schema, payload),
+            )
+            .map_err(|error| match error {
+                rintawa_world_runtime::WorldRuntimeError::QueueFull
+                | rintawa_world_runtime::WorldRuntimeError::PendingCommandBytesExceeded => {
+                    HostAccessError::QueueFull
+                }
+                _ => HostAccessError::Unavailable,
+            })
+    }
     fn snapshot(
         &self,
         scope: &RuntimeScopeId,
@@ -695,12 +736,12 @@ impl WorldDataAccess for WorldDataRuntimeControl {
     fn submit(
         &self,
         scope: &RuntimeScopeId,
-        owner: &ComponentRef,
+        owner: &ComponentPrincipal,
         schema: SchemaKey,
         payload: serde_json::Value,
     ) -> HostAccessResult<rintawa_world_runtime::WorldCommandTicket> {
         self.command_client(scope, owner, &schema)?
-            .submit(WorldCommand::system(schema, payload))
+            .submit(owner.clone(), WorldCommand::system(schema, payload))
             .map_err(|error| match error {
                 rintawa_world_runtime::WorldRuntimeError::QueueFull
                 | rintawa_world_runtime::WorldRuntimeError::PendingCommandBytesExceeded => {
@@ -715,6 +756,38 @@ impl WorldDataAccess for WorldDataRuntimeControl {
 }
 
 impl ArtifactStoreAccess for LocalHostAccess {
+    fn read_rtw_file(
+        &self,
+        digest: &str,
+        path: &str,
+        maximum_bytes: u32,
+    ) -> Result<Vec<u8>, rintawa_extension_engine::RtwFileError> {
+        use rintawa_artifacts::{ArtifactDigest, ArtifactPath, RtwError};
+        use rintawa_extension_engine::RtwFileError as E;
+        fn map(error: RtwError) -> E {
+            match error {
+                RtwError::StoredArtifactNotFound(_) | RtwError::EntryNotFound(_) => E::NotFound,
+                RtwError::EntryTooLarge { .. }
+                | RtwError::ArchiveTooLarge { .. }
+                | RtwError::UncompressedArchiveTooLarge { .. }
+                | RtwError::ManifestTooLarge { .. }
+                | RtwError::TooManyEntries { .. } => E::MessageTooLarge,
+                RtwError::Io(_) => E::Unavailable,
+                _ => E::InvalidArtifact,
+            }
+        }
+        if maximum_bytes == 0 {
+            return Err(E::InvalidRequest);
+        }
+        let digest = ArtifactDigest::parse(digest).map_err(|_| E::InvalidRequest)?;
+        let path = ArtifactPath::parse(path).map_err(|_| E::InvalidRequest)?;
+        let home = self.home().map_err(|_| E::Unavailable)?;
+        let mut archive = home.artifact_store().open_artifact(&digest).map_err(map)?;
+        archive
+            .read_with_limit(&path, u64::from(maximum_bytes))
+            .map_err(map)
+    }
+
     fn list_rtw(
         &self,
         after: Option<&str>,
@@ -1448,11 +1521,29 @@ impl CompositionAccess for LocalHostAccess {
         &self,
         scope_id: &str,
         digest: &str,
+        slot: Option<&str>,
         enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
         let digest: ArtifactDigest = digest.parse().map_err(|_| HostAccessError::InvalidDigest)?;
-        self.home()?
-            .select_stored_rtw_in_scope(RuntimeScopeId::new(scope_id), &digest, enabled)
+        let home = self.home()?;
+        let scope = RuntimeScopeId::new(scope_id);
+        let result = if let Some(world_id) = canonical_scope_world_id(&scope) {
+            let factory = self.registration_preflight_factory()?;
+            home.select_world_stored_rtw_with_preflight(
+                world_id,
+                slot,
+                &digest,
+                enabled,
+                |candidate| {
+                    preflight_world_composition_with_engine(&home, candidate, world_id, factory())
+                },
+            )
+        } else if slot.is_none() {
+            home.select_stored_rtw_in_scope(scope, &digest, enabled)
+        } else {
+            return Err(HostAccessError::Rejected);
+        };
+        result
             .map(to_composition_activation)
             .map_err(map_host_access_error)
     }
@@ -1461,11 +1552,22 @@ impl CompositionAccess for LocalHostAccess {
         &self,
         scope_id: &str,
         subject: &str,
+        slot: Option<&str>,
         enabled: bool,
     ) -> HostAccessResult<()> {
-        self.home()?
-            .set_enabled_in_scope(&RuntimeScopeId::new(scope_id), subject, enabled)
-            .map_err(map_host_access_error)
+        let home = self.home()?;
+        let scope = RuntimeScopeId::new(scope_id);
+        let result = if let Some(world_id) = canonical_scope_world_id(&scope) {
+            let factory = self.registration_preflight_factory()?;
+            home.set_world_enabled_with_preflight(world_id, subject, slot, enabled, |candidate| {
+                preflight_world_composition_with_engine(&home, candidate, world_id, factory())
+            })
+        } else if slot.is_none() {
+            home.set_enabled_in_scope(&scope, subject, enabled)
+        } else {
+            return Err(HostAccessError::Rejected);
+        };
+        result.map_err(map_host_access_error)
     }
 
     fn set_preferred_provider_in_scope(
@@ -1510,16 +1612,32 @@ impl CompositionAccess for LocalHostAccess {
             .map_err(map_host_access_error)
     }
 
-    fn remove_activation_in_scope(&self, scope_id: &str, subject: &str) -> HostAccessResult<()> {
-        self.home()?
-            .remove_activation_in_scope(&RuntimeScopeId::new(scope_id), subject)
-            .map_err(map_host_access_error)
+    fn remove_activation_in_scope(
+        &self,
+        scope_id: &str,
+        subject: &str,
+        slot: Option<&str>,
+    ) -> HostAccessResult<()> {
+        let home = self.home()?;
+        let scope = RuntimeScopeId::new(scope_id);
+        let result = if let Some(world_id) = canonical_scope_world_id(&scope) {
+            let factory = self.registration_preflight_factory()?;
+            home.remove_world_activation_with_preflight(world_id, subject, slot, |candidate| {
+                preflight_world_composition_with_engine(&home, candidate, world_id, factory())
+            })
+        } else if slot.is_none() {
+            home.remove_activation_in_scope(&scope, subject)
+        } else {
+            return Err(HostAccessError::Rejected);
+        };
+        result.map_err(map_host_access_error)
     }
 }
 
 fn to_composition_activation(activation: crate::InstalledActivation) -> CompositionActivation {
     CompositionActivation {
         subject: activation.subject,
+        slot: activation.slot,
         content: activation.content.to_string(),
         name: activation.name,
         version: activation.version,
@@ -1589,7 +1707,7 @@ fn map_host_access_error(error: HostError) -> HostAccessError {
 
 struct ActiveWorldRuntimeParts {
     runtime: WorldRuntime,
-    command_owners: BTreeMap<SchemaKey, ComponentRef>,
+    command_owners: BTreeMap<SchemaKey, BTreeSet<ComponentPrincipal>>,
 }
 
 /// Host-bound adapter from an active WASM component to one authoritative command schema.
@@ -1665,6 +1783,13 @@ impl Drop for HostRuntime {
 }
 
 impl HostRuntime {
+    /// Returns the live exact activation of a component for trusted native callers.
+    pub fn active_component_principal(
+        &self,
+        owner: &ComponentRef,
+    ) -> Result<ComponentPrincipal, rintawa_extension_engine::TransportError> {
+        self.engine.active_component_principal(owner)
+    }
     /// Captures a native administrative target without admitting a browser request.
     pub fn secret_consumer_target(
         &self,
@@ -1764,6 +1889,11 @@ impl HostRuntime {
             .lock()
             .map_err(|_| HostError::WorldSessionControlUnavailable)? =
             Some(engine.live_policy_control());
+        *access
+            .registration_preflight
+            .lock()
+            .map_err(|_| HostError::WorldSessionControlUnavailable)? =
+            Some(engine.registration_preflight_factory());
         let runtime_context_access: Arc<dyn RuntimeContextAccess> = access.clone();
         engine.attach_runtime_context_access(runtime_context_access);
         #[cfg(target_os = "linux")]
@@ -2027,6 +2157,25 @@ impl HostRuntime {
         Ok(())
     }
 
+    /// Atomically configures stopped-World copies after staging their complete
+    /// composition against the already active baseline component hosts.
+    pub fn configure_world_activation_group(
+        &mut self,
+        home: &HostHome,
+        world_id: WorldId,
+        edits: &[crate::WorldActivationEdit],
+    ) -> HostResult<Vec<crate::ActivationRecord>> {
+        if self.active_worlds.contains_key(&world_id)
+            || self.pending_world_cleanup.contains_key(&world_id)
+        {
+            return Err(HostError::WorldAlreadyActive(world_id));
+        }
+        let stage = self.engine.registration_preflight_engine();
+        home.configure_world_activation_group_with_preflight(world_id, edits, |candidate| {
+            preflight_world_composition_with_engine(home, candidate, world_id, stage)
+        })
+    }
+
     /// Executes one authoritative command in an active world.
     ///
     /// Returns the single-writer result only after the SQLite transaction commits.
@@ -2038,13 +2187,14 @@ impl HostRuntime {
     pub fn submit_world_command(
         &mut self,
         world_id: WorldId,
+        target: ComponentPrincipal,
         command: WorldCommand,
     ) -> HostResult<WorldCommandOutcome> {
         let active = self
             .active_worlds
             .get(&world_id)
             .ok_or(HostError::WorldNotActive(world_id))?;
-        Ok(active.runtime.submit(command)?.wait()?)
+        Ok(active.runtime.submit(target, command)?.wait()?)
     }
 
     /// Submit a command from a native, previously authenticated human session.
@@ -2058,13 +2208,14 @@ impl HostRuntime {
     pub fn submit_interactive_world_command(
         &mut self,
         world_id: WorldId,
+        target: ComponentPrincipal,
         authenticated_principal: PrincipalId,
         command: WorldCommand,
     ) -> HostResult<WorldCommandOutcome> {
         if command.interactive_principal() != Some(authenticated_principal) {
             return Err(HostError::InteractiveWorldCommandPrincipalMismatch);
         }
-        self.submit_world_command(world_id, command)
+        self.submit_world_command(world_id, target, command)
     }
 
     fn record_world_session_result(
@@ -2197,6 +2348,144 @@ impl HostRuntime {
     }
 }
 
+/// Validates a stopped World's candidate without starting guest components or
+/// opening the World for writes. Activation reuses the same schema validator.
+pub(crate) fn preflight_world_composition(
+    home: &HostHome,
+    profile: &CompositionProfile,
+    world_id: WorldId,
+) -> HostResult<()> {
+    preflight_world_composition_with_engine(home, profile, world_id, ExtensionEngine::new())
+}
+
+fn preflight_world_composition_with_engine(
+    home: &HostHome,
+    profile: &CompositionProfile,
+    world_id: WorldId,
+    mut engine: ExtensionEngine,
+) -> HostResult<()> {
+    let scope = world_runtime_scope_id(world_id);
+    profile.validate_scope(&scope)?;
+    home.resolve_execution_requirements(&profile.execution_requirements)?;
+    for selection in &profile.preferred_providers {
+        engine.set_preferred_contract_provider_policy_in_scope(
+            selection.scope_id.clone(),
+            selection.contract(),
+            selection.provider(),
+        );
+    }
+    for selection in &profile.authoritative_providers {
+        engine.set_authoritative_transport_provider_in_scope(
+            &selection.scope_id,
+            &selection.point,
+            &selection.provider(),
+        )?;
+    }
+    let loader = RtwExtensionLoader::new();
+    let mut enabled = Vec::new();
+    let stored = home.load_world_state(world_id)?;
+    for activation in &profile.activations {
+        if activation.content.to_string() != "rintawa.extension@1" {
+            return Err(HostError::UnsupportedContent(
+                activation.content.to_string(),
+            ));
+        }
+        let isolated = !activation.enabled;
+        let mut isolated_engine = engine.registration_preflight_engine();
+        let target = if isolated {
+            &mut isolated_engine
+        } else {
+            &mut engine
+        };
+        match loader.try_load_stored_extension(
+            target,
+            home.artifact_store(),
+            &activation.artifact,
+            activation.instance_id.clone(),
+            activation.scope_id.clone(),
+        )? {
+            RtwExtensionLoadOutcome::Loaded(loaded) => {
+                if loaded.extension_id.to_string() != activation.subject {
+                    return Err(HostError::InvalidTemplate(
+                        "stored activation subject differs from artifact".into(),
+                    ));
+                }
+            }
+            RtwExtensionLoadOutcome::Deferred(_) => {
+                return Err(HostError::InvalidTemplate("preflight cannot stage a required dynamic execution target without starting its Host provider".into()));
+            }
+        }
+        for grant in profile
+            .runtime_permissions
+            .iter()
+            .filter(|grant| grant.instance_id == activation.instance_id)
+        {
+            target.grant_requested_runtime_permission_for_instance(
+                &activation.instance_id,
+                &grant.component_id,
+                grant.permission,
+            )?;
+        }
+        for grant in profile
+            .http_loopback_origins
+            .iter()
+            .filter(|grant| grant.instance_id == activation.instance_id)
+        {
+            target.approve_requested_http_loopback_origin_for_instance(
+                &activation.instance_id,
+                &grant.component_id,
+                &grant.origin,
+            )?;
+        }
+        crate::secret_config::apply_secret_read_grants(target, profile, activation)?;
+        if activation.enabled {
+            enabled.push(activation.instance_id.clone());
+        } else {
+            preflight_installed_schemas(
+                &isolated_engine,
+                std::slice::from_ref(&activation.instance_id),
+                &stored,
+            )?;
+        }
+    }
+    engine.plan_extension_activation(&enabled)?;
+    preflight_installed_schemas(&engine, &enabled, &stored)
+}
+
+fn preflight_installed_schemas(
+    engine: &ExtensionEngine,
+    ids: &[ExtensionInstanceId],
+    stored: &rintawa_world::WorldSessionState,
+) -> HostResult<()> {
+    let schemas = installed_world_schemas(engine, ids)?;
+    let mut session = stored.clone();
+    let mut registry = SchemaRegistry::new();
+    for schema in schemas {
+        match schema.kind {
+            SchemaKind::Property => {
+                session
+                    .register_property(PropertyDefinition::new(
+                        schema.key,
+                        schema.owner,
+                        schema.definition,
+                    ))
+                    .map_err(rintawa_world_runtime::WorldRuntimeError::World)?;
+            }
+            SchemaKind::Command => {
+                registry
+                    .register(RuntimeSchemaDefinition::new(
+                        schema.key,
+                        schema.kind,
+                        schema.owner,
+                        schema.definition,
+                    ))
+                    .map_err(rintawa_world_runtime::WorldRuntimeError::World)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds the single-writer command runtime for one world from installed artifacts.
 ///
 /// Property definitions come from the exact installed world artifacts and are
@@ -2220,6 +2509,7 @@ fn prepare_world_runtime(
         .map(|schema| {
             (
                 schema.declarer.instance_id.clone(),
+                schema.shared,
                 PropertyDefinition::new(
                     schema.key.clone(),
                     schema.owner.clone(),
@@ -2229,17 +2519,14 @@ fn prepare_world_runtime(
         })
         .collect();
     let mut builder = WorldRuntimeBuilder::new(storage);
-    let command_owners = schemas
-        .iter()
-        .filter(|schema| schema.kind == SchemaKind::Command)
-        .map(|schema| (schema.key.clone(), schema.declarer.clone()))
-        .collect();
+    let mut command_owners: BTreeMap<SchemaKey, BTreeSet<ComponentPrincipal>> = BTreeMap::new();
     for schema in schemas
         .iter()
         .filter(|schema| schema.kind != SchemaKind::Property)
     {
         builder.register_runtime_schema(
             schema.declarer.instance_id.clone(),
+            schema.shared,
             RuntimeSchemaDefinition::new(
                 schema.key.clone(),
                 schema.kind,
@@ -2252,11 +2539,19 @@ fn prepare_world_runtime(
         .iter()
         .filter(|schema| schema.kind == SchemaKind::Command)
     {
+        let target = host.engine.active_component_principal(&schema.declarer)?;
+        command_owners
+            .entry(schema.key.clone())
+            .or_default()
+            .insert(target.clone());
         let endpoint = host.engine.world_system_endpoint(&schema.declarer)?;
-        builder.register_system(WasmWorldSystem {
-            command_schema: schema.key.clone(),
-            endpoint,
-        })?;
+        builder.register_system(
+            target,
+            WasmWorldSystem {
+                command_schema: schema.key.clone(),
+                endpoint,
+            },
+        )?;
     }
     let runtime = builder.start()?;
     runtime.register_property_definitions(&property_definitions)?;
@@ -2515,6 +2810,8 @@ struct InstalledWorldSchema {
     kind: SchemaKind,
     owner: ExtensionId,
     declarer: ComponentRef,
+    shared: bool,
+    authority_tag: String,
     definition: serde_json::Value,
 }
 
@@ -2534,21 +2831,22 @@ fn installed_world_schemas(
     instance_ids: &[ExtensionInstanceId],
 ) -> HostResult<Vec<InstalledWorldSchema>> {
     let mut schemas = Vec::new();
-    let mut property_owners = BTreeMap::new();
     for instance_id in instance_ids {
         for registered in engine.registered_world_schemas(instance_id)? {
             let contribution = registered.contribution();
-            if contribution.kind() == SchemaKind::Property
-                && let Some(previous) =
-                    property_owners.insert(contribution.key().id().clone(), instance_id.clone())
-                && previous != *instance_id
-            {
-                return Err(HostError::AmbiguousWorldSchemaDeclaration {
-                    schema: contribution.key().clone(),
-                    first: previous.to_string(),
-                    second: instance_id.to_string(),
-                });
-            }
+            let shared = contribution.ownership() == WorldSchemaOwnership::SharedArtifactComponent;
+            let authority_tag = if shared {
+                let digest = engine
+                    .verified_artifact_digest(instance_id)
+                    .ok_or_else(|| HostError::AmbiguousWorldSchemaDeclaration {
+                        schema: contribution.key().clone(),
+                        first: "shared schema requires verified RTW provenance".into(),
+                        second: instance_id.to_string(),
+                    })?;
+                format!("shared:{digest}:{}", registered.component_id())
+            } else {
+                format!("exclusive:{instance_id}")
+            };
             let definition =
                 serde_json::from_str(contribution.definition_json()).map_err(|source| {
                     HostError::InvalidWorldSchemaJson {
@@ -2561,6 +2859,8 @@ fn installed_world_schemas(
                 kind: contribution.kind(),
                 owner: registered.extension_id().clone(),
                 declarer: ComponentRef::new(instance_id.clone(), registered.component_id().clone()),
+                shared,
+                authority_tag,
                 definition,
             });
         }
@@ -2583,8 +2883,27 @@ fn installed_world_schemas(
                     .cmp(right.declarer.component_id.as_str())
             })
     });
+    let mut property_authorities = BTreeMap::new();
+    for schema in &schemas {
+        if schema.kind == SchemaKind::Property
+            && let Some(previous) =
+                property_authorities.insert(schema.key.id().clone(), schema.authority_tag.clone())
+            && previous != schema.authority_tag
+        {
+            return Err(HostError::AmbiguousWorldSchemaDeclaration {
+                schema: schema.key.clone(),
+                first: previous,
+                second: schema.authority_tag.clone(),
+            });
+        }
+    }
     for adjacent in schemas.windows(2) {
-        if adjacent[0].key == adjacent[1].key && adjacent[0].declarer != adjacent[1].declarer {
+        if adjacent[0].key == adjacent[1].key
+            && (adjacent[0].authority_tag != adjacent[1].authority_tag
+                || adjacent[0].kind != adjacent[1].kind
+                || adjacent[0].definition != adjacent[1].definition
+                || (!adjacent[0].shared && adjacent[0].declarer != adjacent[1].declarer))
+        {
             let principal =
                 |owner: &ComponentRef| format!("{}/{}", owner.instance_id, owner.component_id);
             return Err(HostError::AmbiguousWorldSchemaDeclaration {
@@ -2597,6 +2916,7 @@ fn installed_world_schemas(
     schemas.dedup_by(|left, right| {
         left.key == right.key
             && left.kind == right.kind
+            && left.authority_tag == right.authority_tag
             && left.declarer == right.declarer
             && left.definition == right.definition
     });
@@ -2719,6 +3039,18 @@ fn bootstrap_batch_error(
 
 #[cfg(test)]
 mod tests {
+    fn submit_parts(
+        parts: &super::ActiveWorldRuntimeParts,
+        command: WorldCommand,
+    ) -> rintawa_world_runtime::WorldRuntimeResult<rintawa_world_runtime::WorldCommandTicket> {
+        let target = parts
+            .command_owners
+            .get(command.schema())
+            .and_then(|owners| owners.iter().next())
+            .expect("fixture command owner")
+            .clone();
+        parts.runtime.submit(target, command)
+    }
     fn test_principal(
         engine: &rintawa_extension_engine::ExtensionEngine,
         owner: &rintawa_sdk::contracts::ComponentRef,
@@ -2959,7 +3291,7 @@ mod tests {
         );
         parts
             .runtime
-            .register_property_definitions(&[(instance, repeated)])?;
+            .register_property_definitions(&[(instance, false, repeated)])?;
         assert_eq!(home.load_world_state(world_id)?.properties().len(), 1);
 
         parts.runtime.shutdown()?;
@@ -3049,16 +3381,17 @@ mod tests {
         assert!(matches!(
             host.world_data.submit(
                 &world_runtime_scope_id(world_id),
-                &ComponentRef::new("foreign-property-owner", "foreign-schemas"),
+                &ComponentPrincipal {
+                    instance_id: ExtensionInstanceId::new("foreign-property-owner"),
+                    component_id: ComponentId::new("foreign-schemas"),
+                    activation: 1
+                },
                 commit.clone(),
                 payload.clone(),
             ),
             Err(HostAccessError::Rejected)
         ));
-        parts
-            .runtime
-            .submit(WorldCommand::system(commit, payload.clone()))?
-            .wait()?;
+        submit_parts(&parts, WorldCommand::system(commit, payload.clone()))?.wait()?;
         assert_eq!(
             parts
                 .runtime
@@ -3069,15 +3402,11 @@ mod tests {
             &serde_json::json!(7)
         );
         assert!(
-            parts
-                .runtime
-                .submit(WorldCommand::system(reject, payload.clone()))?
+            submit_parts(&parts, WorldCommand::system(reject, payload.clone()))?
                 .wait()
                 .is_err()
         );
-        let foreign_error = parts
-            .runtime
-            .submit(WorldCommand::system(foreign, payload))?
+        let foreign_error = submit_parts(&parts, WorldCommand::system(foreign, payload))?
             .wait()
             .expect_err("foreign property write must be denied");
         assert!(matches!(
@@ -3097,14 +3426,15 @@ mod tests {
 
         host.engine.stop_extension_instance(&owner_instance)?;
         assert!(
-            parts
-                .runtime
-                .submit(WorldCommand::system(
+            submit_parts(
+                &parts,
+                WorldCommand::system(
                     "fixture.commit@1".parse()?,
                     serde_json::json!({ "item": item.to_string() }),
-                ))?
-                .wait()
-                .is_err()
+                )
+            )?
+            .wait()
+            .is_err()
         );
         parts.runtime.shutdown()?;
         host.shutdown()?;
@@ -3219,6 +3549,7 @@ mod tests {
         let mut builder = WorldRuntimeBuilder::new(storage);
         builder.register_runtime_schema(
             owner.instance_id.clone(),
+            false,
             RuntimeSchemaDefinition::new(
                 command.clone(),
                 SchemaKind::Command,
@@ -3226,17 +3557,21 @@ mod tests {
                 serde_json::json!({"type":"object"}),
             ),
         )?;
-        builder.register_system(RestrictedMove {
-            command: command.clone(),
-            property: property.clone(),
-            allowed: allowed.clone(),
-            item: x,
-        })?;
+        builder.register_system(
+            domain.clone(),
+            RestrictedMove {
+                command: command.clone(),
+                property: property.clone(),
+                allowed: allowed.clone(),
+                item: x,
+            },
+        )?;
         let runtime = builder.start()?;
-        runtime.register_property_definitions(&[(owner.instance_id.clone(), definition)])?;
+        runtime.register_property_definitions(&[(owner.instance_id.clone(), false, definition)])?;
         for point in ["fixture/move", "fixture/move-alternate"] {
             let client: WorldRuntimeClient = runtime.client();
             let schema = command.clone();
+            let target = domain.clone();
             engine.declare_transport_contribution(&domain, point, move |query, caller| {
                 let bytes = query.payload().expect("domain payload").to_bytes();
                 let mut payload: serde_json::Value =
@@ -3244,7 +3579,10 @@ mod tests {
                 // Domain entry owns the attestation; a claimed caller is overwritten.
                 payload["caller"] = serde_json::to_value(caller).expect("attested caller");
                 let committed = client
-                    .submit(WorldCommand::system(schema.clone(), payload))
+                    .submit(
+                        target.clone(),
+                        WorldCommand::system(schema.clone(), payload),
+                    )
                     .and_then(|ticket| ticket.wait())
                     .is_ok();
                 query
@@ -4140,11 +4478,17 @@ mod tests {
         let command_schema: SchemaKey = "test.native-command@1".parse()?;
         let property_schema: SchemaKey = "test.native-property@1".parse()?;
         let owner = ExtensionId::new("test.native-system");
+        let target = ComponentPrincipal {
+            instance_id: ExtensionInstanceId::new(owner.as_str()),
+            component_id: ComponentId::new("runtime"),
+            activation: 1,
+        };
         let observed = Arc::new(Mutex::new(Vec::new()));
         let created = Arc::new(Mutex::new(Vec::new()));
         let mut builder = WorldRuntimeBuilder::new(home.open_world_storage(world.id)?);
         builder.register_runtime_schema(
             ExtensionInstanceId::new(owner.as_str()),
+            false,
             RuntimeSchemaDefinition::new(
                 command_schema.clone(),
                 SchemaKind::Command,
@@ -4156,15 +4500,19 @@ mod tests {
                 }),
             ),
         )?;
-        builder.register_system(RecordingWorldSystem {
-            command_schema: command_schema.clone(),
-            property_schema: property_schema.clone(),
-            observed: Arc::clone(&observed),
-            created: Arc::clone(&created),
-        })?;
+        builder.register_system(
+            target.clone(),
+            RecordingWorldSystem {
+                command_schema: command_schema.clone(),
+                property_schema: property_schema.clone(),
+                observed: Arc::clone(&observed),
+                created: Arc::clone(&created),
+            },
+        )?;
         let runtime = builder.start()?;
         runtime.register_property_definitions(&[(
             ExtensionInstanceId::new(owner.as_str()),
+            false,
             PropertyDefinition::new(
                 property_schema.clone(),
                 owner,
@@ -4186,6 +4534,7 @@ mod tests {
         assert!(matches!(
             host.submit_interactive_world_command(
                 world.id,
+                target.clone(),
                 principal,
                 WorldCommand::system(
                     command_schema.clone(),
@@ -4200,7 +4549,12 @@ mod tests {
             serde_json::json!({"kind": "committed"}),
         );
         assert!(matches!(
-            host.submit_interactive_world_command(world.id, PrincipalId::new(), good.clone()),
+            host.submit_interactive_world_command(
+                world.id,
+                target.clone(),
+                PrincipalId::new(),
+                good.clone()
+            ),
             Err(HostError::InteractiveWorldCommandPrincipalMismatch)
         ));
         assert!(
@@ -4210,7 +4564,8 @@ mod tests {
                 .is_empty()
         );
         let expected_command_id = good.id();
-        let committed = host.submit_interactive_world_command(world.id, principal, good)?;
+        let committed =
+            host.submit_interactive_world_command(world.id, target.clone(), principal, good)?;
         assert_eq!(committed.command_id(), expected_command_id);
         let item = {
             let items = created
@@ -4239,7 +4594,10 @@ mod tests {
 
         let malformed =
             WorldCommand::interactive(command_schema, principal, serde_json::json!({"kind": 99}));
-        assert!(host.submit_world_command(world.id, malformed).is_err());
+        assert!(
+            host.submit_world_command(world.id, target, malformed)
+                .is_err()
+        );
         assert_eq!(
             created
                 .lock()
@@ -4310,7 +4668,7 @@ mod tests {
         let command =
             WorldCommand::system(command_schema, serde_json::json!({ "kind": "after-stop" }));
         assert!(matches!(
-            host.submit_world_command(world_id, command),
+            host.submit_world_command(world_id, ComponentPrincipal { instance_id: ExtensionInstanceId::new("missing"), component_id: ComponentId::new("runtime"), activation: 1 }, command),
             Err(HostError::WorldNotActive(id)) if id == world_id
         ));
         assert!(matches!(
@@ -4511,3 +4869,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod rtw_file_tests;

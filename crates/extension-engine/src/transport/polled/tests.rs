@@ -37,6 +37,139 @@ fn counted_recipient(
 }
 
 #[test]
+fn peer_routes_shared_point_without_pin_and_honors_later_pin() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world-a");
+    let a = context(&transport, "a", "world-a");
+    let b = context(&transport, "b", "world-a");
+    let foreign = context(&transport, "foreign", "world-b");
+    let point = "fixture/peers";
+    let a_entries = Arc::new(AtomicUsize::new(0));
+    let b_entries = Arc::new(AtomicUsize::new(0));
+    counted_recipient(&transport, &a, point, &a_entries)?;
+    counted_recipient(&transport, &b, point, &b_entries)?;
+    let begin = |target: &ExecutionContext| {
+        retry(|| transport.begin_query_peer(&caller, point, b"private", target.principal.clone()))
+    };
+    let query = begin(&a)?;
+    assert_eq!(
+        result(&transport, &caller, query)?,
+        vec![b"caller".to_vec()]
+    );
+    assert_eq!(a_entries.load(Ordering::Relaxed), 1);
+    assert_eq!(b_entries.load(Ordering::Relaxed), 0);
+    let query = begin(&b)?;
+    assert_eq!(
+        result(&transport, &caller, query)?,
+        vec![b"caller".to_vec()]
+    );
+    assert_eq!(b_entries.load(Ordering::Relaxed), 1);
+    assert!(matches!(begin(&foreign), Err(Error::Unavailable)));
+    let worker = PausedWork::install(&transport);
+    let queued = begin(&a)?;
+    worker.wait();
+    // Existing declarations conflict with a new authoritative owner. Inject a
+    // policy change under the same internal lock to exercise dispatch recheck.
+    transport.state.lock().unwrap().authoritative.insert(
+        (caller.scope.clone(), point.into()),
+        b.principal.component(),
+    );
+    drop(worker);
+    assert!(matches!(
+        result(&transport, &caller, queued),
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(begin(&a), Err(Error::NotSelected)));
+    let query = begin(&b)?;
+    assert_eq!(
+        result(&transport, &caller, query)?,
+        vec![b"caller".to_vec()]
+    );
+    assert_eq!(a_entries.load(Ordering::Relaxed), 1);
+    transport.revoke_instance(&b.principal.instance_id);
+    assert!(matches!(begin(&b), Err(Error::Unavailable)));
+    Ok(())
+}
+
+#[test]
+fn peer_polled_handoff_rechecks_identity_pin_and_caller() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world");
+    let a = context(&transport, "a", "world");
+    let b = context(&transport, "b", "world");
+    let point = "fixture/peer-polled";
+    let da = retry(|| transport.declare_polled(&a, point))?;
+    let db = retry(|| transport.declare_polled(&b, point))?;
+    let begin =
+        || retry(|| transport.begin_query_peer(&caller, point, b"secret", a.principal.clone()));
+    let query = begin()?;
+    let inbound = next(&transport, &a, da);
+    assert_eq!(inbound.payload, b"secret");
+    assert!(retry(|| transport.next_query(&b, db))?.is_none());
+    retry(|| transport.reply_query(&a, inbound.handle, Some(b"done".to_vec())))?;
+    assert_eq!(result(&transport, &caller, query)?, vec![b"done".to_vec()]);
+    let queued = begin()?;
+    wait_for(|| {
+        !transport.state.lock().unwrap().polled.declarations[&da]
+            .queued
+            .is_empty()
+    });
+    transport.state.lock().unwrap().authoritative.insert(
+        (caller.scope.clone(), point.into()),
+        b.principal.component(),
+    );
+    assert!(retry(|| transport.next_query(&a, da))?.is_none());
+    assert!(matches!(
+        result(&transport, &caller, queued),
+        Err(Error::Unavailable)
+    ));
+    transport.clear_authoritative_in_scope(&caller.scope);
+    let queued = begin()?;
+    wait_for(|| {
+        !transport.state.lock().unwrap().polled.declarations[&da]
+            .queued
+            .is_empty()
+    });
+    transport.revoke_instance(&caller.principal.instance_id);
+    assert!(retry(|| transport.next_query(&a, da))?.is_none());
+    assert!(matches!(
+        transport.poll_query(&caller, queued),
+        Err(Error::Inactive)
+    ));
+    Ok(())
+}
+
+#[test]
+fn peer_callback_rechecks_target_at_handoff() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world");
+    let provider = context(&transport, "provider", "world");
+    let entries = Arc::new(AtomicUsize::new(0));
+    let point = "fixture/peer-callback";
+    counted_recipient(&transport, &provider, point, &entries)?;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    *transport.before_callback.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        let _ = resume_rx.recv();
+    }));
+    let query = retry(|| {
+        transport.begin_query_peer(&caller, point, b"private", provider.principal.clone())
+    })?;
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    transport.revoke_instance(&provider.principal.instance_id);
+    let replacement = context(&transport, "provider", "world");
+    counted_recipient(&transport, &replacement, point, &entries)?;
+    resume_tx.send(()).unwrap();
+    assert!(matches!(
+        result(&transport, &caller, query),
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(entries.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
 fn test_directed_admission_uses_scoped_pin_and_exact_live_discovery_source() -> Result<(), Error> {
     let transport = Transport::default();
     let caller = context(&transport, "caller", "world-a");
@@ -857,12 +990,12 @@ fn test_caller_stop_and_queryable_close_revoke_queued_and_checked_out_routes() -
     let request = next(&transport, &provider, declaration);
     transport.revoke_instance(&caller.principal.instance_id);
     assert!(matches!(
-        transport.reply_query(&provider, request.handle, Some(b"stale".to_vec())),
+        retry(|| transport.reply_query(&provider, request.handle, Some(b"stale".to_vec()))),
         Err(Error::InvalidHandle)
     ));
     let replacement = context(&transport, "caller", "world");
     assert!(matches!(
-        transport.poll_query(&replacement, first),
+        retry(|| transport.poll_query(&replacement, first)),
         Err(Error::InvalidHandle)
     ));
     let first = retry(|| transport.begin_query(&replacement, "fixture/revoke", b"checked out"))?;
@@ -871,7 +1004,7 @@ fn test_caller_stop_and_queryable_close_revoke_queued_and_checked_out_routes() -
     wait_for(|| transport.state.lock().unwrap().polled.incoming.len() == 2);
     retry(|| transport.close_queryable(&provider, declaration))?;
     assert!(matches!(
-        transport.reply_query(&provider, request.handle, Some(b"late".to_vec())),
+        retry(|| transport.reply_query(&provider, request.handle, Some(b"late".to_vec()))),
         Err(Error::InvalidHandle)
     ));
     assert!(matches!(

@@ -102,13 +102,24 @@ impl ContributionDescriptor {
 
 /// Static declaration of one immutable versioned world schema.
 ///
-/// Ownership is intentionally absent from this extension-supplied value. The host
-/// assigns the current extension identity when committing the declaration.
+/// The extension selects an ownership mode; the Host supplies the actual instance
+/// identity and verifies artifact/component provenance for explicit sharing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorldSchemaContribution {
     key: SchemaKey,
     kind: SchemaKind,
+    ownership: WorldSchemaOwnership,
     definition_json: String,
+}
+
+/// Host-validated ownership of a World schema declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorldSchemaOwnership {
+    /// Only the declaring instance may use the schema.
+    Exclusive,
+    /// Copies of the same verified artifact and component share one data domain.
+    SharedArtifactComponent,
 }
 
 impl WorldSchemaContribution {
@@ -117,8 +128,28 @@ impl WorldSchemaContribution {
         Self {
             key,
             kind,
+            ownership: WorldSchemaOwnership::Exclusive,
             definition_json: definition_json.into(),
         }
+    }
+
+    /// Creates an explicitly shared declaration. The Host still verifies artifact provenance.
+    pub fn shared_artifact_component(
+        key: SchemaKey,
+        kind: SchemaKind,
+        definition_json: impl Into<String>,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            ownership: WorldSchemaOwnership::SharedArtifactComponent,
+            definition_json: definition_json.into(),
+        }
+    }
+
+    /// Returns the declared ownership mode.
+    pub const fn ownership(&self) -> WorldSchemaOwnership {
+        self.ownership
     }
 
     /// Returns the exact versioned schema identity.

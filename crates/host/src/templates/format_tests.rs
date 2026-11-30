@@ -42,6 +42,19 @@ fn accepts_exact_template_and_rejects_unknown_or_duplicate_fields() {
 }
 
 #[test]
+fn component_slot_defaults_to_package_default_and_accepts_named_copy() {
+    let mut data = descriptor();
+    let parsed = parse::<Descriptor>(&serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(parsed.components[0].default_slot);
+    data["components"].as_array_mut().unwrap().push(json!({
+        "slot":"chat-second","artifact":digest('a'),"enabled":false,"defaultSlot":false
+    }));
+    let parsed = parse::<Descriptor>(&serde_json::to_vec(&data).unwrap()).unwrap();
+    assert!(parsed.validate().is_ok());
+    assert!(!parsed.components[1].default_slot);
+}
+
+#[test]
 fn rejects_depth_and_byte_budget_before_typed_decode() {
     let deeply_nested = format!(
         "{{\"format\":1,\"properties\":[{{\"key\":\"story.card@1\",\"componentId\":\"backend\",\"schema\":{}0{},\"assetRefs\":\"native\",\"portable\":true}}]}}",

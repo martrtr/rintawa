@@ -24,6 +24,58 @@ use crate::{
 const MAX_PUBLISHED_PREFERENCE_BYTES: usize = 64 * 1024;
 
 impl ArtifactStoreHost for WasmHostState {
+    fn read_rtw_file(
+        &mut self,
+        digest: String,
+        path: String,
+        maximum_bytes: u32,
+    ) -> Result<Vec<u8>, super::ArtifactFileError> {
+        use super::ArtifactFileError as E;
+        use crate::host_access::RtwFileError as N;
+        if !self.host_access_active {
+            return Err(E::AccessNotActive);
+        }
+        let context = self.execution_context.as_ref().ok_or(E::AccessNotActive)?;
+        if context.scope.as_str() != "host" {
+            return Err(E::PermissionDenied);
+        }
+        self.runtime_permission_owner(RuntimePermission::CompositionRead)
+            .map_err(|e| match e {
+                RuntimePermissionCheck::Denied => E::PermissionDenied,
+                RuntimePermissionCheck::Unavailable => E::Unavailable,
+            })?;
+        if maximum_bytes == 0
+            || digest.len().saturating_add(path.len()) > self.max_host_message_bytes
+        {
+            return Err(E::InvalidRequest);
+        }
+        // Reuse the exact canonical identifiers accepted by archive access.
+        rintawa_artifacts::ArtifactDigest::parse(&digest).map_err(|_| E::InvalidRequest)?;
+        rintawa_artifacts::ArtifactPath::parse(&path).map_err(|_| E::InvalidRequest)?;
+        let cap = (maximum_bytes as usize)
+            .min(self.max_artifact_read_bytes)
+            .min(self.max_host_message_bytes);
+        let cap = u32::try_from(cap).map_err(|_| E::InvalidRequest)?;
+        if cap == 0 {
+            return Err(E::MessageTooLarge);
+        }
+        let bytes = self
+            .host_access
+            .artifact_store
+            .read_rtw_file(&digest, &path, cap)
+            .map_err(|e| match e {
+                N::InvalidRequest => E::InvalidRequest,
+                N::NotFound => E::NotFound,
+                N::MessageTooLarge => E::MessageTooLarge,
+                N::InvalidArtifact => E::InvalidArtifact,
+                N::Unavailable => E::Unavailable,
+            })?;
+        if bytes.len() > cap as usize {
+            return Err(E::MessageTooLarge);
+        }
+        Ok(bytes)
+    }
+
     fn list_rtw(
         &mut self,
         after: Option<String>,
@@ -630,6 +682,97 @@ fn map_user_resource_access_error(error: HostAccessError) -> UserResourceError {
 }
 
 impl WorldSessionsHost for WasmHostState {
+    fn begin_command(
+        &mut self,
+        world_id: String,
+        owner: super::WitPrincipal,
+        schema: String,
+        payload_json: String,
+    ) -> Result<u64, WorldSessionError> {
+        self.require_world_session_permission(RuntimePermission::WorldSessionWrite)?;
+        self.require_world_session_permission(RuntimePermission::RuntimePolicyWrite)?;
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?
+            .clone();
+        if context.scope.as_str() != "host" {
+            return Err(WorldSessionError::PermissionDenied);
+        }
+        self.consume_world_session_mutation_budget()?;
+        if world_id.len()
+            + owner.instance_id.len()
+            + owner.component_id.len()
+            + schema.len()
+            + payload_json.len()
+            > self.max_host_message_bytes
+        {
+            return Err(WorldSessionError::MessageTooLarge);
+        }
+        if self.world_data_tickets.len() >= 16 {
+            return Err(WorldSessionError::QueueFull);
+        }
+        let schema = schema.parse().map_err(|_| WorldSessionError::Rejected)?;
+        let payload = rintawa_sdk::json::decode_unique(payload_json.as_bytes())
+            .map_err(|_| WorldSessionError::Rejected)?;
+        let target = rintawa_sdk::contracts::ComponentPrincipal {
+            instance_id: owner.instance_id.into(),
+            component_id: owner.component_id.into(),
+            activation: owner.activation,
+        };
+        if target.activation == 0 {
+            return Err(WorldSessionError::Rejected);
+        }
+        let handle = super::NEXT_WORLD_DATA_TICKET
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .map_err(|_| WorldSessionError::Unavailable)?;
+        let ticket = self
+            .host_access
+            .world_data
+            .submit_administrative(&world_id, &target, schema, payload)
+            .map_err(map_world_session_access_error)?;
+        self.world_data_tickets
+            .insert(handle, super::OwnedWorldDataTicket { context, ticket });
+        Ok(handle)
+    }
+    fn poll_command(&mut self, handle: u64) -> Result<super::WitTicketStatus, WorldSessionError> {
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?;
+        let ticket = self
+            .world_data_tickets
+            .get(&handle)
+            .filter(|t| t.context == *context)
+            .ok_or(WorldSessionError::Rejected)?;
+        match ticket.ticket.try_wait() {
+            Ok(None) => Ok(super::WitTicketStatus::Pending),
+            Ok(Some(_)) => {
+                self.world_data_tickets.remove(&handle);
+                Ok(super::WitTicketStatus::Committed)
+            }
+            Err(error) => {
+                self.world_data_tickets.remove(&handle);
+                super::world_command_failure(error).map_err(|_| WorldSessionError::Unavailable)
+            }
+        }
+    }
+    fn close_command(&mut self, handle: u64) -> Result<(), WorldSessionError> {
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?;
+        if !self
+            .world_data_tickets
+            .get(&handle)
+            .is_some_and(|t| t.context == *context)
+        {
+            return Err(WorldSessionError::Rejected);
+        }
+        self.world_data_tickets.remove(&handle);
+        Ok(())
+    }
     fn begin_package_upload(&mut self, size: u64) -> Result<u64, WorldSessionError> {
         self.transfer_upload(size)
     }
@@ -1441,15 +1584,21 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         digest: String,
+        slot: Option<String>,
         enabled: Option<bool>,
     ) -> Result<WitCompositionActivation, CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(digest.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(digest.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .select_artifact_in_scope(&scope_id, &digest, enabled)
+            .select_artifact_in_scope(&scope_id, &digest, slot.as_deref(), enabled)
             .map(to_wit_composition_activation)
             .map_err(map_composition_access_error)
     }
@@ -1458,15 +1607,21 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         subject: String,
+        slot: Option<String>,
         enabled: bool,
     ) -> Result<(), CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(subject.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(subject.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .set_enabled_in_scope(&scope_id, &subject, enabled)
+            .set_enabled_in_scope(&scope_id, &subject, slot.as_deref(), enabled)
             .map_err(map_composition_access_error)
     }
 
@@ -1529,14 +1684,20 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         subject: String,
+        slot: Option<String>,
     ) -> Result<(), CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(subject.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(subject.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .remove_activation_in_scope(&scope_id, &subject)
+            .remove_activation_in_scope(&scope_id, &subject, slot.as_deref())
             .map_err(map_composition_access_error)
     }
 }
@@ -1690,6 +1851,7 @@ fn to_wit_world_summary(world: WorldSessionSummary) -> WitWorldSummary {
 fn to_wit_composition_activation(activation: CompositionActivation) -> WitCompositionActivation {
     WitCompositionActivation {
         subject: activation.subject,
+        slot: activation.slot,
         content: activation.content,
         name: activation.name,
         version: activation.version,

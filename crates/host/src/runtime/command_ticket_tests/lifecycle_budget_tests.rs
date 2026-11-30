@@ -183,10 +183,14 @@ fn test_busy_world_shutdown_retains_writer_drains_guest_commits_and_preserves_ot
         ))
     ));
     assert!(matches!(
-        client.submit(WorldCommand::system(
-            "fixture.create@1".parse()?,
-            json!({"item":ItemId::new()})
-        )),
+        client.submit(
+            ComponentPrincipal {
+                instance_id: ExtensionInstanceId::new("backend"),
+                component_id: "runtime".into(),
+                activation: 1
+            },
+            WorldCommand::system("fixture.create@1".parse()?, json!({"item":ItemId::new()}))
+        ),
         Err(rintawa_world_runtime::WorldRuntimeError::RuntimeStopped)
     ));
     assert!(matches!(

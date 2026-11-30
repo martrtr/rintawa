@@ -77,6 +77,10 @@ interface world-registration {
         property,
         command,
     }
+    enum schema-ownership {
+        exclusive,
+        shared-artifact-component,
+    }
 
     /// Failure while declaring immutable world metadata.
     variant error {
@@ -92,6 +96,7 @@ interface world-registration {
         id: string,
         version: u32,
         kind: schema-kind,
+        ownership: schema-ownership,
         definition-json: string,
     ) -> result<_, error>;
 }
@@ -186,6 +191,10 @@ interface runtime-context {
 
     current: func() -> result<context, error>;
     selected-providers: func(contract-id: string, version: u32) -> result<list<principal>, error>;
+
+    /// Finds one live same-scope implementation, independently of default role selection.
+    /// Lookup does not grant operation, network or secret authority.
+    resolve-provider: func(contract-id: string, version: u32, instance-id: string, component-id: string) -> result<option<principal>, error>;
 }
 
 /// Owner-scoped cooperative background tasks.
@@ -382,6 +391,16 @@ interface artifact-store {
     /// strictly after the optional opaque key. Not a pinned snapshot or integrity check.
     list-rtw: func(after: option<string>, limit: u32) -> result<list<stored-artifact>, error>;
 
+    /// Failure reading one exact local archive member.
+    enum file-error {
+        access-not-active, permission-denied, invalid-request, not-found,
+        message-too-large, invalid-artifact, unavailable,
+    }
+
+    /// Host-only composition-read access. Path is canonical and archive-root-relative.
+    /// Returns complete bytes within both caller and Host limits; never truncates.
+    read-rtw-file: func(digest: string, path: string, maximum-bytes: u32) -> result<list<u8>, file-error>;
+
     /// Validates and imports RTW bytes without selecting them for activation.
     import-rtw: func(bytes: list<u8>) -> result<imported-artifact, error>;
 }
@@ -496,6 +515,16 @@ interface user-resources {
 /// Generic persistent-world catalog and deferred runtime lifecycle control.
 interface world-sessions {
     use asset-store.{asset-ref};
+    use world-data.{ticket-status};
+    use runtime-context.{principal};
+
+    /// Trusted local Host administration only: baseline scope, both
+    /// world-session-write and runtime-policy-write. The owner System receives
+    /// a Host-attested administrative origin; payloads cannot claim it.
+    begin-command: func(world-id: string, owner: principal, schema: string, payload-json: string) -> result<u64, error>;
+    /// Original principal/activation may reconcile/close after permission revocation.
+    poll-command: func(handle: u64) -> result<ticket-status, error>;
+    close-command: func(handle: u64) -> result<_, error>;
 
     /// One persistent world plus host-owned catalog metadata and runtime lifecycle status.
     record summary {
@@ -616,6 +645,7 @@ interface composition {
     /// One exact activation selected in the host profile.
     record activation {
         subject: string,
+        slot: option<string>,
         content: string,
         name: string,
         version: option<string>,
@@ -670,11 +700,13 @@ interface scoped-composition {
     select-artifact: func(
         scope-id: string,
         digest: string,
+        slot: option<string>,
         enabled: option<bool>,
     ) -> result<activation, error>;
     set-enabled: func(
         scope-id: string,
         subject: string,
+        slot: option<string>,
         enabled: bool,
     ) -> result<_, error>;
 
@@ -695,7 +727,7 @@ interface scoped-composition {
         contract-version: u32,
     ) -> result<_, error>;
 
-    remove-activation: func(scope-id: string, subject: string) -> result<_, error>;
+    remove-activation: func(scope-id: string, subject: string, slot: option<string>) -> result<_, error>;
 }
 
 /// Administrative runtime permission policy for exact baseline components.
@@ -894,6 +926,8 @@ interface transport {
     /// Admits a query only for the live principal at an existing scoped Host pin.
     /// A begin error dispatches nothing. A handle does not guarantee delivery.
     begin-query-to: func(point: string, payload: list<u8>, expected: principal) -> result<u64, error>;
+    /// Exact live same-scope peer; an existing authoritative pin still applies.
+    begin-query-peer: func(point: string, payload: list<u8>, expected: principal) -> result<u64, error>;
     poll-query: func(handle: u64) -> result<option<list<list<u8>>>, error>;
     /// Consumes the same result as poll-query and verifies each live responder.
     /// Fails with unavailable if any successful reply lacks a live same-scope source.

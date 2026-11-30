@@ -107,13 +107,13 @@ fn test_should_commit_items_and_properties_atomically() -> Result<()> {
     let system = ScriptedSystem::new(schemas.command.clone(), changes);
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
     let submitted = command(&schemas.command, principal, serde_json::json!({}));
     let command_id = submitted.id();
-    let outcome = runtime.submit(submitted)?.wait()?;
+    let outcome = runtime.submit(common::target(), submitted)?.wait()?;
     assert_eq!(outcome.command_id(), command_id);
 
     let snapshot = runtime.snapshot()?;
@@ -167,15 +167,18 @@ fn test_should_roll_back_when_a_later_property_is_invalid() -> Result<()> {
     let system = ScriptedSystem::new(schemas.command.clone(), changes);
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "kind": "invalid-property" }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "kind": "invalid-property" }),
+        ),
+    )?;
     let error = ticket
         .wait()
         .expect_err("invalid property payload must fail the whole command");
@@ -220,15 +223,18 @@ fn test_should_reject_unregistered_property_before_commit() -> Result<()> {
     let system = ScriptedSystem::new(schemas.command.clone(), changes);
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "kind": "unknown-property" }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "kind": "unknown-property" }),
+        ),
+    )?;
     let error = ticket
         .wait()
         .expect_err("unregistered property must fail the whole command");
@@ -271,15 +277,18 @@ fn test_should_roll_back_when_storage_rejects_a_later_change() -> Result<()> {
     let system = ScriptedSystem::new(schemas.command.clone(), changes);
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "kind": "dangling-relation" }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "kind": "dangling-relation" }),
+        ),
+    )?;
     let error = ticket
         .wait()
         .expect_err("dangling relation must fail the whole command");
@@ -333,7 +342,7 @@ fn test_should_evaluate_against_pinned_snapshot() -> Result<()> {
         observed: Arc::clone(&observed),
     };
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
@@ -345,7 +354,7 @@ fn test_should_evaluate_against_pinned_snapshot() -> Result<()> {
             serde_json::json!({ "next": next }),
         );
         let command_id = submitted.id();
-        tickets.push((command_id, runtime.submit(submitted)?));
+        tickets.push((command_id, runtime.submit(common::target(), submitted)?));
     }
     for (command_id, ticket) in tickets {
         assert_eq!(ticket.wait()?.command_id(), command_id);

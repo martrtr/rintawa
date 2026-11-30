@@ -20,7 +20,7 @@ use rintawa_world_runtime::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex, mpsc},
     time::Duration,
@@ -209,11 +209,13 @@ impl Fixture {
             if schema.kind == SchemaKind::Property {
                 definitions.push((
                     schema.declarer.instance_id,
+                    schema.shared,
                     PropertyDefinition::new(schema.key, schema.owner, schema.definition),
                 ));
             } else {
                 builder.register_runtime_schema(
                     schema.declarer.instance_id.clone(),
+                    schema.shared,
                     RuntimeSchemaDefinition::new(
                         schema.key.clone(),
                         schema.kind,
@@ -221,12 +223,19 @@ impl Fixture {
                         schema.definition,
                     ),
                 )?;
-                owners.insert(schema.key.clone(), schema.declarer);
-                builder.register_system(GatedSystem {
-                    schema: schema.key,
-                    endpoint: endpoint.clone(),
-                    gate: self.gate.clone(),
-                })?;
+                let target = self.engine.active_component_principal(&schema.declarer)?;
+                owners
+                    .entry(schema.key.clone())
+                    .or_insert_with(BTreeSet::new)
+                    .insert(target.clone());
+                builder.register_system(
+                    target,
+                    GatedSystem {
+                        schema: schema.key,
+                        endpoint: endpoint.clone(),
+                        gate: self.gate.clone(),
+                    },
+                )?;
             }
         }
         let runtime = builder.start()?;
@@ -497,23 +506,34 @@ fn test_guest_stale_and_foreign_ticket_handles_fail_after_stop_trap_and_reload()
     assert_ne!(old, foreign);
     assert_eq!(other.poll(old)?, json!({"error":"invalid-request"}));
     assert_eq!(fixture.close(foreign)?, json!({"error":"invalid-request"}));
+    let retired_endpoint = fixture.engine.world_system_endpoint(&fixture.backend)?;
+    let snapshot = fixture.runtime.as_ref().unwrap().snapshot()?;
     fixture
         .engine
         .stop_extension_instance(&fixture.backend.instance_id)?;
     fixture
         .engine
         .start_extension_instance(&fixture.backend.instance_id)?;
+    assert!(matches!(
+        retired_endpoint.evaluate(
+            snapshot,
+            &WorldCommand::system("fixture.create@1".parse()?, json!({"item":ItemId::new()}))
+        ),
+        Err(SystemError::Failed(_))
+    ));
     assert_eq!(fixture.poll(old)?, json!({"error":"invalid-request"}));
-    let before_reload = fixture.submit("fixture.create@1", ItemId::new())?;
-    fixture.flush()?;
+    assert_eq!(
+        fixture.call(
+            json!({"op":"submit","schema":"fixture.create@1","item":ItemId::new().to_string()})
+        )?,
+        json!({"error":"access-denied"})
+    );
     fixture.reload()?;
     let after_reload = fixture.submit("fixture.create@1", ItemId::new())?;
     fixture.flush()?;
-    assert_ne!(after_reload, before_reload);
-    assert_eq!(
-        fixture.poll(before_reload)?,
-        json!({"error":"invalid-request"})
-    );
+    assert_ne!(after_reload, old);
+    let quarantined_endpoint = fixture.engine.world_system_endpoint(&fixture.backend)?;
+    let snapshot = fixture.runtime.as_ref().unwrap().snapshot()?;
     // Invoke the trapping backend directly so failure does not trap the forwarder.
     assert!(matches!(
         fixture.engine.query_transport_contributions(
@@ -522,6 +542,13 @@ fn test_guest_stale_and_foreign_ticket_handles_fail_after_stop_trap_and_reload()
             br#"{"op":"trap"}"#
         ),
         Err(TransportError::Unavailable)
+    ));
+    assert!(matches!(
+        quarantined_endpoint.evaluate(
+            snapshot,
+            &WorldCommand::system("fixture.create@1".parse()?, json!({"item":ItemId::new()}))
+        ),
+        Err(SystemError::Failed(_))
     ));
     fixture.reload()?;
     assert_eq!(
@@ -597,13 +624,21 @@ fn test_guest_stop_releases_pending_tickets_without_cancelling_admitted_work() -
         fixture.call(json!({"op":"last"}))?,
         json!({"error":"invalid-request"})
     );
+    assert_eq!(
+        fixture.call(
+            json!({"op":"submit","schema":"fixture.create@1","item":ItemId::new().to_string()})
+        )?,
+        json!({"error":"access-denied"})
+    );
+    pause.resume();
+    fixture.flush()?;
+    fixture.reload()?;
     let mut current_tickets = Vec::new();
     for _ in 0..16 {
         let item = ItemId::new();
         current_tickets.push(fixture.submit("fixture.create@1", item)?);
         items.push(item);
     }
-    pause.resume();
     fixture.flush()?;
     for ticket in old_tickets {
         assert_eq!(fixture.close(ticket)?, json!({"error":"invalid-request"}));
@@ -611,7 +646,7 @@ fn test_guest_stop_releases_pending_tickets_without_cancelling_admitted_work() -
     for ticket in current_tickets {
         assert_eq!(fixture.poll(ticket)?["state"], "committed");
     }
-    for item in items {
+    for item in items.into_iter().skip(16) {
         assert!(
             fixture
                 .runtime

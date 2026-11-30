@@ -91,7 +91,13 @@ fn attach_target(host: &mut HostRuntime, observed: &Observed) -> anyhow::Result<
     Ok(())
 }
 
-fn install(root: &Path, home: &HostHome, world: WorldId, id: &str) -> anyhow::Result<ComponentRef> {
+fn install(
+    root: &Path,
+    home: &HostHome,
+    host: &mut HostRuntime,
+    world: WorldId,
+    id: &str,
+) -> anyhow::Result<ComponentRef> {
     let source = root.join(id);
     std::fs::create_dir(&source)?;
     std::fs::write(
@@ -119,8 +125,20 @@ secret-read = ["ai.*"]
     let output = root.join(format!("{id}.rtw"));
     rintawa_artifacts::pack_directory(source, &output, rintawa_artifacts::RtwLimits::default())?;
     let package = home.install_local_rtw(&output, Some(false))?.activation;
-    let activation = home.select_world_stored_rtw(world, &package.digest, Some(true))?;
-    Ok(ComponentRef::new(activation.instance_id, "backend"))
+    let selected = host.configure_world_activation_group(
+        home,
+        world,
+        &[crate::WorldActivationEdit {
+            subject: id.into(),
+            slot: None,
+            expected: None,
+            selection: Some((package.digest, true)),
+        }],
+    )?;
+    Ok(ComponentRef::new(
+        selected.last().expect("new activation").instance_id.clone(),
+        "backend",
+    ))
 }
 
 #[test]
@@ -131,14 +149,14 @@ fn two_extensions_share_rotation_restart_rebind_and_disconnect_without_foreign_a
     home.select_secret_backend(crate::SecretBackend::LocalFile)?;
     let world = home.create_world()?.id;
     let scope = world_runtime_scope_id(world);
-    let a = install(root.path(), &home, world, "fixture.first")?;
-    let b = install(root.path(), &home, world, "fixture.second")?;
-    let _c = install(root.path(), &home, world, "fixture.unapproved")?;
-    let secret = home.create_shared_secret("shared", &SecretValue::new("shared sentinel"))?;
-    let other = home.create_shared_secret("other", &SecretValue::new("other sentinel"))?;
     let observed = Observed::default();
     let mut host = HostRuntime::start(&home)?;
     attach_target(&mut host, &observed)?;
+    let a = install(root.path(), &home, &mut host, world, "fixture.first")?;
+    let b = install(root.path(), &home, &mut host, world, "fixture.second")?;
+    let _c = install(root.path(), &home, &mut host, world, "fixture.unapproved")?;
+    let secret = home.create_shared_secret("shared", &SecretValue::new("shared sentinel"))?;
+    let other = home.create_shared_secret("other", &SecretValue::new("other sentinel"))?;
     host.activate_world(&home, world)?;
     let slot = SecretPath::parse("ai.selected")?;
     let target_a = host.secret_consumer_target(&scope, &a).unwrap();

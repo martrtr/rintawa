@@ -101,7 +101,7 @@ pub struct EngineRegistrationContext<'a> {
     identity: ComponentIdentity,
     logger: EngineLogger,
     buffers: RegistrationBuffers<'a>,
-    active_contribution_ids: &'a HashSet<(RuntimeScopeId, ContributionId)>,
+    active_contribution_ids: &'a HashSet<(RuntimeScopeId, ExtensionInstanceId, ContributionId)>,
 }
 
 impl<'a> EngineRegistrationContext<'a> {
@@ -109,7 +109,7 @@ impl<'a> EngineRegistrationContext<'a> {
     pub(crate) fn new(
         identity: ComponentIdentity,
         buffers: RegistrationBuffers<'a>,
-        active_contribution_ids: &'a HashSet<(RuntimeScopeId, ContributionId)>,
+        active_contribution_ids: &'a HashSet<(RuntimeScopeId, ExtensionInstanceId, ContributionId)>,
     ) -> Self {
         let logger = EngineLogger::new(identity.clone());
         Self {
@@ -145,14 +145,15 @@ impl<'a> ComponentContext for EngineRegistrationContext<'a> {
 
 impl<'a> RegistrationContext for EngineRegistrationContext<'a> {
     fn register(&mut self, contribution: ContributionDescriptor) -> ExtensionResult<()> {
-        if self
-            .active_contribution_ids
-            .contains(&(self.identity.scope_id.clone(), contribution.id.clone()))
-            || self
-                .buffers
-                .contributions
-                .iter()
-                .any(|c| c.id == contribution.id)
+        if self.active_contribution_ids.contains(&(
+            self.identity.scope_id.clone(),
+            self.identity.instance_id.clone(),
+            contribution.id.clone(),
+        )) || self
+            .buffers
+            .contributions
+            .iter()
+            .any(|c| c.id == contribution.id)
         {
             return Err(ExtensionError::DuplicateContribution(
                 contribution.id.as_str().to_string(),

@@ -17,8 +17,9 @@ use std::{
 use rintawa_sdk::{
     context::{ComponentContext, RegistrationContext},
     contracts::{
-        ComponentPrincipal, ContractConsumer, ContractDefinition, ContractGrantRequirement,
-        ContractKey, ContractProvider, ContractResolutionPolicy, ContractVersion,
+        ComponentPrincipal, ComponentRef, ContractConsumer, ContractDefinition,
+        ContractGrantRequirement, ContractKey, ContractProvider, ContractResolutionPolicy,
+        ContractVersion,
     },
     contributions::{ContributionDescriptor, ContributionKind, WorldSchemaContribution},
     errors::{ExtensionError, ExtensionResult},
@@ -139,7 +140,7 @@ mod world_system_bindings {
 use bindings::Plugin;
 use bindings::rintawa::engine::{
     artifact_store::{
-        Error as ArtifactStoreError, Host as ArtifactStoreHost,
+        Error as ArtifactStoreError, FileError as ArtifactFileError, Host as ArtifactStoreHost,
         ImportedArtifact as WitImportedArtifact, StoredArtifact as WitStoredArtifact,
     },
     asset_store::{AssetRef as WitAssetRef, Error as AssetStoreError, Host as AssetStoreHost},
@@ -191,7 +192,8 @@ use bindings::rintawa::engine::{
     },
     world_data::{Error as WorldDataError, Host as WorldDataHost, TicketStatus as WitTicketStatus},
     world_registration::{
-        Error as WorldRegistrationError, Host as WorldRegistrationHost, SchemaKind as WitSchemaKind,
+        Error as WorldRegistrationError, Host as WorldRegistrationHost,
+        SchemaKind as WitSchemaKind, SchemaOwnership as WitSchemaOwnership,
     },
     world_sessions::{
         Error as WorldSessionError, Host as WorldSessionsHost, Summary as WitWorldSummary,
@@ -292,6 +294,7 @@ pub struct WasmHostState {
     execution_target_registration_active: bool,
     pending_execution_targets: Vec<String>,
     world_system_snapshot: Option<WorldSnapshot>,
+    world_system_context: Option<ExecutionContext>,
     world_data_access_active: bool,
     world_data_tickets: HashMap<u64, OwnedWorldDataTicket>,
     resource_limits: budget::LinearMemoryLimiter,
@@ -469,6 +472,7 @@ impl WasmHostState {
             execution_target_registration_active: false,
             pending_execution_targets: Vec::new(),
             world_system_snapshot: None,
+            world_system_context: None,
             world_data_access_active: false,
             world_data_tickets: HashMap::new(),
             resource_limits: budget::LinearMemoryLimiter::new(budget, pair, memory),
@@ -627,21 +631,28 @@ impl WasmHostState {
         self.pending_execution_targets.clear();
         self.pending_transport_points.clear();
         self.world_system_snapshot = None;
+        self.world_system_context = None;
         self.world_data_access_active = false;
     }
 
-    fn begin_world_system_execution(&mut self, snapshot: WorldSnapshot) -> ExtensionResult<()> {
+    fn begin_world_system_execution(
+        &mut self,
+        snapshot: WorldSnapshot,
+        context: ExecutionContext,
+    ) -> ExtensionResult<()> {
         if self.world_system_snapshot.is_some() {
             return Err(ExtensionError::Message(String::from(
                 "WASM World System execution is already active",
             )));
         }
         self.world_system_snapshot = Some(snapshot);
+        self.world_system_context = Some(context);
         Ok(())
     }
 
     fn finish_world_system_execution(&mut self) {
         self.world_system_snapshot = None;
+        self.world_system_context = None;
     }
 
     fn world_system_snapshot(&self) -> Result<&WorldSnapshot, WorldSystemSnapshotError> {
@@ -1221,7 +1232,13 @@ impl WasmHostState {
 
 impl RuntimeContextHost for WasmHostState {
     fn current(&mut self) -> Result<WitRuntimeContext, RuntimeContextError> {
-        let context = self.active_execution_context()?;
+        let context = if self.world_system_snapshot.is_some() {
+            self.world_system_context
+                .as_ref()
+                .ok_or(RuntimeContextError::AccessNotActive)?
+        } else {
+            self.active_execution_context()?
+        };
         let world_id = self
             .host_access
             .runtime_context
@@ -1235,6 +1252,34 @@ impl RuntimeContextHost for WasmHostState {
             world_id: world_id.map(|id| id.to_string()),
             principal: wit_principal(context.principal.clone()),
         })
+    }
+
+    fn resolve_provider(
+        &mut self,
+        contract_id: String,
+        version: u32,
+        instance_id: String,
+        component_id: String,
+    ) -> Result<Option<WitPrincipal>, RuntimeContextError> {
+        let executing = self.active_execution_context()?;
+        if version == 0
+            || [&contract_id, &instance_id, &component_id]
+                .iter()
+                .any(|value| value.is_empty() || value.len() > 256)
+        {
+            return Err(RuntimeContextError::Rejected);
+        }
+        let contract = ContractKey::new(contract_id, ContractVersion::new(version));
+        let owner = ComponentRef::new(instance_id, component_id);
+        self.transport
+            .contexts
+            .resolve_provider(executing, &contract, &owner, &self.secrets)
+            .map(|principal| principal.map(wit_principal))
+            .map_err(|error| match error {
+                TransportError::Inactive => RuntimeContextError::AccessNotActive,
+                TransportError::Unavailable => RuntimeContextError::Unavailable,
+                _ => RuntimeContextError::Rejected,
+            })
     }
 
     fn selected_providers(
@@ -1423,6 +1468,7 @@ impl WorldRegistrationHost for WasmHostState {
         id: String,
         version: u32,
         kind: WitSchemaKind,
+        ownership: WitSchemaOwnership,
         definition_json: String,
     ) -> Result<(), WorldRegistrationError> {
         if id.len().saturating_add(definition_json.len()) > self.max_host_message_bytes {
@@ -1435,7 +1481,15 @@ impl WorldRegistrationHost for WasmHostState {
             WitSchemaKind::Property => SchemaKind::Property,
             WitSchemaKind::Command => SchemaKind::Command,
         };
-        self.queue_world_schema(WorldSchemaContribution::new(key, kind, definition_json))
+        let contribution = match ownership {
+            WitSchemaOwnership::Exclusive => {
+                WorldSchemaContribution::new(key, kind, definition_json)
+            }
+            WitSchemaOwnership::SharedArtifactComponent => {
+                WorldSchemaContribution::shared_artifact_component(key, kind, definition_json)
+            }
+        };
+        self.queue_world_schema(contribution)
     }
 }
 
@@ -1664,7 +1718,7 @@ impl WorldDataHost for WasmHostState {
 
     fn submit(&mut self, schema: String, payload_json: String) -> Result<u64, WorldDataError> {
         let (scope, _) = self.world_data_identity()?;
-        let owner = self
+        let _owner = self
             .current_execution_owner()
             .ok_or(WorldDataError::AccessNotActive)?;
         self.check_world_data_bytes(payload_json.len().saturating_add(schema.len()))?;
@@ -1688,7 +1742,7 @@ impl WorldDataHost for WasmHostState {
         let ticket = self
             .host_access
             .world_data
-            .submit(scope, owner, schema, payload)
+            .submit(scope, &context.principal, schema, payload)
             .map_err(map_world_data_error)?;
         self.world_data_tickets
             .insert(handle, OwnedWorldDataTicket { context, ticket });
@@ -1822,6 +1876,25 @@ impl TransportHost for WasmHostState {
     ) -> Result<u64, TransportApiError> {
         self.transport
             .begin_query_to(
+                self.polled_transport_context()?,
+                &point,
+                &payload,
+                ComponentPrincipal {
+                    instance_id: ExtensionInstanceId::new(expected.instance_id),
+                    component_id: ComponentId::new(expected.component_id),
+                    activation: expected.activation,
+                },
+            )
+            .map_err(map_transport_error)
+    }
+    fn begin_query_peer(
+        &mut self,
+        point: String,
+        payload: Vec<u8>,
+        expected: WitPrincipal,
+    ) -> Result<u64, TransportApiError> {
+        self.transport
+            .begin_query_peer(
                 self.polled_transport_context()?,
                 &point,
                 &payload,
@@ -2179,6 +2252,7 @@ impl WasmRuntimeEngine {
 
         Plugin::add_to_linker(&mut linker, |state: &mut WasmHostState| state)?;
 
+        let world_system_active = Arc::new(AtomicBool::new(false));
         Ok(WasmComponent {
             id,
             engine: self.engine.clone(),
@@ -2189,7 +2263,7 @@ impl WasmRuntimeEngine {
             task_handler_available,
             transport_handler_available,
             world_system_handler_available,
-            world_system_active: Arc::new(AtomicBool::new(false)),
+            world_system_active: world_system_active.clone(),
             system_runtime: Arc::new(Mutex::new(WasmSystemRuntime { instance: None })),
             pair_memory: Arc::new(budget::MemoryBudget::new(self.budget.max_memory_bytes)),
             budget: self.budget.clone(),
@@ -2198,6 +2272,7 @@ impl WasmRuntimeEngine {
                 instance: None,
                 failed_lifecycle_callback: None,
                 active: false,
+                world_system_active,
             })),
         })
     }
@@ -2264,8 +2339,9 @@ pub struct WasmComponent {
 
 /// A live, host-mediated entry point for one active WASM World System.
 ///
-/// The endpoint carries no World identity, principal, or mutation capability.
-/// The Host supplies its owner-scoped pinned snapshot for each evaluation.
+/// The endpoint pins its Host-attested owner activation and runtime scope.
+/// The Host supplies the owner-scoped snapshot for each evaluation; the endpoint
+/// cannot write World data independently of the single-writer transaction.
 #[derive(Clone)]
 pub struct WasmWorldSystemEndpoint {
     engine: Engine,
@@ -2274,6 +2350,7 @@ pub struct WasmWorldSystemEndpoint {
     host_services: WasmHostServices,
     budget: WasmExecutionBudget,
     active: Arc<AtomicBool>,
+    execution_context: ExecutionContext,
     pair_memory: Arc<budget::MemoryBudget>,
     runtime: Arc<Mutex<WasmSystemRuntime>>,
 }
@@ -2294,7 +2371,10 @@ impl WasmComponent {
 
     /// Returns this component's authoritative World System entry point when it
     /// exports the dedicated callback interface.
-    pub fn world_system_endpoint(&self) -> Option<WasmWorldSystemEndpoint> {
+    pub(crate) fn world_system_endpoint(
+        &self,
+        execution_context: ExecutionContext,
+    ) -> Option<WasmWorldSystemEndpoint> {
         self.world_system_handler_available
             .then(|| WasmWorldSystemEndpoint {
                 engine: self.engine.clone(),
@@ -2303,6 +2383,7 @@ impl WasmComponent {
                 host_services: self.host_services.clone(),
                 budget: self.budget.clone(),
                 active: self.world_system_active.clone(),
+                execution_context,
                 runtime: self.system_runtime.clone(),
                 pair_memory: self.pair_memory.clone(),
             })
@@ -2424,6 +2505,7 @@ impl WasmWorldSystemEndpoint {
             "id": command.id().to_string(),
             "schema": command.schema().to_string(),
             "payload": command.payload(),
+            "origin": command.origin(),
         }))
         .map_err(|error| SystemError::Failed(format!("could not encode World command: {error}")))?;
         if command_json.len() > self.budget.max_host_message_bytes {
@@ -2480,7 +2562,7 @@ impl WasmWorldSystemEndpoint {
         instance
             .store
             .data_mut()
-            .begin_world_system_execution(snapshot)
+            .begin_world_system_execution(snapshot, self.execution_context.clone())
             .map_err(|error| SystemError::Failed(error.to_string()))?;
 
         let response = instance
@@ -2518,10 +2600,12 @@ struct WasmSharedRuntime {
     instance: Option<WasmInstance>,
     failed_lifecycle_callback: Option<&'static str>,
     active: bool,
+    world_system_active: Arc<AtomicBool>,
 }
 
 impl WasmSharedRuntime {
     fn quarantine(&mut self, callback: &'static str) {
+        self.world_system_active.store(false, Ordering::Release);
         if let Some(instance) = self.instance.as_ref()
             && let Some(context) = instance.store.data().activation_context.as_ref()
         {
@@ -2827,8 +2911,10 @@ impl Component for WasmComponent {
 
         if pending_targets.is_empty() {
             self.active = true;
-            self.world_system_active.store(true, Ordering::Release);
-            self.runtime()?.active = true;
+            self.world_system_active = Arc::new(AtomicBool::new(true));
+            let mut runtime = self.runtime()?;
+            runtime.world_system_active = self.world_system_active.clone();
+            runtime.active = true;
             return Ok(());
         }
 
@@ -2853,8 +2939,10 @@ impl Component for WasmComponent {
             }
         }
         self.active = true;
-        self.world_system_active.store(true, Ordering::Release);
-        self.runtime()?.active = true;
+        self.world_system_active = Arc::new(AtomicBool::new(true));
+        let mut runtime = self.runtime()?;
+        runtime.world_system_active = self.world_system_active.clone();
+        runtime.active = true;
         Ok(())
     }
 

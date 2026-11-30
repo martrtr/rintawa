@@ -30,6 +30,84 @@ fn test_scope_id() -> RuntimeScopeId {
     RuntimeScopeId::new("test")
 }
 
+#[test]
+fn administrative_owner_commands_require_both_capabilities_and_baseline_scope() {
+    for scope in ["host", "world:01a22377-6b7a-7230-a4c6-eb013c90ace1"] {
+        let secrets = SecretManager::with_vault(Arc::new(InMemorySecretVault::default()));
+        let mut state = WasmHostState::with_host_services_and_budget(
+            ComponentId::new("admin"),
+            WasmHostServices::standalone(secrets),
+            false,
+            &WasmExecutionBudget::default(),
+        );
+        let owner = rintawa_sdk::contracts::ComponentRef::new(test_instance_id(), "admin");
+        state
+            .transport
+            .contexts
+            .begin(owner.clone(), RuntimeScopeId::new(scope))
+            .unwrap();
+        state
+            .transport
+            .contexts
+            .activate_instance(&owner.instance_id);
+        state
+            .begin_registration(
+                ExtensionId::new("fixture.admin"),
+                test_instance_id(),
+                RuntimeScopeId::new(scope),
+            )
+            .unwrap();
+        state.finish_registration().unwrap();
+        state.begin_guest_execution();
+        let begin = |state: &mut WasmHostState| {
+            WorldSessionsHost::begin_command(
+                state,
+                "01a22377-6b7a-7230-a4c6-eb013c90ace1".into(),
+                WitPrincipal {
+                    instance_id: "fixture".into(),
+                    component_id: "runtime".into(),
+                    activation: 1,
+                },
+                "fixture.configure@1".into(),
+                "{}".into(),
+            )
+        };
+        assert!(matches!(
+            begin(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner.clone(), RuntimePermission::WorldSessionWrite)
+            .unwrap();
+        assert!(matches!(
+            begin(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner, RuntimePermission::RuntimePolicyWrite)
+            .unwrap();
+        if scope == "host" {
+            // The standalone native service rejects the actual command. Reaching
+            // that service requires both capabilities, not a payload role flag.
+            assert!(matches!(
+                begin(&mut state),
+                Err(WorldSessionError::Rejected)
+            ));
+        } else {
+            assert!(matches!(
+                begin(&mut state),
+                Err(WorldSessionError::PermissionDenied)
+            ));
+        }
+        assert!(matches!(
+            WorldSessionsHost::poll_command(&mut state, 0),
+            Err(WorldSessionError::Rejected)
+        ));
+    }
+}
+
 fn begin_test_registration(state: &mut WasmHostState, extension_id: ExtensionId) {
     state
         .transport
@@ -94,6 +172,22 @@ impl RuntimeContextAccess for RecordingScopedHostAccess {
 }
 
 impl ArtifactStoreAccess for RecordingScopedHostAccess {
+    fn read_rtw_file(
+        &self,
+        _: &str,
+        path: &str,
+        maximum: u32,
+    ) -> Result<Vec<u8>, crate::host_access::RtwFileError> {
+        use crate::host_access::RtwFileError as E;
+        if path == "missing" {
+            return Err(E::NotFound);
+        }
+        if maximum < 4 {
+            return Err(E::MessageTooLarge);
+        }
+        Ok(b"data".to_vec())
+    }
+
     fn list_rtw(
         &self,
         _: Option<&str>,
@@ -324,6 +418,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
             .push(scope_id.to_string());
         Ok(vec![CompositionActivation {
             subject: String::from("example.extension"),
+            slot: None,
             content: String::from("rintawa.extension@1"),
             name: String::from("Example"),
             version: Some(String::from("1.0.0")),
@@ -339,6 +434,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
         &self,
         scope_id: &str,
         _digest: &str,
+        _slot: Option<&str>,
         _enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
         self.composition_writes
@@ -347,6 +443,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
             .push(scope_id.to_string());
         Ok(CompositionActivation {
             subject: String::from("example.extension"),
+            slot: None,
             content: String::from("rintawa.extension@1"),
             name: String::from("Example"),
             version: Some(String::from("1.0.0")),
@@ -649,6 +746,7 @@ fn test_should_stage_wasm_world_schema_registration() {
         String::from("example.message"),
         1,
         WitSchemaKind::Command,
+        WitSchemaOwnership::Exclusive,
         String::from(r#"{"type":"object"}"#),
     )
     .unwrap();
@@ -658,6 +756,7 @@ fn test_should_stage_wasm_world_schema_registration() {
             String::from("example.message"),
             1,
             WitSchemaKind::Command,
+            WitSchemaOwnership::Exclusive,
             String::from(r#"{"type":"object"}"#),
         ),
         Err(WorldRegistrationError::DuplicateWorldSchema)
@@ -668,6 +767,7 @@ fn test_should_stage_wasm_world_schema_registration() {
         String::from("example.character-view"),
         1,
         WitSchemaKind::Command,
+        WitSchemaOwnership::Exclusive,
         String::from(r#"{"type":"object"}"#),
     )
     .unwrap();
@@ -1175,6 +1275,7 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
             &mut state,
             scope.clone(),
             String::from("sha256:example"),
+            None,
             Some(true),
         ),
         Err(CompositionError::PermissionDenied)
@@ -1216,6 +1317,7 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
         &mut state,
         scope.clone(),
         String::from("sha256:example"),
+        None,
         Some(true),
     )
     .unwrap();
@@ -1662,6 +1764,7 @@ fn test_should_fail_fast_when_target_provider_runtime_is_reentered() {
         instance: None,
         failed_lifecycle_callback: None,
         active: false,
+        world_system_active: Arc::new(AtomicBool::new(false)),
     }));
     let endpoint = WasmTargetProviderEndpoint {
         runtime: runtime.clone(),
@@ -3173,7 +3276,16 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
             )
             .unwrap();
         state.finish_registration().unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(matches!(
+            ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+            Err(ArtifactFileError::AccessNotActive)
+        ));
         state.begin_guest_execution();
+        assert!(matches!(
+            ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+            Err(ArtifactFileError::PermissionDenied)
+        ));
         assert!(matches!(
             ArtifactStoreHost::list_rtw(&mut state, None, 16),
             Err(ArtifactStoreError::PermissionDenied)
@@ -3183,6 +3295,58 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
             .grant(owner, RuntimePermission::CompositionRead)
             .unwrap();
         if scope.as_str() == "host" {
+            assert_eq!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16)
+                    .unwrap(),
+                b"data"
+            );
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "../bad".into(), 16),
+                Err(ArtifactFileError::InvalidRequest)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "missing".into(), 16),
+                Err(ArtifactFileError::NotFound)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 1),
+                Err(ArtifactFileError::MessageTooLarge)
+            ));
+            let dependent = rintawa_sdk::contracts::ComponentRef::new(
+                test_instance_id(),
+                ComponentId::new("iframe"),
+            );
+            state
+                .transport
+                .contexts
+                .begin(dependent.clone(), RuntimeScopeId::new("host"))
+                .unwrap();
+            state
+                .transport
+                .contexts
+                .activate_instance(&dependent.instance_id);
+            state.begin_delegated_guest_execution(dependent.clone());
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
+            state
+                .runtime_permissions
+                .grant(dependent.clone(), RuntimePermission::CompositionRead)
+                .unwrap();
+            assert_eq!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16)
+                    .unwrap(),
+                b"data"
+            );
+            state
+                .runtime_permissions
+                .revoke_component(&dependent, &state.transport.contexts);
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
+            state.begin_guest_execution();
             assert_eq!(
                 ArtifactStoreHost::list_rtw(&mut state, None, 16)
                     .unwrap()
@@ -3198,6 +3362,10 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
                 Err(ArtifactStoreError::Rejected)
             ));
         } else {
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest, "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
             assert!(matches!(
                 ArtifactStoreHost::list_rtw(&mut state, None, 16),
                 Err(ArtifactStoreError::PermissionDenied)

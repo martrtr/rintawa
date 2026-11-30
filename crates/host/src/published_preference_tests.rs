@@ -10,6 +10,7 @@ fn publisher() -> anyhow::Result<(tempfile::TempDir, HostHome, ActivationRecord,
     let home = HostHome::open(root.path())?;
     let activation = ActivationRecord {
         subject: "fixture.publisher".into(),
+        slot: None,
         content: EXTENSION_CONTENT_V1.parse()?,
         artifact: ArtifactDigest::sha256(b"exact fixture bytes"),
         instance_id: ExtensionInstanceId::new("fixture.publisher"),

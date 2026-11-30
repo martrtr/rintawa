@@ -197,8 +197,28 @@ secret-read = ["ai.*"]
         let imported = home.install_local_rtw(&artifact, None)?.activation;
         let world_a = home.create_world()?;
         let world_b = home.create_world()?;
-        let a = home.select_world_stored_rtw(world_a.id, &imported.digest, Some(true))?;
-        let b = home.select_world_stored_rtw(world_b.id, &imported.digest, Some(true))?;
+        // This fixture uses a native target supplied only to the test Engine.
+        // Seed exact World identities directly; public composition preflight
+        // correctly rejects an unavailable native target before publication.
+        let seed = |world_id| -> anyhow::Result<ActivationRecord> {
+            let mut profile = home.load_world_composition(world_id)?;
+            let record = ActivationRecord {
+                subject: "fixture.secrets".into(),
+                slot: None,
+                content: ContentType::parse("rintawa.extension@1")?,
+                artifact: imported.digest.clone(),
+                instance_id: rintawa_sdk::types::ExtensionInstanceId::new(
+                    uuid::Uuid::now_v7().to_string(),
+                ),
+                scope_id: world_runtime_scope_id(world_id),
+                enabled: true,
+            };
+            profile.activations.push(record.clone());
+            home.save_world_composition(world_id, &profile)?;
+            Ok(record)
+        };
+        let a = seed(world_a.id)?;
+        let b = seed(world_b.id)?;
         let scope = world_runtime_scope_id(world_a.id);
         let path = SecretPath::parse("ai.world_a.api_key")?;
         let owner = ComponentRef::new(a.instance_id.clone(), "backend");
@@ -228,6 +248,7 @@ secret-read = ["ai.*"]
                 )?;
                 let record = ActivationRecord {
                     subject: "fixture.secrets".into(),
+                    slot: None,
                     content: ContentType::parse("rintawa.extension@1")?,
                     artifact: imported.digest.clone(),
                     instance_id: activation.instance_id.clone(),

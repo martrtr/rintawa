@@ -98,7 +98,7 @@ impl ComponentRef {
 ///
 /// Activation is nonzero and never reused within a Host process. It is a
 /// discriminator, not a secret or authority issued by application payloads.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentPrincipal {
     /// Exact installed runtime instance.

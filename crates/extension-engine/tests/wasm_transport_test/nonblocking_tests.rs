@@ -35,6 +35,134 @@ fn handle(reply: Vec<u8>) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("{reply}"))?
         .parse()?)
 }
+
+#[test]
+fn peer_wasm_shares_points_without_disclosing_to_other_callback_or_polled_owner() -> Result<()> {
+    let mut engine = ExtensionEngine::new();
+    for (id, world, bytes) in [
+        ("a", "world-a", PROVIDER),
+        ("b", "world-a", PROVIDER),
+        ("consumer", "world-a", CONSUMER),
+        ("foreign", "world-b", PROVIDER),
+    ] {
+        let component = engine
+            .wasm_runtime_engine()?
+            .load_component_from_bytes(ComponentId::new("runtime"), bytes)?;
+        engine.register_extension_instance(
+            id.into(),
+            world.into(),
+            manifest(id),
+            vec![Box::new(component)],
+        )?;
+        engine.start_extension_instance(&id.into())?;
+    }
+    let principal = |id| engine.active_component_principal(&ComponentRef::new(id, "runtime"));
+    let a = principal("a")?;
+    let b = principal("b")?;
+    let caller = principal("consumer")?;
+    let foreign = principal("foreign")?;
+    let begin = |target: &ComponentPrincipal, point: &str, payload: &str| -> Result<String> {
+        let command = format!(
+            "peer-begin:{point}|{}|{}|{}\n{payload}",
+            target.instance_id, target.component_id, target.activation
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows = engine.query_transport_contributions(
+                &caller,
+                "fixture/consumer",
+                command.as_bytes(),
+            )?;
+            anyhow::ensure!(rows.len() == 1, "one consumer");
+            let reply = String::from_utf8(rows[0].clone())?;
+            if reply != "error:Error::Unavailable" || Instant::now() >= until {
+                return Ok(reply);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let poll = |id: u64| -> Result<String> {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows = engine.query_transport_contributions(
+                &caller,
+                "fixture/consumer",
+                format!("sourced-poll:{id}").as_bytes(),
+            )?;
+            anyhow::ensure!(rows.len() == 1, "one consumer");
+            let reply = String::from_utf8(rows[0].clone())?;
+            if reply != "pending" && reply != "error:Error::Unavailable" {
+                return Ok(reply);
+            }
+            anyhow::ensure!(Instant::now() < until, "peer reply pending");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let control = |target: &ComponentPrincipal, command: &str| -> Result<String> {
+        // Only reads and native D8 admission are retried. In declare/next/reply,
+        // Unavailable precedes insertion/checkout/removal of the native handle.
+        anyhow::ensure!(
+            command == "directed-count"
+                || ["d8:declare:", "d8:next:", "d8:reply:"]
+                    .iter()
+                    .any(|prefix| command.starts_with(prefix)),
+            "unsupported retryable control"
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let id = begin(target, "fixture/caller", command)?.parse()?;
+            let response = poll(id)?;
+            let prefix = format!(
+                "{}|{}|{}|",
+                target.instance_id, target.component_id, target.activation
+            );
+            let reply = response
+                .strip_prefix(&prefix)
+                .ok_or_else(|| anyhow::anyhow!("unexpected source: {response}"))?;
+            if reply != "error:Error::Unavailable" {
+                return Ok(reply.to_string());
+            }
+            anyhow::ensure!(
+                Instant::now() < until,
+                "native control admission remained busy"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let id = begin(&a, "chat/send-controls/v1", "directed-effect:peer")?.parse()?;
+    assert!(poll(id)?.ends_with("|peer"));
+    assert_eq!(control(&a, "directed-count")?, "1");
+    assert_eq!(control(&b, "directed-count")?, "0");
+    let point = "fixture/peer-polled";
+    let da = control(&a, &format!("d8:declare:{point}"))?
+        .strip_prefix("handle:")
+        .unwrap()
+        .parse::<u64>()?;
+    let db = control(&b, &format!("d8:declare:{point}"))?
+        .strip_prefix("handle:")
+        .unwrap()
+        .parse::<u64>()?;
+    let id = begin(&a, point, "only-a")?.parse()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    let request = loop {
+        let request = control(&a, &format!("d8:next:{da}"))?;
+        if request != "pending" {
+            break request;
+        }
+        anyhow::ensure!(Instant::now() < until, "targeted request not delivered");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(request.ends_with("\nonly-a"));
+    assert_eq!(control(&b, &format!("d8:next:{db}"))?, "pending");
+    let handle = request.split('|').next().unwrap();
+    assert_eq!(control(&a, &format!("d8:reply:{handle}\naccepted"))?, "ok");
+    assert!(poll(id)?.ends_with("|accepted"));
+    assert!(begin(&foreign, point, "foreign")?.starts_with("error:"));
+    for id in ["a", "b", "consumer", "foreign"] {
+        engine.stop_extension_instance(&id.into())?;
+    }
+    Ok(())
+}
 fn wait_reply(
     engine: &ExtensionEngine,
     owner: &rintawa_sdk::contracts::ComponentPrincipal,

@@ -25,7 +25,7 @@ macro_rules! string_id {
         ///
         /// This transparent `String` wrapper prevents identifiers from being
         /// accidentally exchanged across distinct Rintawa concepts.
-        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(String);
 

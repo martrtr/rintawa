@@ -4,9 +4,9 @@
 
 <div align="center">
 
-**[Architecture](docs/architecture.md)** · **[Roadmap](docs/roadmap.md)** · **[Contributing](CONTRIBUTING.md)** · **[rtwKit](https://github.com/martrtr/rtwKit)** · **[Discord](https://discord.gg/gAdfJZySPD)** · **[Fluxer](https://fluxer.gg/DK0198jA)**
+**[Architecture](docs/architecture.md)** · **[API guide](docs/engineering/public-api-guide.md)** · **[Contributing](CONTRIBUTING.md)** · **[rtwKit](https://github.com/martrtr/rtwKit)** · **[Discord](https://discord.gg/gAdfJZySPD)** · **[Fluxer](https://fluxer.gg/DK0198jA)**
 
-[![Status](https://img.shields.io/badge/status-early%20development-F59E0B)](docs/roadmap.md)
+[![Status](https://img.shields.io/badge/status-early%20development-F59E0B)](docs/architecture.md)
 [![Rust](https://img.shields.io/badge/Rust-1.98.1-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-2563eb)](LICENSE)
 
@@ -39,12 +39,12 @@ Rintawa is in early development. The `dev` branch contains the current MVP Core;
 the end-to-end character, Chat and AI experience is supplied by compatible
 [rtwKit](https://github.com/martrtr/rtwKit) packages. The full `0.0.1` experience
 has not been released.
-See the [roadmap](docs/roadmap.md) and [open issues](https://github.com/martrtr/rintawa/issues)
+See the [architecture](docs/architecture.md) and [open issues](https://github.com/martrtr/rintawa/issues)
 for current progress.
 
 ## Build
 
-Rust 1.98.1 is specified in `rust-toolchain.toml`. A Nix development shell is also
+Rust 1.99.1 is specified in `rust-toolchain.toml`. A Nix development shell is also
 available.
 
 ```sh
@@ -70,7 +70,7 @@ configured composition:
 A fresh build does not include a preconfigured graphical experience. The compatible
 web runtime, UI and application packages are maintained separately in rtwKit. See
 [the architecture](docs/architecture.md) for lifecycle and capability boundaries,
-and [the roadmap](docs/roadmap.md) for the remaining MVP work.
+and [the API guide](docs/engineering/public-api-guide.md) for integration interfaces.
 
 For development checks and contribution guidelines, see
 [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -182,6 +182,7 @@ fn manifest(id: &str) -> ExtensionManifest {
 fn install_overlay(
     root: &std::path::Path,
     home: &HostHome,
+    host: &mut HostRuntime,
     world: WorldId,
     name: &str,
     components: &[&str],
@@ -205,9 +206,17 @@ fn install_overlay(
         .import_rtw_bytes(&std::fs::read(archive)?)?
         .digest()
         .clone();
-    Ok(home
-        .select_world_stored_rtw(world, &digest, Some(true))?
-        .instance_id)
+    let selected = host.configure_world_activation_group(
+        home,
+        world,
+        &[crate::WorldActivationEdit {
+            subject: name.into(),
+            slot: None,
+            expected: None,
+            selection: Some((digest, true)),
+        }],
+    )?;
+    Ok(selected.last().expect("new activation").instance_id.clone())
 }
 
 struct Harness {
@@ -253,10 +262,12 @@ impl Harness {
                 probe: probe.clone(),
             }),
         )?;
-        let completed = install_overlay(root.path(), &home, world, "r1.done", &["done"])?;
+        let completed =
+            install_overlay(root.path(), &home, &mut host, world, "r1.done", &["done"])?;
         let instance = install_overlay(
             root.path(),
             &home,
+            &mut host,
             world,
             "r1.overlay",
             &["completed", "busy", "fail"],

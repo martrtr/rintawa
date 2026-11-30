@@ -43,17 +43,25 @@ fn handle() -> Result<u64, Error> {
         .map_err(|_| Error::Unavailable)
 }
 #[derive(Serialize, Deserialize)]
+pub(super) enum RecipientMode {
+    Broadcast,
+    Authoritative,
+    Peer,
+}
+#[derive(Serialize, Deserialize)]
 struct Metadata {
     #[serde(flatten)]
     caller: ComponentPrincipal,
     deadline_tick: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected: Option<ComponentPrincipal>,
+    mode: RecipientMode,
 }
 pub(super) fn metadata(
     caller: &ComponentPrincipal,
     deadline: Instant,
     expected: Option<ComponentPrincipal>,
+    mode: RecipientMode,
 ) -> Result<Vec<u8>, Error> {
     let nanos = deadline.saturating_duration_since(clock()).as_nanos();
     let deadline_tick = u64::try_from(nanos).map_err(|_| Error::Unavailable)?;
@@ -61,6 +69,7 @@ pub(super) fn metadata(
         caller: caller.clone(),
         deadline_tick,
         expected,
+        mode,
     })
     .map_err(|_| Error::Unavailable)
 }
@@ -68,6 +77,7 @@ pub(super) struct RequestMetadata {
     pub(super) caller: ComponentPrincipal,
     pub(super) deadline: Instant,
     pub(super) expected: Option<ComponentPrincipal>,
+    pub(super) mode: RecipientMode,
 }
 
 pub(super) fn read_metadata(query: &Query) -> Result<RequestMetadata, Error> {
@@ -76,6 +86,9 @@ pub(super) fn read_metadata(query: &Query) -> Result<RequestMetadata, Error> {
         return Err(Error::LimitExceeded);
     }
     let metadata: Metadata = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+    if matches!(metadata.mode, RecipientMode::Broadcast) != metadata.expected.is_none() {
+        return Err(Error::Unavailable);
+    }
     let deadline = clock()
         .checked_add(std::time::Duration::from_nanos(metadata.deadline_tick))
         .ok_or(Error::Unavailable)?;
@@ -86,6 +99,7 @@ pub(super) fn read_metadata(query: &Query) -> Result<RequestMetadata, Error> {
         caller: metadata.caller,
         deadline,
         expected: metadata.expected,
+        mode: metadata.mode,
     })
 }
 /// DTO handed to an owner; the Zenoh reply route never leaves Host.
@@ -126,6 +140,7 @@ struct Incoming {
     caller: ExecutionContext,
     deadline: Instant,
     expected: Option<ComponentPrincipal>,
+    mode: RecipientMode,
     queryable: u64,
     query: Query,
     payload: Vec<u8>,
@@ -151,6 +166,7 @@ enum Work {
         payload: Vec<u8>,
         deadline: Instant,
         expected: Option<ComponentPrincipal>,
+        mode: RecipientMode,
         permit: Arc<RunningPermit>,
     },
     Reply {
@@ -349,7 +365,7 @@ impl Transport {
         point: &str,
         payload: &[u8],
     ) -> Result<u64, Error> {
-        self.begin(owner, point, payload, None)
+        self.begin(owner, point, payload, None, RecipientMode::Broadcast)
     }
     pub(crate) fn begin_query_to(
         &self,
@@ -358,7 +374,22 @@ impl Transport {
         payload: &[u8],
         expected: ComponentPrincipal,
     ) -> Result<u64, Error> {
-        self.begin(owner, point, payload, Some(expected))
+        self.begin(
+            owner,
+            point,
+            payload,
+            Some(expected),
+            RecipientMode::Authoritative,
+        )
+    }
+    pub(crate) fn begin_query_peer(
+        &self,
+        owner: &ExecutionContext,
+        point: &str,
+        payload: &[u8],
+        expected: ComponentPrincipal,
+    ) -> Result<u64, Error> {
+        self.begin(owner, point, payload, Some(expected), RecipientMode::Peer)
     }
     fn begin(
         &self,
@@ -366,6 +397,7 @@ impl Transport {
         point: &str,
         payload: &[u8],
         expected: Option<ComponentPrincipal>,
+        mode: RecipientMode,
     ) -> Result<u64, Error> {
         clock();
         let deadline = Instant::now() + QUERY_TIMEOUT;
@@ -380,7 +412,7 @@ impl Transport {
             {
                 return Err(Error::LimitExceeded);
             }
-            if !state.matches_pin(&owner.scope, point, expected) {
+            if !state.permits_target(&owner.scope, point, expected, &mode) {
                 return Err(Error::NotSelected);
             }
             self.contexts
@@ -434,6 +466,7 @@ impl Transport {
             payload: payload.to_vec(),
             deadline,
             expected,
+            mode,
             permit,
         });
         Ok(handle)
@@ -616,7 +649,7 @@ impl Transport {
             };
             if !caller_live
                 || request.deadline <= Instant::now()
-                || !state.admits_recipient(owner, &declaration.point, expected)
+                || !state.admits_recipient(owner, &declaration.point, expected, &request.mode)
             {
                 let request = state.polled.remove_request(id).unwrap();
                 state.polled.push(Work::Dispose(Disposal {
@@ -787,6 +820,7 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
             payload,
             deadline,
             expected,
+            mode,
             permit,
         } => {
             let Some(shared) = weak.upgrade() else {
@@ -819,7 +853,7 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
                             scope: owner.scope.clone(),
                             principal: expected.clone(),
                         };
-                        state.matches_pin(&owner.scope, &point, expected)
+                        state.permits_target(&owner.scope, &point, expected, &mode)
                             && contexts.validate(&target).is_ok()
                             && published(Some(&target))
                     }
@@ -845,7 +879,7 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
                 let replies_weak = weak.clone();
                 let dropped_weak = weak.clone();
                 let mut held_permit = Some(permit.clone());
-                let metadata = metadata(&owner.principal, deadline, expected)?;
+                let metadata = metadata(&owner.principal, deadline, expected, mode)?;
                 session
                     .get(key)
                     .payload(payload)
@@ -943,7 +977,7 @@ fn admit_incoming(
             || contexts.validate(owner).is_err()
             || contexts.validate(&caller).is_err()
             || request.expected.as_ref().is_some_and(|expected| {
-                !state.admits_recipient(owner, &declaration.point, expected)
+                !state.admits_recipient(owner, &declaration.point, expected, &request.mode)
             })
         {
             return Some(query);
@@ -986,6 +1020,7 @@ fn admit_incoming(
                 caller,
                 deadline: request.deadline,
                 expected: request.expected,
+                mode: request.mode,
                 queryable,
                 query,
                 payload,

@@ -87,6 +87,8 @@ pub struct StoredArtifact {
 pub struct CompositionActivation {
     /// Handler-defined stable activation subject.
     pub subject: String,
+    /// Explicit copy slot; `None` identifies the package default.
+    pub slot: Option<String>,
     /// Versioned RTW content type.
     pub content: String,
     /// Human-readable artifact name when exposed by its content handler.
@@ -155,6 +157,17 @@ pub trait RuntimeContextAccess: Send + Sync {
 /// Callers supply only their Host-attested exact instance identity and runtime scope;
 /// World identity and command principal are assigned by the Host implementation.
 pub trait WorldDataAccess: Send + Sync {
+    /// Enqueues an owner command from the separately permission-checked local
+    /// administrative ingress. Ordinary guest submission cannot set its origin.
+    fn submit_administrative(
+        &self,
+        _world_id: &str,
+        _target: &ComponentPrincipal,
+        _schema: SchemaKey,
+        _payload: serde_json::Value,
+    ) -> HostAccessResult<WorldCommandTicket> {
+        Err(HostAccessError::Rejected)
+    }
     /// Captures one owner-scoped snapshot for a bounded guest batch/graph operation.
     fn snapshot(
         &self,
@@ -192,14 +205,40 @@ pub trait WorldDataAccess: Send + Sync {
     fn submit(
         &self,
         scope: &RuntimeScopeId,
-        owner: &ComponentRef,
+        owner: &ComponentPrincipal,
         schema: SchemaKey,
         payload: serde_json::Value,
     ) -> HostAccessResult<WorldCommandTicket>;
 }
 
+/// Failure reading an exact local RTW member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtwFileError {
+    /// Malformed digest, path or bound.
+    InvalidRequest,
+    /// Archive or member is absent.
+    NotFound,
+    /// Archive or output exceeds a configured limit.
+    MessageTooLarge,
+    /// Container validation or content-address verification failed.
+    InvalidArtifact,
+    /// Host infrastructure is unavailable.
+    Unavailable,
+}
+
 /// Generic immutable RTW artifact-store operations.
 pub trait ArtifactStoreAccess: Send + Sync {
+    /// Reads a complete regular member from a verified exact-digest archive.
+    /// Native implementations enforce archive limits; WASM admission additionally
+    /// checks live Host composition-read authority and output budgets.
+    fn read_rtw_file(
+        &self,
+        _digest: &str,
+        _path: &str,
+        _maximum_bytes: u32,
+    ) -> Result<Vec<u8>, RtwFileError> {
+        Err(RtwFileError::Unavailable)
+    }
     /// Reads an exact-digest inventory page; unsupported hosts fail closed.
     fn list_rtw(&self, _after: Option<&str>, _limit: u32) -> HostAccessResult<Vec<StoredArtifact>> {
         Err(HostAccessError::Unavailable)
@@ -570,6 +609,7 @@ pub trait CompositionAccess: Send + Sync {
         &self,
         _scope_id: &str,
         _digest: &str,
+        _slot: Option<&str>,
         _enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
         Err(HostAccessError::Rejected)
@@ -580,6 +620,7 @@ pub trait CompositionAccess: Send + Sync {
         &self,
         _scope_id: &str,
         _subject: &str,
+        _slot: Option<&str>,
         _enabled: bool,
     ) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
@@ -608,7 +649,12 @@ pub trait CompositionAccess: Send + Sync {
     }
 
     /// Removes one exact selection from one explicit composition scope.
-    fn remove_activation_in_scope(&self, _scope_id: &str, _subject: &str) -> HostAccessResult<()> {
+    fn remove_activation_in_scope(
+        &self,
+        _scope_id: &str,
+        _subject: &str,
+        _slot: Option<&str>,
+    ) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
     }
 }
@@ -840,7 +886,7 @@ impl WorldDataAccess for UnavailableWorldDataAccess {
     fn submit(
         &self,
         _: &RuntimeScopeId,
-        _: &ComponentRef,
+        _: &ComponentPrincipal,
         _: SchemaKey,
         _: serde_json::Value,
     ) -> HostAccessResult<WorldCommandTicket> {

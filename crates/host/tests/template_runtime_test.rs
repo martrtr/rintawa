@@ -35,8 +35,27 @@ fn baseline(home: &HostHome, artifacts: &Path) -> Result<ArtifactDigest> {
     Ok(installed.activation.digest)
 }
 
-fn command(host: &mut HostRuntime, world: WorldId, key: &str, payload: Value) -> Result<()> {
-    host.submit_world_command(world, WorldCommand::system(key.parse()?, payload))?;
+fn command(
+    host: &mut HostRuntime,
+    home: &HostHome,
+    world: WorldId,
+    key: &str,
+    payload: Value,
+) -> Result<()> {
+    let package = if key.starts_with("rintawa.character.") {
+        "rintawa.rtwkit.character"
+    } else {
+        "rintawa.rtwkit.chat"
+    };
+    let activation = home
+        .load_world_composition(world)?
+        .activations
+        .into_iter()
+        .find(|a| a.subject == package)
+        .context("command owner missing")?;
+    let target =
+        host.active_component_principal(&ComponentRef::new(activation.instance_id, "backend"))?;
+    host.submit_world_command(world, target, WorldCommand::system(key.parse()?, payload))?;
     Ok(())
 }
 
@@ -170,18 +189,21 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let entry = ItemId::new();
     command(
         &mut host,
+        &home,
         a.id,
         "rintawa.character.import@1",
         json!({"itemId":character,"card":card_data(&reference),"greeting":{"text":"Hello","error":null}}),
     )?;
     command(
         &mut host,
+        &home,
         a.id,
         "rintawa.chat.create@1",
         json!({"conversationId":conversation,"title":"First chat","characterId":character}),
     )?;
     command(
         &mut host,
+        &home,
         a.id,
         "rintawa.chat.append@1",
         json!({"conversationId":conversation,"messageId":message,"entryId":entry,"text":"Hello"}),
@@ -252,6 +274,7 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let extra_entry = ItemId::new();
     command(
         &mut fresh,
+        &clean,
         c.id,
         "rintawa.chat.append@1",
         json!({"conversationId":conversation,"messageId":extra_message,"entryId":extra_entry,"text":"Only C"}),
@@ -259,6 +282,7 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let extra_character = ItemId::new();
     command(
         &mut fresh,
+        &clean,
         c.id,
         "rintawa.character.import@1",
         json!({"itemId":extra_character,"card":card_data(&reference),"greeting":{"text":"Hello","error":null}}),

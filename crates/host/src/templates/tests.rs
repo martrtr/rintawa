@@ -22,8 +22,203 @@ fn package(entries: Vec<(&str, Vec<u8>)>, content: &str, entry: &str) -> anyhow:
     )?)
 }
 fn definition() -> serde_json::Value {
-    json!({"type":"object","properties":{"text":{"type":"string"},"resource":{"type":"object"}},"required":["text","resource"],"additionalProperties":false})
+    json!({"type":"object","properties":{"text":{"type":"string"},"resource":{"type":"object"},"coordinator":{"type":"string"},"unrelated":{"type":"string"}},"required":["text","resource"],"additionalProperties":false})
 }
+
+#[test]
+fn declared_instance_links_rebind_on_export_import_without_rewriting_other_strings()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let package_path = root.path().join("original.rtw");
+    std::fs::write(&package_path, &source.bytes)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let installed = home.install_package(&package_path)?;
+    let world = home
+        .create_world_from_template(&installed.digest, None, true)?
+        .world
+        .id;
+    let instance = home.load_world_composition(world)?.activations[0]
+        .instance_id
+        .to_string();
+    let storage = home.open_world_storage(world)?;
+    let key = "story.record@1".parse()?;
+    let mut data = storage
+        .load_property(source.item, &key)?
+        .unwrap()
+        .data()
+        .clone();
+    data["coordinator"] = json!(instance);
+    data["unrelated"] = json!(instance);
+    let mut tx = WorldTransaction::new();
+    tx.push_change(StateChange::SetProperty {
+        item: source.item,
+        key: key.clone(),
+        data: data.clone(),
+    });
+    storage.apply(&tx)?;
+    drop(storage);
+    let exported = root.path().join("rebound.rtw");
+    home.export_world_template(world, &exported)?;
+    assert_eq!(
+        home.open_world_storage(world)?
+            .load_property(source.item, &key)?
+            .unwrap()
+            .data(),
+        &data
+    );
+    let copied = home.install_package(&exported)?;
+    let fork = home
+        .create_world_from_template(&copied.digest, None, true)?
+        .world
+        .id;
+    let new_instance = home.load_world_composition(fork)?.activations[0]
+        .instance_id
+        .to_string();
+    assert_ne!(instance, new_instance);
+    let target = home
+        .open_world_storage(fork)?
+        .load_property(source.item, &key)?
+        .unwrap()
+        .data()
+        .clone();
+    assert_eq!(target["coordinator"], new_instance);
+    assert_eq!(target["unrelated"], instance);
+    Ok(())
+}
+
+#[test]
+fn named_copy_roundtrips_with_shared_portable_declaration() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let original = root.path().join("one.rtw");
+    std::fs::write(&original, source.bytes)?;
+    let mut archive = RtwArchive::open(&original, RtwLimits::default())?;
+    let mut entries = Vec::new();
+    for entry in archive
+        .entries()
+        .map(|entry| entry.path.clone())
+        .collect::<Vec<_>>()
+    {
+        if entry.as_str() == "rtw.toml" {
+            continue;
+        }
+        let mut bytes = archive.read(&entry)?;
+        if entry.as_str() == "template.json" {
+            let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let mut named = data["components"][0].clone();
+            // Collides with the first generated default alias unless export reserves names.
+            named["slot"] = json!("instance-0");
+            named["defaultSlot"] = json!(false);
+            named["enabled"] = json!(false);
+            data["components"].as_array_mut().unwrap().push(named);
+            bytes = serde_json::to_vec(&data)?;
+        }
+        entries.push((entry.as_str().to_string(), bytes));
+    }
+    let revised = package(
+        entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+            .collect(),
+        CONTENT,
+        "template.json",
+    )?;
+    let template = root.path().join("two.rtw");
+    std::fs::write(&template, revised)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let installed = home.install_package(&template)?;
+    let world = home
+        .create_world_from_template(&installed.digest, None, true)?
+        .world
+        .id;
+    let profile = home.load_world_composition(world)?;
+    assert_eq!(profile.activations.len(), 2);
+    assert_eq!(profile.activations[0].slot, None);
+    assert_eq!(profile.activations[1].slot.as_deref(), Some("instance-0"));
+    let exported = root.path().join("export.rtw");
+    home.export_world_template(world, &exported)?;
+    let restored = HostHome::open(root.path().join("clean"))?;
+    let imported = restored.install_package(&exported)?;
+    let copy = restored
+        .create_world_from_template(&imported.digest, None, true)?
+        .world
+        .id;
+    let copied = restored.load_world_composition(copy)?;
+    assert_eq!(copied.activations.len(), 2);
+    assert_eq!(copied.activations[1].slot.as_deref(), Some("instance-0"));
+    assert_ne!(
+        copied.activations[1].instance_id,
+        profile.activations[1].instance_id
+    );
+    Ok(())
+}
+#[test]
+fn export_rejects_reference_to_removed_instance_without_editing_source() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let original = root.path().join("source.rtw");
+    std::fs::write(&original, &source.bytes)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let installed = home.install_package(&original)?;
+    let world = home
+        .create_world_from_template(&installed.digest, None, true)?
+        .world
+        .id;
+    let foreign = package(vec![("manifest.toml", b"id = 'story.removable'\nname = 'Removable'\nversion = '1.0.0'\nsdk = '^0.0'\n[[components]]\nid = 'backend'\nkind = 'runtime'\ntarget = 'rintawa.runtime.wasm-component@1'\nentry = 'backend.wasm'\n".to_vec()), ("backend.wasm", include_bytes!("../../../extension-engine/tests/fixtures/task-runtime/component.wasm").to_vec())], "rintawa.extension@1", "manifest.toml")?;
+    let foreign_path = root.path().join("foreign.rtw");
+    std::fs::write(&foreign_path, foreign)?;
+    let foreign = home.install_package(&foreign_path)?;
+    let selected = home.select_world_stored_rtw(world, &foreign.digest, Some(false))?;
+    let key = "story.record@1".parse()?;
+    let storage = home.open_world_storage(world)?;
+    let mut data = storage
+        .load_property(source.item, &key)?
+        .unwrap()
+        .data()
+        .clone();
+    data["coordinator"] = json!(selected.instance_id.to_string());
+    let mut tx = WorldTransaction::new();
+    tx.push_change(StateChange::SetProperty {
+        item: source.item,
+        key: key.clone(),
+        data: data.clone(),
+    });
+    storage.apply(&tx)?;
+    drop(storage);
+    // Disabled is still a real portable slot.
+    home.export_world_template(world, root.path().join("disabled.rtw"))?;
+    home.remove_world_activation(world, "story.removable")?;
+    let output = root.path().join("removed.rtw");
+    let error = home.export_world_template(world, &output).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unresolved portable instance reference"),
+        "{error}"
+    );
+    assert!(!output.exists());
+    assert_eq!(
+        home.open_world_storage(world)?
+            .load_property(source.item, &key)?
+            .unwrap()
+            .data(),
+        &data
+    );
+    // Cleanup is an explicit owner edit, never an export side effect.
+    data.as_object_mut().unwrap().remove("coordinator");
+    let mut tx = WorldTransaction::new();
+    tx.push_change(StateChange::SetProperty {
+        item: source.item,
+        key,
+        data,
+    });
+    home.open_world_storage(world)?.apply(&tx)?;
+    home.export_world_template(world, &output)?;
+    assert!(output.exists());
+    Ok(())
+}
+
 struct Fixture {
     bytes: Vec<u8>,
     item: ItemId,
@@ -31,8 +226,8 @@ struct Fixture {
     reference: AssetRef,
 }
 fn fixture(directory: &Path) -> anyhow::Result<Fixture> {
-    let declaration = json!({"format":1,"properties":[{"key":"story.record@1","componentId":"backend","schema":definition(),"assetRefs":"browser-v1","portable":true}]});
-    let extension = package(vec![("manifest.toml", b"id = 'story.test'\nname = 'Story'\nversion = '1.0.0'\nsdk = '^0.0'\n[[components]]\nid = 'backend'\nkind = 'runtime'\ntarget = 'rintawa.runtime.wasm-component@1'\nentry = 'backend.wasm'\n[components.permissions]\nruntime = ['background-task']\n".to_vec()),("backend.wasm",b"not executed by install/create/export".to_vec()),("world-portability.json",serde_json::to_vec(&declaration)?)],"rintawa.extension@1","manifest.toml")?;
+    let declaration = json!({"format":1,"properties":[{"key":"story.record@1","componentId":"backend","schema":definition(),"assetRefs":"browser-v1","portable":true,"instanceRefs":["/coordinator"]}]});
+    let extension = package(vec![("manifest.toml", b"id = 'story.test'\nname = 'Story'\nversion = '1.0.0'\nsdk = '^0.0'\n[[components]]\nid = 'backend'\nkind = 'runtime'\ntarget = 'rintawa.runtime.wasm-component@1'\nentry = 'backend.wasm'\n[components.permissions]\nruntime = ['background-task']\n".to_vec()),("backend.wasm",include_bytes!("../../../extension-engine/tests/fixtures/task-runtime/component.wasm").to_vec()),("world-portability.json",serde_json::to_vec(&declaration)?)],"rintawa.extension@1","manifest.toml")?;
     let digest = ArtifactDigest::sha256(&extension);
     let seed = directory.join("seed-source.sqlite");
     let storage = SqliteWorldStorage::create_with_manifest(
@@ -300,7 +495,7 @@ fn template_rejects_embedded_installers_and_crc_failures_before_shared_publicati
     assert!(!home.store.digests()?.contains(&digest));
     assert!(home.list_worlds()?.is_empty());
     assert!(home.list_templates()?.is_empty());
-    // An older generic CAS ingestion path does not make this dependency trusted.
+    // Generic CAS ingestion can store the bytes, but cannot make them a valid dependency.
     home.import_rtw_bytes(&inner)?;
     descriptor["artifacts"] = json!([]);
     let thin_entries = entries
@@ -328,17 +523,16 @@ fn template_rejects_embedded_installers_and_crc_failures_before_shared_publicati
         .unwrap_err();
     assert!(error.to_string().to_lowercase().contains("checksum"));
     assert!(home.list_worlds()?.is_empty());
-    // A stopped old World may also reference a generic-imported bad dependency.
-    // Export must reject before publishing an archive that clean-home import rejects.
     let valid = home.install_package(&good)?;
     let world = home
         .create_world_from_template(&valid.digest, None, true)?
         .world;
-    home.select_world_stored_rtw(world.id, &digest, Some(true))?;
-    let output = root.path().join("must-not-publish.rtw");
-    let error = home.export_world_template(world.id, &output).unwrap_err();
+    let before = home.load_world_composition(world.id)?;
+    let error = home
+        .select_world_stored_rtw(world.id, &digest, Some(true))
+        .unwrap_err();
     assert!(error.to_string().to_lowercase().contains("checksum"));
-    assert!(!output.exists());
+    assert_eq!(home.load_world_composition(world.id)?, before);
     Ok(())
 }
 

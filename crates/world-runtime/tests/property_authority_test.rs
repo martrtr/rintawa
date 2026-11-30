@@ -63,7 +63,7 @@ fn expect_denied(
 ) -> Result<()> {
     // The caller's Principal never grants property ownership.
     let submitted = command(command_schema, PrincipalId::new(), serde_json::json!({}));
-    let result = runtime.submit(submitted)?.wait();
+    let result = runtime.submit(common::target(), submitted)?.wait();
     match result {
         Err(WorldRuntimeError::InvalidTransaction {
             schema,
@@ -97,7 +97,10 @@ fn test_should_rollback_foreign_property_set_and_all_preceding_mutations() -> Re
     ];
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(schemas.command.clone(), transaction))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(schemas.command.clone(), transaction),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
@@ -125,13 +128,16 @@ fn test_should_refuse_foreign_remove_and_preserve_property_value() -> Result<()>
     )?;
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::RemoveProperty {
-            item,
-            key: foreign.key().clone(),
-        }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::RemoveProperty {
+                item,
+                key: foreign.key().clone(),
+            }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
@@ -163,10 +169,13 @@ fn test_should_refuse_deleting_object_that_contains_foreign_property() -> Result
     )?;
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::DeleteItem { id: item }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::DeleteItem { id: item }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
@@ -208,10 +217,13 @@ fn test_should_refuse_object_deletion_that_cascades_into_foreign_relation() -> R
     storage.apply(&initial)?;
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::DeleteItem { id: subject }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::DeleteItem { id: subject }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
@@ -250,16 +262,19 @@ fn test_should_allow_own_delete_and_relation_cascade_without_touching_unrelated_
     storage.apply(&initial)?;
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::DeleteItem { id: subject }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::DeleteItem { id: subject }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
     let submitted = command(&schemas.command, PrincipalId::new(), serde_json::json!({}));
     let command_id = submitted.id();
-    let outcome = runtime.submit(submitted)?.wait()?;
+    let outcome = runtime.submit(common::target(), submitted)?.wait()?;
     assert_eq!(outcome.command_id(), command_id);
     let snapshot = runtime.snapshot()?;
     assert!(snapshot.load_item(subject)?.is_none());
@@ -291,22 +306,24 @@ fn test_should_allow_removing_own_property_without_touching_other_value() -> Res
     storage.apply(&separate)?;
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::RemoveProperty {
-            item,
-            key: schemas.identity.clone(),
-        }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::RemoveProperty {
+                item,
+                key: schemas.identity.clone(),
+            }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
 
     let snapshot = runtime.snapshot()?;
@@ -378,22 +395,24 @@ fn test_should_filter_foreign_properties_from_system_snapshot_enumeration() -> R
     let observed = Arc::new(Mutex::new(Vec::new()));
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(FilterProbeSystem {
-        schema: schemas.command.clone(),
-        item,
-        foreign_key: foreign.key().clone(),
-        created,
-        observed: Arc::clone(&observed),
-    })?;
+    builder.register_system(
+        common::target(),
+        FilterProbeSystem {
+            schema: schemas.command.clone(),
+            item,
+            foreign_key: foreign.key().clone(),
+            created,
+            observed: Arc::clone(&observed),
+        },
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(&[foreign]))?;
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
 
     assert_eq!(
@@ -410,10 +429,13 @@ fn test_should_filter_foreign_properties_from_system_snapshot_enumeration() -> R
 fn test_should_reject_owner_collision_before_any_batch_persistence() -> Result<()> {
     let (directory, storage, schemas) = create_storage()?;
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![StateChange::CreateObject { id: ItemId::new() }],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![StateChange::CreateObject { id: ItemId::new() }],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
 
@@ -459,7 +481,10 @@ fn test_should_not_inherit_property_authority_from_sqlite_after_restart() -> Res
         },
     ];
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(schemas.command.clone(), proposed))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(schemas.command.clone(), proposed),
+    )?;
     let runtime = builder.start()?;
 
     // Existing JSON Schema from SQLite does not grant execution rights.
@@ -468,37 +493,38 @@ fn test_should_not_inherit_property_authority_from_sqlite_after_restart() -> Res
 
     runtime.register_property_definitions(&property_bindings(&fixture_definitions(&schemas)))?;
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
     runtime.shutdown()?;
 
     let next = ItemId::new();
     let reopened = SqliteWorldStorage::open(directory.path().join("world.sqlite"))?;
     let mut builder = runtime_builder(reopened, &[&schemas.command])?;
-    builder.register_system(ScriptedSystem::new(
-        schemas.command.clone(),
-        vec![
-            StateChange::CreateObject { id: next },
-            StateChange::SetProperty {
-                item: next,
-                key: schemas.identity.clone(),
-                data: serde_json::json!({ "name": "reopened" }),
-            },
-        ],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            schemas.command.clone(),
+            vec![
+                StateChange::CreateObject { id: next },
+                StateChange::SetProperty {
+                    item: next,
+                    key: schemas.identity.clone(),
+                    data: serde_json::json!({ "name": "reopened" }),
+                },
+            ],
+        ),
+    )?;
     let runtime = builder.start()?;
     expect_denied(&runtime, &schemas.command, &schemas.identity, "set")?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
     assert!(runtime.snapshot()?.load_item(next)?.is_some());
     runtime.shutdown()?;
@@ -635,15 +661,18 @@ fn test_should_keep_indexed_search_scoped_to_command_system_owner() -> Result<()
     storage.apply(&initial)?;
     let observed = Arc::new(Mutex::new(Vec::new()));
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(IndexedReadSystem {
-        schema: schemas.command.clone(),
-        allowed_property: schemas.identity.clone(),
-        forbidden_property: foreign.key().clone(),
-        root,
-        expected_relation: link,
-        observed: Arc::clone(&observed),
-        creates: created,
-    })?;
+    builder.register_system(
+        common::target(),
+        IndexedReadSystem {
+            schema: schemas.command.clone(),
+            allowed_property: schemas.identity.clone(),
+            forbidden_property: foreign.key().clone(),
+            root,
+            expected_relation: link,
+            observed: Arc::clone(&observed),
+            creates: created,
+        },
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
     runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
@@ -657,11 +686,10 @@ fn test_should_keep_indexed_search_scoped_to_command_system_owner() -> Result<()
         1
     );
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
     assert_eq!(
         *observed.lock().expect("search observer lock"),
@@ -702,18 +730,20 @@ fn test_should_deny_indexed_reads_until_active_owner_is_bound() -> Result<()> {
     let (directory, storage, schemas) = create_storage()?;
     let created = ItemId::new();
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(UnboundSearchSystem {
-        schema: schemas.command.clone(),
-        property: schemas.identity.clone(),
-        created,
-    })?;
+    builder.register_system(
+        common::target(),
+        UnboundSearchSystem {
+            schema: schemas.command.clone(),
+            property: schemas.identity.clone(),
+            created,
+        },
+    )?;
     let runtime = builder.start()?;
     let rejected = runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait();
     match rejected {
         Err(WorldRuntimeError::SystemFailed {
@@ -726,11 +756,10 @@ fn test_should_deny_indexed_reads_until_active_owner_is_bound() -> Result<()> {
 
     activate_fixture_properties(&runtime, &schemas)?;
     runtime
-        .submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            command(&schemas.command, PrincipalId::new(), serde_json::json!({})),
+        )?
         .wait()?;
     assert!(runtime.snapshot()?.load_item(created)?.is_some());
     runtime.shutdown()?;
@@ -740,19 +769,21 @@ fn test_should_deny_indexed_reads_until_active_owner_is_bound() -> Result<()> {
     let storage = SqliteWorldStorage::open(directory.path().join("world.sqlite"))?;
     let another = ItemId::new();
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(UnboundSearchSystem {
-        schema: schemas.command.clone(),
-        property: schemas.identity.clone(),
-        created: another,
-    })?;
+    builder.register_system(
+        common::target(),
+        UnboundSearchSystem {
+            schema: schemas.command.clone(),
+            property: schemas.identity.clone(),
+            created: another,
+        },
+    )?;
     let runtime = builder.start()?;
     assert!(matches!(
         runtime
-            .submit(command(
-                &schemas.command,
-                PrincipalId::new(),
-                serde_json::json!({})
-            ))?
+            .submit(
+                common::target(),
+                command(&schemas.command, PrincipalId::new(), serde_json::json!({}))
+            )?
             .wait(),
         Err(WorldRuntimeError::SystemFailed {
             source: SystemError::Read(WorldReadError::PropertyAccessDenied(_)),
@@ -784,8 +815,8 @@ fn test_should_bind_every_version_of_a_property_name_to_one_exact_instance() -> 
     // Equal package names and JSON schemas cannot turn different instances into one owner.
     assert!(matches!(
         runtime.register_property_definitions(&[
-            (first_instance.clone(), first.clone()),
-            (second_instance.clone(), second.clone()),
+            (first_instance.clone(), false, first.clone()),
+            (second_instance.clone(), false, second.clone()),
         ]),
         Err(WorldRuntimeError::World(
             WorldError::DefinitionConflict { .. }
@@ -797,10 +828,10 @@ fn test_should_bind_every_version_of_a_property_name_to_one_exact_instance() -> 
             .get(first.key())
             .is_none()
     );
-    runtime.register_property_definitions(&[(first_instance.clone(), first.clone())])?;
+    runtime.register_property_definitions(&[(first_instance.clone(), false, first.clone())])?;
     assert!(
         runtime
-            .register_property_definitions(&[(second_instance, second.clone())])
+            .register_property_definitions(&[(second_instance, false, second.clone())])
             .is_err()
     );
     assert!(
@@ -809,7 +840,7 @@ fn test_should_bind_every_version_of_a_property_name_to_one_exact_instance() -> 
             .get(second.key())
             .is_none()
     );
-    runtime.register_property_definitions(&[(first_instance, second)])?;
+    runtime.register_property_definitions(&[(first_instance, false, second)])?;
     runtime.shutdown()?;
     Ok(())
 }
@@ -849,7 +880,10 @@ fn test_should_check_stored_version_before_replacement_and_rollback_prior_change
             data: serde_json::json!(2),
         });
         let mut builder = runtime_builder(storage, &[&schemas.command])?;
-        builder.register_system(ScriptedSystem::new(schemas.command.clone(), changes))?;
+        builder.register_system(
+            common::target(),
+            ScriptedSystem::new(schemas.command.clone(), changes),
+        )?;
         let runtime = builder.start()?;
         // The vocabulary remembers v1 but only v2 is currently authorized.
         runtime.register_property_definitions(&property_bindings(&[new]))?;
@@ -894,46 +928,55 @@ fn test_should_apply_authorized_version_changes_and_ordered_cascade_effects() ->
     let transition = key("fixture.transition@1");
     let remove_and_delete = key("fixture.remove-delete@1");
     let mut builder = runtime_builder(storage, &[&transition, &remove_and_delete])?;
-    builder.register_system(ScriptedSystem::new(
-        transition.clone(),
-        vec![
-            StateChange::SetProperty {
-                item: subject,
-                key: new.key().clone(),
-                data: serde_json::json!(2),
-            },
-            // Removing v1 after setting v2 must preserve v2.
-            StateChange::RemoveProperty {
-                item: subject,
-                key: old.key().clone(),
-            },
-        ],
-    ))?;
-    builder.register_system(ScriptedSystem::new(
-        remove_and_delete.clone(),
-        vec![
-            StateChange::CreateObject { id: object },
-            StateChange::CreateRelation {
-                id: relation,
-                subject,
-                object,
-            },
-            StateChange::SetProperty {
-                item: relation,
-                key: new.key().clone(),
-                data: serde_json::json!(3),
-            },
-            StateChange::RemoveProperty {
-                item: subject,
-                key: new.key().clone(),
-            },
-            StateChange::DeleteItem { id: subject },
-        ],
-    ))?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            transition.clone(),
+            vec![
+                StateChange::SetProperty {
+                    item: subject,
+                    key: new.key().clone(),
+                    data: serde_json::json!(2),
+                },
+                // Removing v1 after setting v2 must preserve v2.
+                StateChange::RemoveProperty {
+                    item: subject,
+                    key: old.key().clone(),
+                },
+            ],
+        ),
+    )?;
+    builder.register_system(
+        common::target(),
+        ScriptedSystem::new(
+            remove_and_delete.clone(),
+            vec![
+                StateChange::CreateObject { id: object },
+                StateChange::CreateRelation {
+                    id: relation,
+                    subject,
+                    object,
+                },
+                StateChange::SetProperty {
+                    item: relation,
+                    key: new.key().clone(),
+                    data: serde_json::json!(3),
+                },
+                StateChange::RemoveProperty {
+                    item: subject,
+                    key: new.key().clone(),
+                },
+                StateChange::DeleteItem { id: subject },
+            ],
+        ),
+    )?;
     let runtime = builder.start()?;
     runtime.register_property_definitions(&property_bindings(&[old, new.clone()]))?;
     runtime
-        .submit(WorldCommand::system(transition, serde_json::json!({})))?
+        .submit(
+            common::target(),
+            WorldCommand::system(transition, serde_json::json!({})),
+        )?
         .wait()?;
     assert_eq!(
         runtime
@@ -944,10 +987,10 @@ fn test_should_apply_authorized_version_changes_and_ordered_cascade_effects() ->
         &serde_json::json!(2)
     );
     runtime
-        .submit(WorldCommand::system(
-            remove_and_delete,
-            serde_json::json!({}),
-        ))?
+        .submit(
+            common::target(),
+            WorldCommand::system(remove_and_delete, serde_json::json!({})),
+        )?
         .wait()?;
     assert!(runtime.snapshot()?.load_item(subject)?.is_none());
     assert!(runtime.snapshot()?.load_item(relation)?.is_none());
@@ -964,6 +1007,7 @@ fn test_should_deny_same_package_command_from_another_exact_instance() -> Result
     let mut builder = rintawa_world_runtime::WorldRuntimeBuilder::new(storage);
     builder.register_runtime_schema(
         ExtensionInstanceId::new("sibling-instance"),
+        false,
         RuntimeSchemaDefinition::new(
             command_schema.clone(),
             SchemaKind::Command,
@@ -971,21 +1015,166 @@ fn test_should_deny_same_package_command_from_another_exact_instance() -> Result
             serde_json::json!({"type":"object"}),
         ),
     )?;
-    builder.register_system(ScriptedSystem::new(
-        command_schema.clone(),
-        vec![
-            StateChange::CreateObject { id: item },
-            StateChange::SetProperty {
-                item,
-                key: schemas.identity.clone(),
-                data: serde_json::json!({"name":"spoofed"}),
-            },
-        ],
-    ))?;
+    let sibling_target = rintawa_sdk::contracts::ComponentPrincipal {
+        instance_id: ExtensionInstanceId::new("sibling-instance"),
+        ..common::target()
+    };
+    builder.register_system(
+        sibling_target.clone(),
+        ScriptedSystem::new(
+            command_schema.clone(),
+            vec![
+                StateChange::CreateObject { id: item },
+                StateChange::SetProperty {
+                    item,
+                    key: schemas.identity.clone(),
+                    data: serde_json::json!({"name":"spoofed"}),
+                },
+            ],
+        ),
+    )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
-    expect_denied(&runtime, &command_schema, &schemas.identity, "set")?;
+    let result = runtime
+        .submit(
+            sibling_target,
+            command(&command_schema, PrincipalId::new(), serde_json::json!({})),
+        )?
+        .wait();
+    assert!(matches!(
+        result,
+        Err(WorldRuntimeError::InvalidTransaction {
+            source: WorldError::PropertyAccessDenied { .. },
+            ..
+        })
+    ));
     assert!(runtime.snapshot()?.load_item(item)?.is_none());
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn shared_schema_members_share_data_but_commands_require_exact_executor() -> Result<()> {
+    let (_directory, storage, _schemas) = create_storage()?;
+    let item = ItemId::new();
+    let command_schema = key("fixture.shared-command@1");
+    let shared_key = key("fixture.shared-state@1");
+    let private_key = key("fixture.private-state@1");
+    let a = common::target();
+    let b = rintawa_sdk::contracts::ComponentPrincipal {
+        instance_id: ExtensionInstanceId::new("second-copy"),
+        ..a.clone()
+    };
+    let command_definition = || {
+        RuntimeSchemaDefinition::new(
+            command_schema.clone(),
+            SchemaKind::Command,
+            ExtensionId::new(common::EXTENSION),
+            serde_json::json!({"type":"object"}),
+        )
+    };
+    let mut builder = rintawa_world_runtime::WorldRuntimeBuilder::new(storage);
+    builder.register_runtime_schema(a.instance_id.clone(), true, command_definition())?;
+    assert!(matches!(
+        builder.register_runtime_schema(a.instance_id.clone(), false, command_definition()),
+        Err(WorldRuntimeError::World(
+            WorldError::DefinitionConflict { .. }
+        ))
+    ));
+    builder.register_runtime_schema(b.instance_id.clone(), true, command_definition())?;
+    builder.register_system(
+        a.clone(),
+        ScriptedSystem::new(
+            command_schema.clone(),
+            vec![
+                StateChange::CreateObject { id: item },
+                StateChange::SetProperty {
+                    item,
+                    key: shared_key.clone(),
+                    data: serde_json::json!("from A"),
+                },
+                StateChange::SetProperty {
+                    item,
+                    key: private_key.clone(),
+                    data: serde_json::json!("A only"),
+                },
+            ],
+        ),
+    )?;
+    builder.register_system(
+        b.clone(),
+        ScriptedSystem::new(
+            command_schema.clone(),
+            vec![StateChange::SetProperty {
+                item,
+                key: shared_key.clone(),
+                data: serde_json::json!("from B"),
+            }],
+        ),
+    )?;
+    let runtime = builder.start()?;
+    let shared = PropertyDefinition::new(
+        shared_key.clone(),
+        ExtensionId::new(common::EXTENSION),
+        serde_json::json!({"type":"string"}),
+    );
+    let private = PropertyDefinition::new(
+        private_key.clone(),
+        ExtensionId::new(common::EXTENSION),
+        serde_json::json!({"type":"string"}),
+    );
+    runtime.register_property_definitions(&[
+        (a.instance_id.clone(), true, shared.clone()),
+        (b.instance_id.clone(), true, shared),
+        (a.instance_id.clone(), false, private),
+    ])?;
+    runtime
+        .submit(
+            a.clone(),
+            WorldCommand::system(command_schema.clone(), serde_json::json!({})),
+        )?
+        .wait()?;
+    let b_read = runtime
+        .client()
+        .snapshot_for_instance(b.instance_id.clone())?;
+    assert_eq!(
+        b_read
+            .load_property(item, &shared_key)?
+            .expect("shared value")
+            .data(),
+        &serde_json::json!("from A")
+    );
+    assert!(matches!(
+        b_read.load_property(item, &private_key),
+        Err(WorldReadError::PropertyAccessDenied(_))
+    ));
+    let wrong_activation = rintawa_sdk::contracts::ComponentPrincipal {
+        activation: b.activation + 1,
+        ..b.clone()
+    };
+    assert!(matches!(
+        runtime
+            .submit(
+                wrong_activation,
+                WorldCommand::system(command_schema.clone(), serde_json::json!({}))
+            )?
+            .wait(),
+        Err(WorldRuntimeError::SystemUnavailable(_))
+    ));
+    runtime
+        .submit(
+            b,
+            WorldCommand::system(command_schema, serde_json::json!({})),
+        )?
+        .wait()?;
+    assert_eq!(
+        runtime
+            .snapshot()?
+            .load_property(item, &shared_key)?
+            .expect("shared value")
+            .data(),
+        &serde_json::json!("from B")
+    );
     runtime.shutdown()?;
     Ok(())
 }

@@ -6,7 +6,7 @@ use rintawa_artifacts::{ImportDisposition, RtwLimits, pack_directory};
 use rintawa_extension_engine::UnresolvedContractReason;
 use rintawa_host::{
     DEFAULT_WORLD_PROFILE_FILE, DEFAULT_WORLD_SCOPE, HOST_SCOPE, HostError, HostHome, HostRuntime,
-    world_runtime_scope_id,
+    WorldActivationEdit, WorldActivationExpectation, world_runtime_scope_id,
 };
 use rintawa_sdk::{
     contracts::{ComponentRef, host_shell_contract_key},
@@ -44,6 +44,94 @@ entry = "provider.wasm"
     let artifact = root.join("target-provider.rtw");
     pack_directory(&source, &artifact, RtwLimits::default())?;
     Ok(artifact)
+}
+
+#[test]
+fn stopped_world_group_publishes_all_copies_only_after_full_preflight() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_task_runtime(root.path(), true)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let digest = home
+        .import_rtw_bytes(&fs::read(&artifact)?)?
+        .digest()
+        .clone();
+    let world = home.create_world()?.id;
+    let directory = root.path().join("home/worlds").join(world.to_string());
+    let profile_path = directory.join("composition.toml");
+    let database_path = directory.join("world.sqlite");
+    let before_profile = fs::read(&profile_path)?;
+    let before_database = fs::read(&database_path)?;
+    let mut runtime = HostRuntime::start(&home)?;
+    let add = |slot: &str| WorldActivationEdit {
+        subject: "bootstrap.task-runtime".into(),
+        slot: Some(slot.into()),
+        expected: None,
+        selection: Some((digest.clone(), false)),
+    };
+    let invalid = WorldActivationEdit {
+        selection: Some((rintawa_artifacts::ArtifactDigest::sha256(b"missing"), false)),
+        ..add("second")
+    };
+    assert!(
+        runtime
+            .configure_world_activation_group(&home, world, &[add("first"), invalid])
+            .is_err()
+    );
+    assert_eq!(fs::read(&profile_path)?, before_profile);
+    assert_eq!(fs::read(&database_path)?, before_database);
+    assert!(home.list_world_activations(world)?.is_empty());
+    runtime.configure_world_activation_group(&home, world, &[add("first"), add("second")])?;
+    let selected = home.list_world_activations(world)?;
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0].instance_id, selected[1].instance_id);
+    assert_eq!(selected[0].slot.as_deref(), Some("first"));
+    assert_eq!(selected[1].slot.as_deref(), Some("second"));
+    let stale = WorldActivationEdit {
+        expected: Some(WorldActivationExpectation {
+            instance_id: rintawa_sdk::types::ExtensionInstanceId::new("stale"),
+            artifact: digest.clone(),
+            enabled: false,
+        }),
+        selection: Some((digest.clone(), true)),
+        ..add("first")
+    };
+    assert!(
+        runtime
+            .configure_world_activation_group(&home, world, &[stale])
+            .is_err()
+    );
+    assert_eq!(fs::read(&database_path)?, before_database);
+    assert_eq!(home.list_world_activations(world)?, selected);
+    runtime.configure_world_activation_group(
+        &home,
+        world,
+        &[WorldActivationEdit {
+            subject: selected[0].subject.clone(),
+            slot: selected[0].slot.clone(),
+            expected: Some(WorldActivationExpectation {
+                instance_id: selected[0].instance_id.clone(),
+                artifact: selected[0].digest.clone(),
+                enabled: false,
+            }),
+            selection: Some((selected[0].digest.clone(), true)),
+        }],
+    )?;
+    let updated = home.list_world_activations(world)?;
+    assert!(updated[0].enabled);
+    assert!(!updated[1].enabled);
+    assert_eq!(updated[0].instance_id, selected[0].instance_id);
+    let default = home.select_world_stored_rtw(world, &digest, Some(false))?;
+    assert_eq!(default.slot, None);
+    home.set_world_enabled(world, &default.subject, true)?;
+    let with_default = home.list_world_activations(world)?;
+    assert_eq!(with_default.len(), 3);
+    assert!(with_default[0].enabled);
+    assert!(!with_default[1].enabled);
+    assert!(with_default[2].enabled);
+    home.remove_world_activation(world, &default.subject)?;
+    assert_eq!(home.list_world_activations(world)?, updated);
+    runtime.shutdown()?;
+    Ok(())
 }
 
 fn build_task_runtime(
