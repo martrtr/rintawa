@@ -1938,6 +1938,7 @@ fn test_should_revoke_delegated_resources_when_provider_lock_is_poisoned() {
                 owner: owner.clone(),
                 interval: Duration::from_millis(10),
                 next_due: Instant::now(),
+                ready_seen: None,
             },
         );
     }
@@ -3421,4 +3422,101 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
             ));
         }
     }
+}
+
+#[test]
+fn transport_pump_is_edge_triggered_and_preserves_periodic_fallback() {
+    let mut state = WasmHostState::new(ComponentId::new("pump-runtime"));
+    begin_test_registration(&mut state, ExtensionId::new("fixture.pump"));
+    state.finish_registration().unwrap();
+    state.task_handler_available = true;
+    state.begin_guest_execution();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000),
+        Err(RuntimeTaskError::PermissionDenied)
+    ));
+    let owner = state.registered_owner().unwrap();
+    state
+        .runtime_permissions
+        .grant(owner.clone(), RuntimePermission::BackgroundTask)
+        .unwrap();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 1),
+        Err(RuntimeTaskError::InvalidInterval)
+    ));
+    state.max_background_tasks = 2;
+    let task = RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000).unwrap();
+    let ordinary = RuntimeTasksHost::spawn_periodic(&mut state, 60_000).unwrap();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000),
+        Err(RuntimeTaskError::LimitExceeded)
+    ));
+    let initial_due = state.active_tasks[&task].next_due;
+    let transport = state.transport.clone();
+    let target = state.active_tasks[&task].context.clone();
+    let peer_ref = ComponentRef::new("pump-peer", "backend");
+    transport
+        .contexts
+        .begin(peer_ref.clone(), target.scope.clone())
+        .unwrap();
+    transport.contexts.activate_instance(&peer_ref.instance_id);
+    let peer = transport.contexts.context(&peer_ref, false).unwrap();
+    let point = "fixture/pump-edge";
+    let until = Instant::now() + Duration::from_secs(2);
+    let declaration = loop {
+        if let Ok(d) = transport.declare_polled(&target, point) {
+            break d;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let send = || {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(h) =
+                transport.begin_query_peer(&peer, point, b"edge", target.principal.clone())
+            {
+                return h;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let _first = send();
+    let wait_edge = |state: &mut WasmHostState| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows = state.due_tasks(Instant::now());
+            if !rows.is_empty() {
+                return rows;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(wait_edge(&mut state), vec![(owner.clone(), task, false)]);
+    assert!(state.due_tasks(Instant::now()).is_empty()); // unchanged queued handle
+    assert_eq!(state.active_tasks[&task].next_due, initial_due);
+    let _second = send();
+    assert_eq!(wait_edge(&mut state), vec![(owner.clone(), task, false)]);
+    assert!(state.due_tasks(Instant::now()).is_empty());
+    let due = state.due_tasks(initial_due + Duration::from_secs(1));
+    assert!(due.contains(&(owner.clone(), task, true)));
+    assert!(due.contains(&(owner.clone(), ordinary, true)));
+    state.reschedule_task(task, initial_due + Duration::from_secs(1));
+    assert!(state.active_tasks[&task].next_due > initial_due);
+    state.runtime_permissions.cancel_resources(
+        &owner,
+        Some(RuntimePermission::BackgroundTask),
+        None,
+    );
+    assert!(
+        state
+            .due_tasks(initial_due + Duration::from_secs(120))
+            .is_empty()
+    );
+    RuntimeTasksHost::cancel(&mut state, task).unwrap();
+    RuntimeTasksHost::cancel(&mut state, ordinary).unwrap();
+    assert!(state.active_tasks.is_empty());
+    let _ = declaration;
 }

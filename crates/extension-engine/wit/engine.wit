@@ -218,6 +218,11 @@ interface runtime-tasks {
     /// thread is created. Remaining tasks are revoked on stop or callback failure.
     spawn-periodic: func(interval-ms: u32) -> result<handle, error>;
 
+    /// Same periodic fallback, plus a cooperative callback when newly ready
+    /// polled transport work is visible for this exact activation. An unchanged
+    /// handle does not repeatedly wake the task. No delivery guarantee.
+    spawn-transport-pump: func(interval-ms: u32) -> result<handle, error>;
+
     /// Cancels one task previously created by the current owner.
     cancel: func(handle: handle) -> result<_, error>;
 }

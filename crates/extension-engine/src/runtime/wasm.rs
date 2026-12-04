@@ -330,6 +330,7 @@ struct ActiveWasmTask {
     owner: rintawa_sdk::contracts::ComponentRef,
     interval: Duration,
     next_due: Instant,
+    ready_seen: Option<HashSet<u64>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -970,22 +971,49 @@ impl WasmHostState {
                     .revoked
                     .load(std::sync::atomic::Ordering::Acquire)
             })
-            .map(|task| task.next_due.saturating_duration_since(now))
+            .map(|task| {
+                if task.ready_seen.as_ref().is_some_and(|seen| {
+                    self.transport
+                        .ready_polled_handles(&task.context, now)
+                        .is_some_and(|ready| !ready.is_subset(seen))
+                }) {
+                    Duration::ZERO
+                } else {
+                    task.next_due.saturating_duration_since(now)
+                }
+            })
             .min()
     }
 
-    fn due_tasks(&self, now: Instant) -> Vec<(rintawa_sdk::contracts::ComponentRef, u64)> {
+    fn due_tasks(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(rintawa_sdk::contracts::ComponentRef, u64, bool)> {
         let mut tasks: Vec<_> = self
             .active_tasks
-            .iter()
-            .filter(|(_, task)| {
-                task.next_due <= now
-                    && !task
-                        .policy
-                        .revoked
-                        .load(std::sync::atomic::Ordering::Acquire)
+            .iter_mut()
+            .filter_map(|(handle, task)| {
+                if task
+                    .policy
+                    .revoked
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return None;
+                }
+                let periodic = task.next_due <= now;
+                let edge = if let Some(seen) = &mut task.ready_seen {
+                    if let Some(ready) = self.transport.ready_polled_handles(&task.context, now) {
+                        let edge = !ready.is_subset(seen);
+                        *seen = ready;
+                        edge
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                (periodic || edge).then(|| (task.owner.clone(), *handle, periodic))
             })
-            .map(|(handle, task)| (task.owner.clone(), *handle))
             .collect();
         tasks.sort_by(|left, right| {
             left.0
@@ -1366,8 +1394,18 @@ impl RuntimeTasksHost for WasmHostState {
                 owner,
                 interval,
                 next_due: Instant::now() + interval,
+                ready_seen: None,
             },
         );
+        Ok(handle)
+    }
+
+    fn spawn_transport_pump(&mut self, interval_ms: u32) -> Result<u64, RuntimeTaskError> {
+        let handle = self.spawn_periodic(interval_ms)?;
+        self.active_tasks
+            .get_mut(&handle)
+            .expect("new task")
+            .ready_seen = Some(HashSet::new());
         Ok(handle)
     }
 
@@ -3175,13 +3213,13 @@ impl Component for WasmComponent {
                     .load(std::sync::atomic::Ordering::Acquire)
             });
             let now = Instant::now();
-            let due = instance.store.data().due_tasks(now);
+            let due = instance.store.data_mut().due_tasks(now);
             if due.is_empty() {
                 Ok(instance.store.data().next_task_due_in(now))
             } else {
                 Self::ensure_task_handler(instance)?;
                 let mut failure = None;
-                for (task_owner, handle) in due {
+                for (task_owner, handle, periodic) in due {
                     if !instance
                         .store
                         .data()
@@ -3271,10 +3309,12 @@ impl Component for WasmComponent {
                     } else {
                         instance.store.data_mut().finish_delegated_task_execution();
                     }
-                    instance
-                        .store
-                        .data_mut()
-                        .reschedule_task(handle, Instant::now());
+                    if periodic {
+                        instance
+                            .store
+                            .data_mut()
+                            .reschedule_task(handle, Instant::now());
+                    }
                 }
                 if let Some(error) = failure {
                     Err(error)

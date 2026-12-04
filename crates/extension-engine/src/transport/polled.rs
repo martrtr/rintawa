@@ -13,7 +13,7 @@ use rintawa_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -324,6 +324,31 @@ impl PolledState {
     }
 }
 impl Transport {
+    /// Read-only, bounded readiness observation. No work is checked out,
+    /// no payload leaves transport, and contention falls back to periodic work.
+    pub(crate) fn ready_polled_handles(
+        &self,
+        owner: &ExecutionContext,
+        now: Instant,
+    ) -> Option<HashSet<u64>> {
+        let state = self.state.try_lock().ok()?;
+        self.contexts.try_validate(owner).ok()?;
+        let incoming = state
+            .polled
+            .incoming
+            .iter()
+            .filter(|(_, q)| q.owner == *owner && !q.checked_out && q.deadline > now);
+        let outgoing = state.polled.outgoing.iter().filter(|(_, q)| {
+            q.owner == *owner
+                && (q.failure.is_some() || (q.done && !q.dispatch_pending) || q.deadline <= now)
+        });
+        Some(
+            incoming
+                .map(|(id, _)| *id)
+                .chain(outgoing.map(|(id, _)| *id))
+                .collect(),
+        )
+    }
     fn nonblocking_state(&self, owner: &ExecutionContext) -> Result<MutexGuard<'_, State>, Error> {
         let mut state = self.state.try_lock().map_err(|_| Error::Unavailable)?;
         self.contexts.try_validate(owner)?;

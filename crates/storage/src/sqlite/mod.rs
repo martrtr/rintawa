@@ -87,8 +87,10 @@ impl Drop for ReadConnection {
 pub struct SqliteWorldStorage {
     path: PathBuf,
     world_id: WorldId,
-    writer: Mutex<Connection>,
+    // Close the idle read connection before the writer, so SQLite can
+    // checkpoint the WAL when the last read/write connection closes.
     idle_reader: Arc<Mutex<Option<Connection>>>,
+    writer: Mutex<Connection>,
     // Declared last: close SQLite/WAL before releasing OS ownership.
     _ownership: File,
 }

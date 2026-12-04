@@ -1173,3 +1173,33 @@ fn next_query_reports_pending_during_native_control_contention() {
     ));
     retry(|| transport.close_queryable(&provider, declaration)).unwrap();
 }
+
+#[test]
+fn readiness_only_exposes_live_owned_queued_and_terminal_handles() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world");
+    let provider = context(&transport, "provider", "world");
+    let foreign = context(&transport, "foreign", "other-world");
+    let point = "fixture/readiness";
+    let d = retry(|| transport.declare_polled(&provider, point))?;
+    let out =
+        retry(|| transport.begin_query_peer(&caller, point, b"read", provider.principal.clone()))?;
+    let ready = |owner: &ExecutionContext| transport.ready_polled_handles(owner, Instant::now());
+    wait_for(|| ready(&provider).is_some_and(|r| !r.is_empty()));
+    assert!(ready(&foreign).unwrap_or_default().is_empty());
+    assert!(ready(&caller).unwrap_or_default().is_empty());
+    let q = next(&transport, &provider, d);
+    assert!(ready(&provider).unwrap_or_default().is_empty());
+    retry(|| transport.reply_query(&provider, q.handle, Some(b"done".to_vec())))?;
+    wait_for(|| ready(&caller).is_some_and(|r| r.contains(&out)));
+    assert_eq!(result(&transport, &caller, out)?, vec![b"done".to_vec()]);
+    assert!(ready(&caller).unwrap_or_default().is_empty());
+    // A held transport lock cannot stall the cooperative runtime.
+    {
+        let _guard = transport.state.lock().unwrap();
+        assert!(ready(&caller).is_none());
+    }
+    transport.revoke_instance(&provider.principal.instance_id);
+    assert!(ready(&provider).is_none());
+    Ok(())
+}

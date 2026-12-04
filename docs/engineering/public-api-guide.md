@@ -104,3 +104,15 @@ The generated entry points are `target/doc/rintawa_host/index.html` and
 `target/doc/rintawa_world_runtime/index.html`. Guest imports are specified by WIT;
 [browser and execution protocols](https://github.com/martrtr/rtwKit/blob/main/docs/architecture.md)
 are maintained in rtwKit.
+
+### Cooperative transport-ready tasks
+
+`runtime-tasks.spawn-transport-pump(interval-ms)` is an opt-in alternative
+to `spawn-periodic`, with the same background-task permission, interval
+limits, quota, ownership, cancellation and lifecycle. Its periodic fallback
+is unchanged; a newly visible queued incoming query or terminal-ready
+outgoing result for the exact activation can additionally schedule one
+callback in a runtime sweep. Leaving a ready handle unconsumed does not
+repeatedly wake the task. An extra callback does not postpone the fallback.
+There is no guest thread, guaranteed wake latency, new payload exposure or
+change to transport delivery semantics.
