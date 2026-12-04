@@ -598,3 +598,37 @@ fn template_staging_is_private_before_any_source_data_is_written() -> anyhow::Re
     );
     Ok(())
 }
+
+#[test]
+fn template_catalog_marks_missing_exact_host_runtime_unavailable() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let required = ArtifactDigest::sha256(b"previous web runtime");
+    let bytes = package(
+        vec![(
+            "template.json",
+            serde_json::to_vec(&json!({
+                "format":1,"name":"Previous stock template","components":[],"composition":{},
+                "hostRequirements":[{"artifact":required,"componentId":"runtime","target":"rintawa.runtime.web-bundle@2"}]
+            }))?,
+        )],
+        CONTENT,
+        "template.json",
+    )?;
+    let imported = home.import_rtw_bytes(&bytes)?.digest().clone();
+    let row = home
+        .list_templates()?
+        .into_iter()
+        .find(|row| row.digest == imported)
+        .unwrap();
+    assert_eq!(row.name, "Previous stock template");
+    assert_eq!(
+        row.invalid_reason.as_deref(),
+        Some("Required exact Host runtime is not installed or enabled")
+    );
+    assert!(
+        home.create_world_from_template(&imported, None, false)
+            .is_err()
+    );
+    Ok(())
+}

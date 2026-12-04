@@ -140,6 +140,51 @@ fn peer_polled_handoff_rechecks_identity_pin_and_caller() -> Result<(), Error> {
 }
 
 #[test]
+fn directed_polled_reply_survives_cooperative_owner_delay() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world");
+    let provider = context(&transport, "provider", "world");
+    let point = "fixture/delayed-directed";
+    let declaration = retry(|| transport.declare_polled(&provider, point))?;
+    let outgoing =
+        retry(|| transport.begin_query_peer(&caller, point, b"read", provider.principal.clone()))?;
+    let incoming = next(&transport, &provider, declaration);
+    // A busy cooperative Host can be descheduled for longer than the
+    // synchronous/broadcast discovery timeout. No effect is replayed.
+    std::thread::sleep(Duration::from_millis(750));
+    retry(|| transport.reply_query(&provider, incoming.handle, Some(b"ready".to_vec())))?;
+    let replies = wait_result(|| transport.poll_query_sourced(&caller, outgoing))?;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].provider, provider.principal);
+    assert_eq!(replies[0].payload, b"ready");
+    Ok(())
+}
+
+#[test]
+fn directed_polled_deadline_still_retires_checked_out_work() -> Result<(), Error> {
+    let transport = Transport::default();
+    let caller = context(&transport, "caller", "world");
+    let provider = context(&transport, "provider", "world");
+    let point = "fixture/expired-directed";
+    let declaration = retry(|| transport.declare_polled(&provider, point))?;
+    let outgoing =
+        retry(|| transport.begin_query_peer(&caller, point, b"read", provider.principal.clone()))?;
+    let incoming = next(&transport, &provider, declaration);
+    std::thread::sleep(DIRECTED_QUERY_TIMEOUT + Duration::from_millis(15));
+    assert!(matches!(
+        transport.reply_query(&provider, incoming.handle, Some(b"late".to_vec())),
+        Err(Error::InvalidHandle)
+    ));
+    match result(&transport, &caller, outgoing) {
+        Ok(replies) => assert!(replies.is_empty()),
+        Err(Error::Unavailable) => (),
+        Err(error) => return Err(error),
+    }
+    assert!(retry(|| transport.next_query(&provider, declaration))?.is_none());
+    Ok(())
+}
+
+#[test]
 fn peer_callback_rechecks_target_at_handoff() -> Result<(), Error> {
     let transport = Transport::default();
     let caller = context(&transport, "caller", "world");

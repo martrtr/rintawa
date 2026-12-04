@@ -27,7 +27,7 @@ const MAX_VALUE: usize = 65536;
 const MAX_TOTAL: usize = 16 * 1024 * 1024;
 // A JSON string can encode each source byte as six ASCII bytes (e.g. NUL).
 #[cfg(target_os = "linux")]
-const MAX_RECORD: usize = 6 * (MAX_VALUE + MAX_LABEL) + 256;
+const MAX_RECORD: usize = 6 * (MAX_VALUE + MAX_LABEL) + 4096;
 
 /// Explicit installation-local selection. Changing it never copies credentials.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,6 +70,10 @@ pub struct ManagedSecretEntry {
     pub label: String,
     /// Increases on rename or replacement; checked by administrative edits.
     pub revision: u64,
+    /// Display-only suffix; never the complete value.
+    pub suffix: Option<String>,
+    /// Collection namespace derived from an authenticated package and logical slot.
+    pub collection: Option<String>,
 }
 
 /// Sanitized native administration failures. Backend/record text is never included.
@@ -104,6 +108,25 @@ pub enum SecretStorageError {
     CleanupFailed,
 }
 
+/// Optional caller-selected disclosure. Zero (the default) reveals no value bytes.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SecretDisplay {
+    #[serde(default)]
+    pub suffix_chars: u8,
+}
+#[cfg(target_os = "linux")]
+impl SecretDisplay {
+    fn validate(self) -> Result<(), SecretStorageError> {
+        if self.suffix_chars > 4 {
+            Err(SecretStorageError::InvalidInput)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 // Never derive Debug or expose this record through the manager/bridge API.
 #[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize)]
@@ -116,6 +139,12 @@ struct Record {
     value: Option<String>,
     // System values are outside the file, but still count towards decoded quotas.
     value_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix: Option<String>,
+    #[serde(default)]
+    display: SecretDisplay,
 }
 
 #[cfg(target_os = "linux")]
@@ -125,6 +154,10 @@ impl Record {
             id: self.id,
             label: self.label.clone(),
             revision: self.revision,
+            suffix: (self.display.suffix_chars > 0)
+                .then(|| self.suffix.clone())
+                .flatten(),
+            collection: self.collection.clone(),
         }
     }
 }
@@ -272,7 +305,20 @@ impl ManagedSecrets {
         label: &str,
         value: &SecretValue,
     ) -> Result<ManagedSecretEntry, SecretStorageError> {
+        self.create_in(label, value, None, false, SecretDisplay::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_in(
+        &self,
+        label: &str,
+        value: &SecretValue,
+        collection: Option<&str>,
+        automatic: bool,
+        display: SecretDisplay,
+    ) -> Result<ManagedSecretEntry, SecretStorageError> {
         validate_input(label, value)?;
+        display.validate()?;
         let directory = self
             .directory(true)?
             .ok_or(SecretStorageError::Unavailable)?;
@@ -285,13 +331,30 @@ impl ManagedSecrets {
         {
             return Err(SecretStorageError::QuotaExceeded);
         }
+        let mut name = label.to_owned();
+        if automatic {
+            let mut number = 1;
+            while records
+                .iter()
+                .any(|r| r.collection.as_deref() == collection && r.label == name)
+            {
+                number += 1;
+                name = format!("{label} {number}");
+            }
+            if name.len() > MAX_LABEL {
+                return Err(SecretStorageError::InvalidInput);
+            }
+        }
         let record = Record {
             id: Uuid::new_v4(),
-            label: label.to_owned(),
+            label: name,
             revision: 1,
             value: (self.backend == SecretBackend::LocalFile)
                 .then(|| value.expose_secret().to_owned()),
             value_bytes: value.expose_secret().len(),
+            collection: collection.map(str::to_owned),
+            suffix: display_suffix(value, display),
+            display,
         };
         // A collision is never treated as authorization to replace an old entry.
         if self.read_record(&directory, record.id)?.is_some() {
@@ -322,6 +385,25 @@ impl ManagedSecrets {
         label: Option<&str>,
         value: Option<&SecretValue>,
     ) -> Result<ManagedSecretEntry, SecretStorageError> {
+        self.edit_in(id, revision, label, value, None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn edit_in(
+        &self,
+        id: Uuid,
+        revision: u64,
+        label: Option<&str>,
+        value: Option<&SecretValue>,
+        collection: Option<&str>,
+        display: Option<SecretDisplay>,
+    ) -> Result<ManagedSecretEntry, SecretStorageError> {
+        if let Some(display) = display {
+            display.validate()?;
+            if display.suffix_chars > 0 && value.is_none() {
+                return Err(SecretStorageError::InvalidInput);
+            }
+        }
         let directory = self.directory(false)?.ok_or(SecretStorageError::NotFound)?;
         let _lock = directory.lock()?;
         directory.reclaim()?;
@@ -329,8 +411,17 @@ impl ManagedSecrets {
         let mut record = self
             .read_record(&directory, id)?
             .ok_or(SecretStorageError::NotFound)?;
+        if collection.is_some() && record.collection.as_deref() != collection {
+            return Err(SecretStorageError::NotFound);
+        }
         if record.revision != revision {
             return Err(SecretStorageError::RevisionConflict);
+        }
+        if let Some(display) = display {
+            record.display = display;
+            if display.suffix_chars == 0 {
+                record.suffix = None;
+            }
         }
         if let Some(label) = label {
             if label.is_empty() || label.len() > MAX_LABEL {
@@ -346,6 +437,7 @@ impl ManagedSecrets {
             {
                 return Err(SecretStorageError::QuotaExceeded);
             }
+            record.suffix = display_suffix(value, record.display);
             record.value_bytes = value.expose_secret().len();
             record.value = (self.backend == SecretBackend::LocalFile)
                 .then(|| value.expose_secret().to_owned());
@@ -368,12 +460,25 @@ impl ManagedSecrets {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn remove(&self, id: Uuid, revision: u64) -> Result<(), SecretStorageError> {
+        self.remove_in(id, revision, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_in(
+        &self,
+        id: Uuid,
+        revision: u64,
+        collection: Option<&str>,
+    ) -> Result<(), SecretStorageError> {
         let directory = self.directory(false)?.ok_or(SecretStorageError::NotFound)?;
         let _lock = directory.lock()?;
         directory.reclaim()?;
         let record = self
             .read_record(&directory, id)?
             .ok_or(SecretStorageError::NotFound)?;
+        if collection.is_some() && record.collection.as_deref() != collection {
+            return Err(SecretStorageError::NotFound);
+        }
         if record.revision != revision {
             return Err(SecretStorageError::RevisionConflict);
         }
@@ -450,6 +555,21 @@ fn write_record(directory: &files::Directory, record: &Record) -> Result<(), Sec
         return Err(SecretStorageError::InvalidInput);
     }
     directory.write(&record.id.simple().to_string(), &bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn display_suffix(value: &SecretValue, display: SecretDisplay) -> Option<String> {
+    let text = value.expose_secret();
+    let count = usize::from(display.suffix_chars);
+    (count > 0 && text.chars().count() > count).then(|| {
+        text.chars()
+            .rev()
+            .take(count)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    })
 }
 
 #[cfg(target_os = "linux")]

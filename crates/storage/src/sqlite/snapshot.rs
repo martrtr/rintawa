@@ -2,11 +2,10 @@
 
 use rintawa_sdk::world::{ItemId, SchemaKey, WorldId};
 use rintawa_world::{ItemRecord, PropertyRecord, RelationDirection};
-use rusqlite::Connection;
 
 use crate::StorageResult;
 
-use crate::sqlite::query;
+use crate::sqlite::{ReadConnection, query};
 
 /// Consistent read-only view pinned to one SQLite WAL snapshot.
 ///
@@ -15,12 +14,12 @@ use crate::sqlite::query;
 /// this snapshot observes the same historical state.
 #[derive(Debug)]
 pub struct SqliteWorldSnapshot {
-    connection: Connection,
+    connection: ReadConnection,
     world_id: WorldId,
 }
 
 impl SqliteWorldSnapshot {
-    pub(super) const fn new(connection: Connection, world_id: WorldId) -> Self {
+    pub(super) const fn new(connection: ReadConnection, world_id: WorldId) -> Self {
         Self {
             connection,
             world_id,

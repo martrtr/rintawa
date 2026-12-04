@@ -3,7 +3,7 @@
 //! Provides sandboxed Component Model lifecycle execution for Rintawa WASM extensions.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::Read,
     path::Path,
@@ -1611,6 +1611,36 @@ fn map_world_system_read_error(error: WorldReadError) -> WorldSystemSnapshotErro
     }
 }
 
+// Opt-in timing of ordinary World-data host calls. No payload, property
+// name, item ID, caller identity or value is logged. When disabled there is
+// no clock read or retained diagnostic state.
+struct WorldDataTiming {
+    operation: &'static str,
+    started: Option<Instant>,
+}
+
+impl WorldDataTiming {
+    fn new(operation: &'static str) -> Self {
+        Self {
+            operation,
+            started: tracing::enabled!(target: "rintawa_world_data_timing", tracing::Level::TRACE)
+                .then(Instant::now),
+        }
+    }
+}
+
+impl Drop for WorldDataTiming {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            tracing::trace!(
+                target: "rintawa_world_data_timing",
+                operation = self.operation,
+                elapsed_us = started.elapsed().as_micros() as u64,
+            );
+        }
+    }
+}
+
 impl WorldDataHost for WasmHostState {
     fn find_relations_before(
         &mut self,
@@ -1620,6 +1650,7 @@ impl WorldDataHost for WasmHostState {
         before: Option<String>,
         limit: u32,
     ) -> Result<Vec<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("find-relations-before");
         let snapshot = self.guest_world_snapshot()?;
         world_reads::find_relations_before(
             &snapshot,
@@ -1637,6 +1668,7 @@ impl WorldDataHost for WasmHostState {
         items: Vec<String>,
         properties: Vec<String>,
     ) -> Result<String, WorldDataError> {
+        let _timing = WorldDataTiming::new("read-batch");
         let snapshot = self.guest_world_snapshot()?;
         world_reads::read(&snapshot, items, properties, self.max_host_message_bytes)
             .map_err(world_reads::ordinary_error)
@@ -1649,6 +1681,7 @@ impl WorldDataHost for WasmHostState {
         after: Option<String>,
         limit: u32,
     ) -> Result<Vec<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("find-relations");
         let snapshot = self.guest_world_snapshot()?;
         world_reads::find_relations(
             &snapshot,
@@ -1662,6 +1695,7 @@ impl WorldDataHost for WasmHostState {
         .map_err(world_reads::ordinary_error)
     }
     fn new_item_ids(&mut self, count: u32) -> Result<Vec<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("allocate-ids");
         if !(1..=64).contains(&count) {
             return Err(WorldDataError::InvalidRequest);
         }
@@ -1669,6 +1703,7 @@ impl WorldDataHost for WasmHostState {
         Ok((0..count).map(|_| ItemId::new().to_string()).collect())
     }
     fn load_item(&mut self, id: String) -> Result<Option<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("load-item");
         let (scope, owner) = self.world_data_identity()?;
         self.check_world_data_bytes(id.len())?;
         let item = id
@@ -1688,6 +1723,7 @@ impl WorldDataHost for WasmHostState {
         item: String,
         key: String,
     ) -> Result<Option<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("load-property");
         let (scope, owner) = self.world_data_identity()?;
         self.check_world_data_bytes(item.len().saturating_add(key.len()))?;
         let item = item
@@ -1711,12 +1747,14 @@ impl WorldDataHost for WasmHostState {
         after: Option<String>,
         limit: u32,
     ) -> Result<Vec<String>, WorldDataError> {
+        let _timing = WorldDataTiming::new("find-properties");
         let snapshot = self.guest_world_snapshot()?;
         world_reads::find_properties(&snapshot, key, after, limit, self.max_host_message_bytes)
             .map_err(world_reads::ordinary_error)
     }
 
     fn submit(&mut self, schema: String, payload_json: String) -> Result<u64, WorldDataError> {
+        let _timing = WorldDataTiming::new("command-admission");
         let (scope, _) = self.world_data_identity()?;
         let _owner = self
             .current_execution_owner()
@@ -1750,6 +1788,7 @@ impl WorldDataHost for WasmHostState {
     }
 
     fn poll(&mut self, ticket: u64) -> Result<WitTicketStatus, WorldDataError> {
+        let _timing = WorldDataTiming::new("command-poll");
         self.world_data_identity()?;
         let result = self
             .world_data_tickets
@@ -1786,6 +1825,7 @@ impl WorldDataHost for WasmHostState {
 
 impl WasmHostState {
     fn guest_world_snapshot(&self) -> Result<WorldSnapshot, WorldDataError> {
+        let _timing = WorldDataTiming::new("snapshot");
         let (scope, owner) = self.world_data_identity()?;
         self.host_access
             .world_data
@@ -2118,9 +2158,102 @@ fn map_transport_error(error: TransportError) -> TransportApiError {
     }
 }
 
+// Share immutable generated code only. Host bindings and Store state are
+// still constructed afresh for every component instance.
+const COMPILED_CACHE_ENTRIES: usize = 32;
+const COMPILED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CompiledEntry {
+    digest: rintawa_artifacts::ArtifactDigest,
+    component: WasmtimeComponent,
+    input_bytes: usize,
+}
+
+pub(crate) struct WasmCompiler {
+    engine: Engine,
+    entries: Mutex<VecDeque<CompiledEntry>>,
+}
+
+impl WasmCompiler {
+    pub(crate) fn new() -> EngineResult<Self> {
+        Self::with_cache_config(None)
+    }
+
+    pub(crate) fn with_cache_config(path: Option<&Path>) -> EngineResult<Self> {
+        let mut config = wasmtime::Config::new();
+        if let Some(path) = path {
+            config.cache_config_load(path)?;
+        }
+        config.wasm_component_model(true);
+        config.async_support(false);
+        config.consume_fuel(true);
+        Ok(Self {
+            engine: Engine::new(&config)?,
+            entries: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub(crate) fn precompile(&self, id: &ComponentId, bytes: &[u8]) -> EngineResult<()> {
+        let maximum_bytes = WasmExecutionBudget::default().max_component_bytes;
+        if bytes.len() > maximum_bytes {
+            return Err(EngineError::WasmArtifactTooLarge {
+                component_id: id.as_str().to_string(),
+                observed_bytes: bytes.len(),
+                maximum_bytes,
+            });
+        }
+        let started = Instant::now();
+        let (_, cache_hit) = self.compile(bytes)?;
+        tracing::trace!(target: "rintawa_world_start_timing", stage="wasm_precompile", component=%id, cache_hit, elapsed_us=started.elapsed().as_micros() as u64);
+        Ok(())
+    }
+
+    fn compile(&self, bytes: &[u8]) -> EngineResult<(WasmtimeComponent, bool)> {
+        let digest = rintawa_artifacts::ArtifactDigest::sha256(bytes);
+        if let Ok(mut entries) = self.entries.lock()
+            && let Some(index) = entries.iter().position(|entry| entry.digest == digest)
+        {
+            let entry = entries.remove(index).expect("located entry");
+            let component = entry.component.clone();
+            entries.push_back(entry);
+            return Ok((component, true));
+        }
+        let component = WasmtimeComponent::new(&self.engine, bytes)?;
+        if bytes.len() <= COMPILED_CACHE_BYTES
+            && let Ok(mut entries) = self.entries.lock()
+            && !entries.iter().any(|entry| entry.digest == digest)
+        {
+            while entries.len() >= COMPILED_CACHE_ENTRIES
+                || entries.iter().map(|entry| entry.input_bytes).sum::<usize>() + bytes.len()
+                    > COMPILED_CACHE_BYTES
+            {
+                entries.pop_front();
+            }
+            entries.push_back(CompiledEntry {
+                digest,
+                component: component.clone(),
+                input_bytes: bytes.len(),
+            });
+        }
+        Ok((component, false))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compiled_cache_reuses_only_successful_identical_bytes() {
+    let compiler = WasmCompiler::new().unwrap();
+    assert!(!compiler.compile(b"(component)").unwrap().1);
+    assert!(compiler.compile(b"(component)").unwrap().1);
+    assert!(!compiler.compile(b"(component (core module))").unwrap().1);
+    assert!(compiler.compile(b"invalid wasm").is_err());
+    assert_eq!(compiler.entries.lock().unwrap().len(), 2);
+}
+
 /// The engine manager for compiled WebAssembly components.
 #[derive(Clone)]
 pub struct WasmRuntimeEngine {
+    compiler: Arc<WasmCompiler>,
     engine: Engine,
     host_services: WasmHostServices,
     execution_targets: ExecutionTargetRegistry,
@@ -2188,8 +2321,9 @@ impl WasmRuntimeEngine {
         runtime_permissions: RuntimePermissionManager,
         host_access: HostAccessServices,
         memory: Arc<budget::MemoryBudget>,
+        compiler: Arc<WasmCompiler>,
     ) -> EngineResult<Self> {
-        Self::with_host_services_and_budget(
+        Ok(Self::with_compiler(
             WasmHostServices {
                 secrets,
                 transport,
@@ -2199,7 +2333,8 @@ impl WasmRuntimeEngine {
             },
             execution_targets,
             WasmExecutionBudget::default(),
-        )
+            compiler,
+        ))
     }
 
     fn with_host_services_and_budget(
@@ -2207,19 +2342,27 @@ impl WasmRuntimeEngine {
         execution_targets: ExecutionTargetRegistry,
         budget: WasmExecutionBudget,
     ) -> EngineResult<Self> {
-        let mut config = wasmtime::Config::new();
-        config.wasm_component_model(true);
-        config.async_support(false);
-        config.consume_fuel(true);
-
-        let engine = Engine::new(&config)?;
-
-        Ok(Self {
-            engine,
+        Ok(Self::with_compiler(
             host_services,
             execution_targets,
             budget,
-        })
+            Arc::new(WasmCompiler::new()?),
+        ))
+    }
+
+    fn with_compiler(
+        host_services: WasmHostServices,
+        execution_targets: ExecutionTargetRegistry,
+        budget: WasmExecutionBudget,
+        compiler: Arc<WasmCompiler>,
+    ) -> Self {
+        Self {
+            engine: compiler.engine.clone(),
+            compiler,
+            host_services,
+            execution_targets,
+            budget,
+        }
     }
 
     /// Loads and compiles a WASM component from binary bytes.
@@ -2235,7 +2378,13 @@ impl WasmRuntimeEngine {
         bytes: &[u8],
     ) -> EngineResult<WasmComponent> {
         self.ensure_component_size(&id, bytes.len())?;
-        let component = WasmtimeComponent::new(&self.engine, bytes)?;
+        let started =
+            tracing::enabled!(target: "rintawa_world_start_timing", tracing::Level::TRACE)
+                .then(Instant::now);
+        let (component, cache_hit) = self.compiler.compile(bytes)?;
+        if let Some(started) = started {
+            tracing::trace!(target: "rintawa_world_start_timing", stage="wasm_compile", component=%id, bytes=bytes.len(), cache_hit, elapsed_us=started.elapsed().as_micros() as u64);
+        }
         let task_handler_available = component
             .component_type()
             .get_export(&self.engine, TASK_HANDLER_EXPORT_NAME)
@@ -3070,6 +3219,18 @@ impl Component for WasmComponent {
                             .data_mut()
                             .begin_delegated_task_execution(task_owner.clone());
                     }
+                    let task_timing =
+                        tracing::enabled!(target: "rintawa_runtime_timing", tracing::Level::TRACE)
+                            .then(|| {
+                                let started = Instant::now();
+                                let due = instance
+                                    .store
+                                    .data()
+                                    .active_tasks
+                                    .get(&handle)
+                                    .map_or(started, |task| task.next_due);
+                                (started, started.saturating_duration_since(due))
+                            });
                     let callback = match instance.task_handler.as_ref() {
                         Some(handler) => handler
                             .rintawa_engine_task_handler()
@@ -3079,6 +3240,17 @@ impl Component for WasmComponent {
                             "task-handler export view is unavailable",
                         ))),
                     };
+                    if let Some((started, due_late)) = task_timing {
+                        tracing::trace!(
+                            target: "rintawa_runtime_timing",
+                            stage = "task_callback", task = handle,
+                            instance = %task_owner.instance_id, component = %task_owner.component_id,
+                            activation = task_context.principal.activation,
+                            elapsed_us = started.elapsed().as_micros() as u64,
+                            due_late_us = due_late.as_micros() as u64,
+                            success = callback.is_ok(),
+                        );
+                    }
                     if let Err(error) = callback {
                         failure = Some(if is_root_owner {
                             guest_failed = true;

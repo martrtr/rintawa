@@ -350,6 +350,7 @@ pub trait WorldSessionAccess: Send + Sync {
         Err(HostAccessError::Unavailable)
     }
     /// Atomically creates a World with local approvals for exact template components.
+    /// The JSON request supplies a canonical nonnil worldId; never replace an occupied identity.
     fn create_from_template_with_permissions(
         &self,
         _request: &str,
@@ -1004,7 +1005,7 @@ pub trait SecretAccess: Send + Sync {
         self: Arc<Self>,
         owner: &crate::LivePolicyTarget,
         request: &str,
-        prompt: Option<crate::SecretPromptAuthority>,
+        prompt: Option<crate::SecretSlotAuthority>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
     ) -> HostAccessResult<u64>;
     /// Poll a retained operation; the caller's permission is checked by the WASM adapter.

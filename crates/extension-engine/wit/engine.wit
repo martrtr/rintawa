@@ -560,6 +560,8 @@ interface world-sessions {
     /// Atomically creates a new World; does not activate it or approve Host providers.
     create-from-template: func(digest: string, title: string, approve-runtime-permissions: bool) -> result<summary, error>;
     /// Atomically creates a World from bounded JSON with reviewed per-component permissions.
+    /// Required worldId is a canonical nonnil UUID; an occupied identity is rejected.
+    /// Requires world-session-write and runtime-policy-write.
     create-from-template-with-permissions: func(request: string) -> result<summary, error>;
     record entry-component { instance-id: string, component-id: string }
     /// Stable template entry in the requested World. Requires world-session-read.
@@ -1013,6 +1015,16 @@ interface secret-prompt {
     release: func(handle: u64) -> result<_, error>;
 }
 
+/// Write-only management of a live sibling's own credential collection.
+/// Requires credential-manage; does not grant trusted picker or global administration.
+interface credentials {
+    use secret-administration.{error};
+    begin: func(request: string) -> result<u64, error>;
+    status: func(handle: u64) -> result<string, error>;
+    cancel: func(handle: u64) -> result<_, error>;
+    release: func(handle: u64) -> result<_, error>;
+}
+
 /// Guest lifecycle callbacks implemented by the WASM plugin.
 interface guest {
     /// Initial plugin registration callback.
@@ -1052,6 +1064,7 @@ world plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
 }
@@ -1107,6 +1120,7 @@ world task-runtime-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export task-handler;
@@ -1135,6 +1149,7 @@ world runtime-provider-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export target-provider;
@@ -1163,6 +1178,7 @@ world runtime-provider-task-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export target-provider;

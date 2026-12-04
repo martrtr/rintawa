@@ -476,6 +476,41 @@ pub(super) fn build_bounded_http_client(
     timeout: Duration,
     is_local_origin_approved: bool,
 ) -> Result<HttpClient, HttpFetchError> {
+    let pinned = validated_http_destination(url, is_local_origin_approved)?;
+    let mut builder = HttpClient::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)));
+    if let Some((domain, addresses)) = pinned {
+        builder = builder.resolve_to_addrs(domain, &addresses);
+    }
+    builder.build().map_err(|_| HttpFetchError::Unavailable)
+}
+
+/// The cancellable HTTP worker uses the same destination validation and pinning
+/// as the synchronous fetch capability.
+pub(super) fn build_bounded_async_http_client(
+    url: &Url,
+    timeout: Duration,
+    is_local_origin_approved: bool,
+) -> Result<reqwest::Client, HttpFetchError> {
+    let pinned = validated_http_destination(url, is_local_origin_approved)?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)));
+    if let Some((domain, addresses)) = pinned {
+        builder = builder.resolve_to_addrs(domain, &addresses);
+    }
+    builder.build().map_err(|_| HttpFetchError::Unavailable)
+}
+
+fn validated_http_destination(
+    url: &Url,
+    is_local_origin_approved: bool,
+) -> Result<Option<(&str, Vec<SocketAddr>)>, HttpFetchError> {
     if (url.scheme() != "https" && !(url.scheme() == "http" && is_local_origin_approved))
         || !url.username().is_empty()
         || url.password().is_some()
@@ -487,12 +522,6 @@ pub(super) fn build_bounded_http_client(
         .port_or_known_default()
         .ok_or(HttpFetchError::InvalidUrl)?;
 
-    let mut builder = HttpClient::builder()
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(5)));
-
     match host {
         UrlHost::Domain(domain) => {
             let addresses = (domain, port)
@@ -502,21 +531,21 @@ pub(super) fn build_bounded_http_client(
             select_allowed_destination(&addresses, is_local_origin_approved)?;
             // Retain *all* validated addresses so IPv4-only local runtimes still
             // work when localhost resolves to IPv6 first; never re-resolve DNS.
-            builder = builder.resolve_to_addrs(domain, &addresses);
+            Ok(Some((domain, addresses)))
         }
         UrlHost::Ipv4(address) => {
             if !is_allowed_http_destination(IpAddr::V4(address), is_local_origin_approved) {
                 return Err(HttpFetchError::ForbiddenDestination);
             }
+            Ok(None)
         }
         UrlHost::Ipv6(address) => {
             if !is_allowed_http_destination(IpAddr::V6(address), is_local_origin_approved) {
                 return Err(HttpFetchError::ForbiddenDestination);
             }
+            Ok(None)
         }
     }
-
-    builder.build().map_err(|_| HttpFetchError::Unavailable)
 }
 
 /// Rejects the entire DNS answer if *any* resolved address violates the policy.

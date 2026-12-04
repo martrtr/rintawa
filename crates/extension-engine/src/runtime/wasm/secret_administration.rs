@@ -1,7 +1,9 @@
 //! Secret imports derive authority from the current execution, including delegated tasks.
 use crate::runtime::wasm::{
     WasmHostState,
-    bindings::rintawa::engine::{secret_administration as admin, secret_prompt as prompt},
+    bindings::rintawa::engine::{
+        credentials, secret_administration as admin, secret_prompt as prompt,
+    },
 };
 use crate::{
     HostAccessError, LivePolicyControl, LivePolicyTarget, SecretAccess,
@@ -16,10 +18,25 @@ mod tests;
 use serde::Deserialize;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperationKind {
+    Administration,
+    Prompt,
+    Credentials,
+}
+impl OperationKind {
+    fn permission(self) -> RuntimePermission {
+        match self {
+            Self::Administration => RuntimePermission::SecretManage,
+            Self::Prompt => RuntimePermission::SecretPrompt,
+            Self::Credentials => RuntimePermission::CredentialManage,
+        }
+    }
+}
 pub(super) struct OwnedOperation {
     pub(super) owner: LivePolicyTarget,
     handle: u64,
-    prompt: bool,
+    kind: OperationKind,
     access: Arc<dyn SecretAccess>,
     policy: Arc<RuntimeCancellation>,
 }
@@ -46,6 +63,13 @@ fn error(e: HostAccessError) -> admin::Error {
 struct Intent {
     component_id: String,
     slot: SecretPath,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialIntent {
+    component_id: String,
+    slot: SecretPath,
+    credential: serde_json::Value,
 }
 impl WasmHostState {
     fn secret_owner(&self) -> Result<LivePolicyTarget, admin::Error> {
@@ -76,17 +100,15 @@ impl WasmHostState {
         })
     }
 
-    fn secret_permission(&self, is_prompt: bool) -> Result<(), admin::Error> {
-        self.runtime_permission_owner(if is_prompt {
-            RuntimePermission::SecretPrompt
-        } else {
-            RuntimePermission::SecretManage
-        })
-        .map_err(|e| match e {
-            crate::runtime::wasm::RuntimePermissionCheck::Unavailable => admin::Error::Unavailable,
-            _ => admin::Error::Denied,
-        })?;
-        if !is_prompt
+    fn secret_permission(&self, kind: OperationKind) -> Result<(), admin::Error> {
+        self.runtime_permission_owner(kind.permission())
+            .map_err(|e| match e {
+                crate::runtime::wasm::RuntimePermissionCheck::Unavailable => {
+                    admin::Error::Unavailable
+                }
+                _ => admin::Error::Denied,
+            })?;
+        if kind == OperationKind::Administration
             && self
                 .active_execution_context()
                 .map_err(|_| admin::Error::Denied)?
@@ -98,31 +120,53 @@ impl WasmHostState {
         }
         Ok(())
     }
-    fn secret_begin(&mut self, request: String, is_prompt: bool) -> Result<u64, admin::Error> {
+    fn secret_begin(&mut self, request: String, kind: OperationKind) -> Result<u64, admin::Error> {
         if request.len() > 60 * 1024 {
             return Err(admin::Error::MessageTooLarge);
         }
         let owner = self.secret_owner()?;
-        self.secret_permission(is_prompt)?;
+        self.secret_permission(kind)?;
         let access = self
             .host_access
             .secret_access
             .clone()
             .ok_or(admin::Error::Unavailable)?;
-        let authority = if is_prompt {
-            let intent: Intent =
-                serde_json::from_str(&request).map_err(|_| admin::Error::InvalidRequest)?;
-            Some(
-                LivePolicyControl::new(
-                    self.transport.contexts.clone(),
-                    self.runtime_permissions.clone(),
-                    self.secrets.clone(),
+        let control = LivePolicyControl::new(
+            self.transport.contexts.clone(),
+            self.runtime_permissions.clone(),
+            self.secrets.clone(),
+        );
+        let authority = match kind {
+            OperationKind::Prompt => {
+                let intent: Intent =
+                    serde_json::from_str(&request).map_err(|_| admin::Error::InvalidRequest)?;
+                Some(
+                    control
+                        .admit_secret_prompt(
+                            &owner,
+                            &ComponentId::new(intent.component_id),
+                            intent.slot,
+                        )
+                        .map_err(error)?,
                 )
-                .admit_secret_prompt(&owner, &ComponentId::new(intent.component_id), intent.slot)
-                .map_err(error)?,
-            )
-        } else {
-            None
+            }
+            OperationKind::Credentials => {
+                let intent: CredentialIntent =
+                    serde_json::from_str(&request).map_err(|_| admin::Error::InvalidRequest)?;
+                if !intent.credential.is_object() {
+                    return Err(admin::Error::InvalidRequest);
+                }
+                Some(
+                    control
+                        .admit_secret_credentials(
+                            &owner,
+                            &ComponentId::new(intent.component_id),
+                            intent.slot,
+                        )
+                        .map_err(error)?,
+                )
+            }
+            OperationKind::Administration => None,
         };
         let component = self.current_execution_owner().ok_or(admin::Error::Denied)?;
         let activation = self
@@ -132,16 +176,7 @@ impl WasmHostState {
             .activation;
         let policy = self
             .runtime_permissions
-            .register_resource(
-                component,
-                activation,
-                if is_prompt {
-                    RuntimePermission::SecretPrompt
-                } else {
-                    RuntimePermission::SecretManage
-                },
-                None,
-            )
+            .register_resource(component, activation, kind.permission(), None)
             .map_err(|_| admin::Error::Denied)?;
         let handle = access
             .clone()
@@ -152,20 +187,20 @@ impl WasmHostState {
             OwnedOperation {
                 owner,
                 handle,
-                prompt: is_prompt,
+                kind,
                 access,
                 policy,
             },
         );
         Ok(handle)
     }
-    fn secret_status(&self, handle: u64, is_prompt: bool) -> Result<String, admin::Error> {
+    fn secret_status(&self, handle: u64, kind: OperationKind) -> Result<String, admin::Error> {
         let owner = self.secret_owner()?;
-        self.secret_permission(is_prompt)?;
+        self.secret_permission(kind)?;
         let op = self
             .secret_operations
             .get(&handle)
-            .filter(|op| op.owner == owner && op.prompt == is_prompt)
+            .filter(|op| op.owner == owner && op.kind == kind)
             .ok_or(admin::Error::NotFound)?;
         let value = op.access.status(&owner, handle).map_err(error)?;
         if value.len() > 60 * 1024 {
@@ -176,14 +211,14 @@ impl WasmHostState {
     fn secret_close(
         &mut self,
         handle: u64,
-        is_prompt: bool,
+        kind: OperationKind,
         release: bool,
     ) -> Result<(), admin::Error> {
         let owner = self.secret_owner()?;
         let op = self
             .secret_operations
             .get(&handle)
-            .filter(|op| op.owner == owner && op.prompt == is_prompt)
+            .filter(|op| op.owner == owner && op.kind == kind)
             .ok_or(admin::Error::NotFound)?;
         op.access.close(&owner, handle, release).map_err(error)?;
         if release {
@@ -194,29 +229,44 @@ impl WasmHostState {
 }
 impl admin::Host for WasmHostState {
     fn begin(&mut self, request: String) -> Result<u64, admin::Error> {
-        self.secret_begin(request, false)
+        self.secret_begin(request, OperationKind::Administration)
     }
     fn status(&mut self, handle: u64) -> Result<String, admin::Error> {
-        self.secret_status(handle, false)
+        self.secret_status(handle, OperationKind::Administration)
     }
     fn cancel(&mut self, handle: u64) -> Result<(), admin::Error> {
-        self.secret_close(handle, false, false)
+        self.secret_close(handle, OperationKind::Administration, false)
     }
     fn release(&mut self, handle: u64) -> Result<(), admin::Error> {
-        self.secret_close(handle, false, true)
+        self.secret_close(handle, OperationKind::Administration, true)
     }
 }
 impl prompt::Host for WasmHostState {
     fn begin(&mut self, request: String) -> Result<u64, admin::Error> {
-        self.secret_begin(request, true)
+        self.secret_begin(request, OperationKind::Prompt)
     }
     fn status(&mut self, handle: u64) -> Result<String, admin::Error> {
-        self.secret_status(handle, true)
+        self.secret_status(handle, OperationKind::Prompt)
     }
     fn cancel(&mut self, handle: u64) -> Result<(), admin::Error> {
-        self.secret_close(handle, true, false)
+        self.secret_close(handle, OperationKind::Prompt, false)
     }
     fn release(&mut self, handle: u64) -> Result<(), admin::Error> {
-        self.secret_close(handle, true, true)
+        self.secret_close(handle, OperationKind::Prompt, true)
+    }
+}
+
+impl credentials::Host for WasmHostState {
+    fn begin(&mut self, request: String) -> Result<u64, admin::Error> {
+        self.secret_begin(request, OperationKind::Credentials)
+    }
+    fn status(&mut self, handle: u64) -> Result<String, admin::Error> {
+        self.secret_status(handle, OperationKind::Credentials)
+    }
+    fn cancel(&mut self, handle: u64) -> Result<(), admin::Error> {
+        self.secret_close(handle, OperationKind::Credentials, false)
+    }
+    fn release(&mut self, handle: u64) -> Result<(), admin::Error> {
+        self.secret_close(handle, OperationKind::Credentials, true)
     }
 }

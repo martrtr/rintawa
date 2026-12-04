@@ -359,8 +359,8 @@ pub enum HostError {
     /// Host persistence has no composition owner for this runtime scope.
     #[error("unsupported persistent composition scope `{0}`")]
     UnsupportedCompositionScope(String),
-    /// Repeated UUID generation unexpectedly collided with existing world directories.
-    #[error("failed to allocate a unique world identifier")]
+    /// An occupied World identity cannot be replaced by creation.
+    #[error("world identifier already exists")]
     WorldIdCollision,
     /// World creation failed and cleanup of the partial directory also failed.
     #[error("world creation failed: {creation}; cleanup also failed: {cleanup}")]

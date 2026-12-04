@@ -108,6 +108,55 @@ fn administrative_owner_commands_require_both_capabilities_and_baseline_scope() 
     }
 }
 
+#[test]
+fn reviewed_template_creation_requires_both_runtime_permissions() {
+    for (first, second) in [
+        (
+            RuntimePermission::WorldSessionWrite,
+            RuntimePermission::RuntimePolicyWrite,
+        ),
+        (
+            RuntimePermission::RuntimePolicyWrite,
+            RuntimePermission::WorldSessionWrite,
+        ),
+    ] {
+        let mut state = WasmHostState::new(ComponentId::new("runtime"));
+        begin_test_registration(&mut state, ExtensionId::new("world.manager"));
+        state.finish_registration().unwrap();
+        let create = |state: &mut WasmHostState| {
+            WorldSessionsHost::create_from_template_with_permissions(
+            state,
+            r#"{"worldId":"018f0000-0000-7000-8000-000000000001","digest":"sha256:missing","title":"test","approveRuntimePermissions":true,"permissions":[]}"#.into(),
+        )
+        };
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::AccessNotActive)
+        ));
+        state.begin_guest_execution();
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        let owner = state.registered_owner().unwrap();
+        state
+            .runtime_permissions
+            .grant(owner.clone(), first)
+            .unwrap();
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state.runtime_permissions.grant(owner, second).unwrap();
+        // Both grants are required before the standalone native service is
+        // reached; that service deliberately rejects creation.
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::Rejected)
+        ));
+    }
+}
+
 fn begin_test_registration(state: &mut WasmHostState, extension_id: ExtensionId) {
     state
         .transport

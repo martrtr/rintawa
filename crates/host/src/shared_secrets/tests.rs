@@ -494,3 +494,127 @@ fn independent_processes_share_one_writer_lock_and_enforce_private_creation() ->
     }
     Ok(())
 }
+
+#[test]
+fn credential_collection_names_suffixes_and_restart_preserve_identity() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let store = local(&home);
+    let first = store.create_in(
+        "OpenAI",
+        &SecretValue::new("synthetic-a82f"),
+        Some("provider-one"),
+        true,
+        super::SecretDisplay { suffix_chars: 4 },
+    )?;
+    let second = store.create_in(
+        "OpenAI",
+        &SecretValue::new("synthetic-b91c"),
+        Some("provider-one"),
+        true,
+        super::SecretDisplay { suffix_chars: 4 },
+    )?;
+    let other = store.create_in(
+        "OpenAI",
+        &SecretValue::new("tiny"),
+        Some("provider-two"),
+        true,
+        super::SecretDisplay { suffix_chars: 4 },
+    )?;
+    assert_eq!(first.label, "OpenAI");
+    assert_eq!(second.label, "OpenAI 2");
+    assert_eq!(other.label, "OpenAI");
+    assert_eq!(first.suffix.as_deref(), Some("a82f"));
+    assert_eq!(other.suffix, None);
+    assert_eq!(
+        store.edit_in(
+            first.id,
+            1,
+            Some("Stolen"),
+            None,
+            Some("provider-two"),
+            None
+        ),
+        Err(SecretStorageError::NotFound)
+    );
+    assert_eq!(
+        store.remove_in(first.id, 1, Some("provider-two")),
+        Err(SecretStorageError::NotFound)
+    );
+    let reopened = local(&home);
+    assert!(reopened.list()?.contains(&first));
+    assert_eq!(
+        reopened.load_entry(first.id)?.unwrap().expose_secret(),
+        "synthetic-a82f"
+    );
+    let changed = reopened.edit_in(
+        first.id,
+        1,
+        Some("Personal"),
+        Some(&SecretValue::new("replacement-f29d")),
+        Some("provider-one"),
+        None,
+    )?;
+    assert_eq!(changed.id, first.id);
+    assert_eq!(changed.suffix.as_deref(), Some("f29d"));
+    Ok(())
+}
+
+#[test]
+fn disclosure_is_opt_in_bounded_and_preserved_on_replace() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let store = local(&home);
+    let hidden = store.create("PIN", &SecretValue::new("12345"))?;
+    assert_eq!(hidden.suffix, None);
+    for count in [0, 1, 2, 4] {
+        let entry = store.create_in(
+            "Token",
+            &SecretValue::new("synthetic-ключ"),
+            None,
+            false,
+            super::SecretDisplay {
+                suffix_chars: count,
+            },
+        )?;
+        let expected = match count {
+            0 => None,
+            1 => Some("ч"),
+            2 => Some("юч"),
+            _ => Some("ключ"),
+        };
+        assert_eq!(entry.suffix.as_deref(), expected);
+        assert!(
+            store
+                .edit_in(
+                    entry.id,
+                    1,
+                    None,
+                    None,
+                    None,
+                    Some(super::SecretDisplay { suffix_chars: 4 })
+                )
+                .is_err()
+        );
+    }
+    let short = store.create_in(
+        "Short",
+        &SecretValue::new("1234"),
+        None,
+        false,
+        super::SecretDisplay { suffix_chars: 4 },
+    )?;
+    assert_eq!(short.suffix, None, "never disclose the complete value");
+    assert!(
+        store
+            .create_in(
+                "Invalid",
+                &SecretValue::new("value"),
+                None,
+                false,
+                super::SecretDisplay { suffix_chars: 5 }
+            )
+            .is_err()
+    );
+    Ok(())
+}

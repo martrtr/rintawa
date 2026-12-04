@@ -17,6 +17,7 @@ keyring = "4.2.0"
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 url.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

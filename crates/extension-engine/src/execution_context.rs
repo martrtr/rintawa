@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -98,7 +98,7 @@ struct View {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ExecutionContexts(Arc<Mutex<View>>, pub(crate) Arc<Mutex<()>>);
+pub(crate) struct ExecutionContexts(Arc<RwLock<View>>, pub(crate) Arc<Mutex<()>>);
 
 impl ExecutionContexts {
     #[cfg(test)]
@@ -132,7 +132,7 @@ impl ExecutionContexts {
         };
         let displaced = self
             .0
-            .lock()
+            .write()
             .map_err(|_| TransportError::Unavailable)?
             .bindings
             .insert(
@@ -154,7 +154,7 @@ impl ExecutionContexts {
 
     pub(crate) fn activate_instance(&self, instance: &ExtensionInstanceId) {
         let _lifecycle = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        let mut view = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut view = self.0.write().unwrap_or_else(|error| error.into_inner());
         for (owner, binding) in &mut view.bindings {
             if &owner.instance_id == instance {
                 binding.active = true;
@@ -167,7 +167,7 @@ impl ExecutionContexts {
         owner: &ComponentRef,
         starting: bool,
     ) -> Result<ExecutionContext, TransportError> {
-        let view = self.0.lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.read().map_err(|_| TransportError::Unavailable)?;
         let binding = view
             .bindings
             .get(owner)
@@ -185,7 +185,7 @@ impl ExecutionContexts {
         context: &ExecutionContext,
         starting: bool,
     ) -> Result<(), TransportError> {
-        let view = self.0.try_lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.try_read().map_err(|_| TransportError::Unavailable)?;
         if !view
             .bindings
             .get(&context.principal.component())
@@ -207,7 +207,7 @@ impl ExecutionContexts {
         &self,
         owner: &ComponentRef,
     ) -> Result<(ExecutionContext, VerifiedComponent), TransportError> {
-        let view = self.0.try_lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.try_read().map_err(|_| TransportError::Unavailable)?;
         let b = view
             .bindings
             .get(owner)
@@ -224,7 +224,7 @@ impl ExecutionContexts {
         &self,
         consumer: &ExecutionContext,
     ) -> Result<PublishedPreferenceSource, TransportError> {
-        let view = self.0.try_lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.try_read().map_err(|_| TransportError::Unavailable)?;
         let reader = view
             .bindings
             .get(&consumer.principal.component())
@@ -281,7 +281,7 @@ impl ExecutionContexts {
         context: &ExecutionContext,
         provider: ComponentRef,
     ) -> Result<(), TransportError> {
-        let mut view = self.0.lock().map_err(|_| TransportError::Unavailable)?;
+        let mut view = self.0.write().map_err(|_| TransportError::Unavailable)?;
         if !view
             .bindings
             .get(&provider)
@@ -304,7 +304,7 @@ impl ExecutionContexts {
         expected: Option<&ExecutionContext>,
     ) -> RetiredContexts {
         let _lifecycle = self.1.lock().unwrap_or_else(|e| e.into_inner());
-        let mut view = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut view = self.0.write().unwrap_or_else(|error| error.into_inner());
         if let Some(expected) = expected
             && !view
                 .bindings
@@ -346,7 +346,10 @@ impl ExecutionContexts {
         reference: &UserResourceRef,
         replacement_id: &str,
     ) -> Result<HostAccessResult<UserResourceRef>, TransportError> {
-        let mut view = self.0.try_lock().map_err(|_| TransportError::Unavailable)?;
+        let mut view = self
+            .0
+            .try_write()
+            .map_err(|_| TransportError::Unavailable)?;
         let binding = view
             .bindings
             .get_mut(&context.principal.component())
@@ -368,7 +371,7 @@ impl ExecutionContexts {
 
     /// Effective permission revocation keeps its write guard through disposal.
     pub(crate) fn detach_resource_access(&self, owner: &ComponentRef) -> Option<ResourceCleanup> {
-        let mut view = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut view = self.0.write().unwrap_or_else(|error| error.into_inner());
         let binding = view.bindings.get_mut(owner)?;
         binding
             .resource_access
@@ -381,7 +384,7 @@ impl ExecutionContexts {
 
     pub(crate) fn replace_selection(&self, scopes: HashMap<RuntimeScopeId, ScopeSelection>) {
         self.0
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner())
             .scopes = scopes;
     }
@@ -395,7 +398,7 @@ impl ExecutionContexts {
         secrets: &SecretManager,
     ) -> Result<Option<ComponentPrincipal>, TransportError> {
         self.validate(executing)?;
-        let view = self.0.lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.read().map_err(|_| TransportError::Unavailable)?;
         let scope = view
             .scopes
             .get(&executing.scope)
@@ -438,7 +441,7 @@ impl ExecutionContexts {
         secrets: &SecretManager,
     ) -> Result<Vec<ComponentPrincipal>, TransportError> {
         self.validate(executing)?;
-        let view = self.0.lock().map_err(|_| TransportError::Unavailable)?;
+        let view = self.0.read().map_err(|_| TransportError::Unavailable)?;
         let scope = view
             .scopes
             .get(&executing.scope)
@@ -663,6 +666,96 @@ mod published_tests {
         contexts.activate_instance(&owner.instance_id);
         contexts.context(&owner, false).unwrap()
     }
+    #[test]
+    fn concurrent_metadata_readers_validate_live_identities_without_contention() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let c = ExecutionContexts::default();
+        let consumer = bind(&c, "consumer", "world:A", "backend", b"exact", true);
+        let source = bind(&c, "source", "host", "backend", b"exact", true);
+        let (entered, wait_entered) = mpsc::sync_channel(1);
+        let (resume, wait_resume) = mpsc::sync_channel(1);
+        let reader_contexts = c.clone();
+        let worker = thread::spawn(move || {
+            let _guard = reader_contexts.0.read().unwrap();
+            entered.send(()).unwrap();
+            wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let validation = c.try_validate(&consumer);
+        let identity = c.policy_identity(&source.principal.component());
+        let published = c.published_preference_source(&consumer);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+
+        assert!(validation.is_ok());
+        assert_eq!(identity.unwrap().0, source);
+        assert_eq!(published.unwrap().source, source);
+    }
+
+    #[test]
+    fn metadata_writer_contention_fails_closed_then_stale_generation_stays_inactive() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let c = ExecutionContexts::default();
+        let consumer = bind(&c, "consumer", "world:A", "backend", b"exact", true);
+        let source = bind(&c, "source", "host", "backend", b"exact", true);
+        let (entered, wait_entered) = mpsc::sync_channel(1);
+        let (resume, wait_resume) = mpsc::sync_channel(1);
+        let writer_contexts = c.clone();
+        let worker = thread::spawn(move || {
+            let _guard = writer_contexts.0.write().unwrap();
+            entered.send(()).unwrap();
+            wait_resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let validation = c.try_validate(&consumer);
+        let identity = c.policy_identity(&source.principal.component());
+        let published = c.published_preference_source(&consumer);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+
+        assert!(matches!(validation, Err(TransportError::Unavailable)));
+        assert!(matches!(identity, Err(TransportError::Unavailable)));
+        assert!(matches!(published, Err(TransportError::Unavailable)));
+        c.try_validate(&consumer).unwrap();
+        c.revoke_instance_if(&consumer.principal.instance_id, Some(&consumer))
+            .dispose();
+        let fresh = bind(&c, "consumer", "world:A", "backend", b"exact", true);
+        assert_ne!(fresh.principal.activation, consumer.principal.activation);
+        assert!(matches!(
+            c.try_validate(&consumer),
+            Err(TransportError::Inactive)
+        ));
+        c.try_validate(&fresh).unwrap();
+    }
+
+    #[test]
+    fn poisoned_metadata_writer_fails_closed() {
+        let c = ExecutionContexts::default();
+        let consumer = bind(&c, "consumer", "world:A", "backend", b"exact", true);
+        let source = bind(&c, "source", "host", "backend", b"exact", true);
+        let poisoner = c.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = poisoner.0.write().unwrap();
+                panic!("poison metadata writer");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(matches!(
+            c.try_validate(&consumer),
+            Err(TransportError::Unavailable)
+        ));
+        assert!(matches!(
+            c.policy_identity(&source.principal.component()),
+            Err(TransportError::Unavailable)
+        ));
+        assert!(matches!(
+            c.published_preference_source(&consumer),
+            Err(TransportError::Unavailable)
+        ));
+    }
+
     #[test]
     fn test_published_preference_requires_live_exact_unambiguous_ordinary_source() {
         let c = ExecutionContexts::default();

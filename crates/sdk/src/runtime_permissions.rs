@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub enum RuntimePermission {
     /// Allows requesting a trusted secret picker; grants no secret administration.
     SecretPrompt,
+    /// Allows write-only management of a sibling slot’s own credential collection.
+    CredentialManage,
     /// Allows baseline administration of shared secret metadata, input and bindings.
     SecretManage,
     /// Allows owner-scoped cooperative background task scheduling.
@@ -58,6 +60,7 @@ impl fmt::Display for RuntimePermission {
         match self {
             Self::SecretManage => formatter.write_str("secret-manage"),
             Self::SecretPrompt => formatter.write_str("secret-prompt"),
+            Self::CredentialManage => formatter.write_str("credential-manage"),
             Self::PublishedPreferenceRead => formatter.write_str("published-preference-read"),
             Self::PublishedPreferenceWrite => formatter.write_str("published-preference-write"),
             Self::BackgroundTask => formatter.write_str("background-task"),
@@ -99,6 +102,7 @@ impl FromStr for RuntimePermission {
         match value {
             "secret-manage" => Ok(Self::SecretManage),
             "secret-prompt" => Ok(Self::SecretPrompt),
+            "credential-manage" => Ok(Self::CredentialManage),
             "published-preference-read" => Ok(Self::PublishedPreferenceRead),
             "published-preference-write" => Ok(Self::PublishedPreferenceWrite),
             "background-task" => Ok(Self::BackgroundTask),

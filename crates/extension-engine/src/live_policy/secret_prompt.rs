@@ -1,4 +1,4 @@
-//! Opaque native picker authority tied to a caller, sibling and permission lease.
+//! Opaque native sibling-slot authority tied to a caller, sibling and permission lease.
 
 use crate::{
     execution_context::ExecutionContext,
@@ -16,18 +16,24 @@ use std::sync::{Arc, atomic::Ordering};
 #[cfg(test)]
 mod tests;
 
-/// Native-only proof of an admitted picker. Never serialize it into a bridge frame.
+/// Native-only proof of an admitted sibling-slot operation. Never serialize it into a bridge frame.
 #[derive(Clone)]
-pub struct SecretPromptAuthority {
+pub struct SecretSlotAuthority {
     control: LivePolicyControl,
     requester: ExecutionContext,
     artifact: String,
     target: LivePolicyTarget,
     slot: SecretPath,
     permission: Arc<RuntimeCancellation>,
+    required_permission: RuntimePermission,
 }
 
-impl SecretPromptAuthority {
+impl SecretSlotAuthority {
+    /// Permission captured for this operation; picker and credential CRUD are distinct.
+    pub fn required_permission(&self) -> RuntimePermission {
+        self.required_permission
+    }
+
     /// Verified live sibling selected from the same artifact and instance.
     pub fn target(&self) -> &LivePolicyTarget {
         &self.target
@@ -67,7 +73,7 @@ impl SecretPromptAuthority {
             .runtime
             .has_grant(
                 &self.requester.principal.component(),
-                RuntimePermission::SecretPrompt,
+                self.required_permission,
             )
             .map_err(|_| HostAccessError::Unavailable)?
         {
@@ -131,7 +137,32 @@ impl LivePolicyControl {
         requester: &LivePolicyTarget,
         sibling: &ComponentId,
         slot: SecretPath,
-    ) -> HostAccessResult<SecretPromptAuthority> {
+    ) -> HostAccessResult<SecretSlotAuthority> {
+        self.admit_secret_slot(requester, sibling, slot, RuntimePermission::SecretPrompt)
+    }
+
+    /// Admits scoped credential management without trusted-picker authority.
+    pub fn admit_secret_credentials(
+        &self,
+        requester: &LivePolicyTarget,
+        sibling: &ComponentId,
+        slot: SecretPath,
+    ) -> HostAccessResult<SecretSlotAuthority> {
+        self.admit_secret_slot(
+            requester,
+            sibling,
+            slot,
+            RuntimePermission::CredentialManage,
+        )
+    }
+
+    fn admit_secret_slot(
+        &self,
+        requester: &LivePolicyTarget,
+        sibling: &ComponentId,
+        slot: SecretPath,
+        required_permission: RuntimePermission,
+    ) -> HostAccessResult<SecretSlotAuthority> {
         let _lifecycle = self
             .contexts
             .1
@@ -148,10 +179,7 @@ impl LivePolicyControl {
         if caller.scope.as_str() != requester.scope_id
             || caller.principal.activation.to_string() != requester.activation
             || verified.digest.to_string() != requester.artifact
-            || !verified
-                .permissions
-                .runtime
-                .contains(&RuntimePermission::SecretPrompt)
+            || !verified.permissions.runtime.contains(&required_permission)
         {
             return Err(HostAccessError::Rejected);
         }
@@ -175,11 +203,11 @@ impl LivePolicyControl {
             .register_resource(
                 &owner,
                 caller.principal.activation,
-                RuntimePermission::SecretPrompt,
+                required_permission,
                 None,
             )
             .map_err(|_| HostAccessError::Rejected)?;
-        Ok(SecretPromptAuthority {
+        Ok(SecretSlotAuthority {
             control: self.clone(),
             requester: caller,
             artifact: verified.digest.to_string(),
@@ -192,6 +220,7 @@ impl LivePolicyControl {
             },
             slot,
             permission,
+            required_permission,
         })
     }
 }

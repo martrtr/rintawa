@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::atomic::Ordering};
 
 mod secret_prompt;
-pub use secret_prompt::SecretPromptAuthority;
+pub use secret_prompt::SecretSlotAuthority;
 
 /// Host-attested identity captured before showing an administrative decision.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -158,7 +158,7 @@ impl LivePolicyControl {
 
     fn bind_secret_checked(
         &self,
-        prompt: Option<&SecretPromptAuthority>,
+        prompt: Option<&SecretSlotAuthority>,
         target: &LivePolicyTarget,
         slot: SecretPath,
         entry: SecretPath,
@@ -181,7 +181,7 @@ impl LivePolicyControl {
                 .map_err(|_| HostAccessError::Unavailable)?;
             if !granted
                 .get(&prompt.requester().principal.component())
-                .is_some_and(|g| g.contains(&RuntimePermission::SecretPrompt))
+                .is_some_and(|g| g.contains(&prompt.required_permission()))
             {
                 return Err(HostAccessError::Rejected);
             }

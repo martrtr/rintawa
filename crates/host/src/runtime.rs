@@ -221,12 +221,31 @@ impl WorldSessionRuntimeControl {
         Ok(())
     }
 
-    fn drain_pending(&self) -> HostResult<Vec<(WorldId, bool)>> {
+    fn pending_snapshot(&self) -> HostResult<Vec<(WorldId, bool)>> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| HostError::WorldSessionControlUnavailable)?;
+        Ok(state
+            .pending
+            .iter()
+            .map(|(id, desired)| (*id, *desired))
+            .collect())
+    }
+
+    // Only consume the exact desired state being handled. A newer opposite
+    // request remains pending for the next pump.
+    fn take_pending(&self, id: WorldId, desired: bool) -> HostResult<bool> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| HostError::WorldSessionControlUnavailable)?;
-        Ok(std::mem::take(&mut state.pending).into_iter().collect())
+        if state.pending.get(&id) == Some(&desired) {
+            state.pending.remove(&id);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn record_outcome(
@@ -239,7 +258,7 @@ impl WorldSessionRuntimeControl {
             .state
             .lock()
             .map_err(|_| HostError::WorldSessionControlUnavailable)?;
-        // `drain_pending` removed the request being completed. Never remove a
+        // `take_pending` removed the request being completed. Never remove a
         // newer request for this world that may have arrived while the lifecycle
         // transition was running.
         if actual_active {
@@ -1742,6 +1761,13 @@ struct ActiveWorld {
     _lifecycle: Option<std::fs::File>,
 }
 
+struct WorldActivationPreparation {
+    world_id: WorldId,
+    lifecycle: std::fs::File,
+    profile: CompositionProfile,
+    worker: std::thread::JoinHandle<Result<(), EngineError>>,
+}
+
 /// Running host composition containing baseline extensions and active worlds.
 pub struct HostRuntime {
     baseline_artifacts: BTreeMap<String, ArtifactDigest>,
@@ -1749,12 +1775,54 @@ pub struct HostRuntime {
     // tears down command execution before provider component state disappears.
     active_worlds: BTreeMap<WorldId, ActiveWorld>,
     pending_world_cleanup: BTreeMap<WorldId, ActivatedComposition>,
+    world_preparation: Option<WorldActivationPreparation>,
     shutting_down: bool,
     engine: ExtensionEngine,
     started_instances: Vec<ExtensionInstanceId>,
     host_shell_provider: Option<ComponentRef>,
     host_access: Option<Arc<LocalHostAccess>>,
     world_data: WorldDataRuntimeControl,
+}
+
+#[cfg(target_os = "linux")]
+fn configure_local_wasm_cache(engine: &mut ExtensionEngine, home: &HostHome) -> HostResult<()> {
+    use std::io::Write;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    // Executable cache data is trusted native data, never an artifact or World
+    // resource. Do not accept a substituted, foreign-owned or shared directory.
+    let directory = home.root().join(".wasmtime-cache");
+    match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = std::fs::symlink_metadata(&directory)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "compilation cache requires a private Host-owned directory",
+        )
+        .into());
+    }
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "cache path is not UTF-8"))?;
+    // Use a temporary Host-generated config, not a user-editable Wasmtime
+    // config or arbitrary environment-selected path.
+    let mut config = tempfile::NamedTempFile::new()?;
+    let path = toml::Value::String(directory.to_owned());
+    writeln!(
+        config,
+        "[cache]\nenabled = true\ndirectory = {path}\nfile-count-soft-limit = \"128\"\nfiles-total-size-soft-limit = \"256Mi\""
+    )?;
+    config.flush()?;
+    engine.configure_wasm_compilation_cache(config.path())?;
+    Ok(())
 }
 
 impl Drop for HostRuntime {
@@ -1775,6 +1843,7 @@ impl Drop for HostRuntime {
                     .filter_map(|world| world._lifecycle.take()),
             )
             .collect::<Vec<_>>();
+        drop(self.world_preparation.take());
         drop(std::mem::take(&mut self.active_worlds));
         drop(std::mem::take(&mut self.pending_world_cleanup));
         drop(std::mem::take(&mut self.engine));
@@ -1884,6 +1953,10 @@ impl HostRuntime {
             runtime_policy_access,
             secrets.manager(),
         );
+        #[cfg(target_os = "linux")]
+        if let Err(error) = configure_local_wasm_cache(&mut engine, home) {
+            tracing::warn!(%error, "WASM compilation disk cache unavailable; continuing without it");
+        }
         *access
             .live_policy
             .lock()
@@ -1961,6 +2034,7 @@ impl HostRuntime {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: started,
             host_shell_provider,
@@ -2000,6 +2074,15 @@ impl HostRuntime {
     }
 
     fn activate_world_inner(&mut self, home: &HostHome, world_id: WorldId) -> HostResult<()> {
+        let (lifecycle, profile) = self.prepare_world_activation(home, world_id)?;
+        self.finish_world_activation(home, world_id, lifecycle, profile)
+    }
+
+    fn prepare_world_activation(
+        &mut self,
+        home: &HostHome,
+        world_id: WorldId,
+    ) -> HostResult<(std::fs::File, CompositionProfile)> {
         if self.shutting_down {
             return Err(HostError::HostStopping);
         }
@@ -2011,7 +2094,11 @@ impl HostRuntime {
             return Err(HostError::WorldAlreadyActive(world_id));
         }
 
-        if self.active_worlds.len() + self.pending_world_cleanup.len() >= 8 {
+        if self.active_worlds.len()
+            + self.pending_world_cleanup.len()
+            + usize::from(self.world_preparation.is_some())
+            >= 8
+        {
             return Err(HostError::ActiveWorldLimitExceeded);
         }
         let lifecycle = home.lock_world_lifecycle(world_id)?;
@@ -2035,7 +2122,20 @@ impl HostRuntime {
                 )));
             }
         }
+        Ok((lifecycle, profile))
+    }
+
+    fn finish_world_activation(
+        &mut self,
+        home: &HostHome,
+        world_id: WorldId,
+        lifecycle: std::fs::File,
+        profile: CompositionProfile,
+    ) -> HostResult<()> {
         let scope_id = world_runtime_scope_id(world_id);
+        let composition_started =
+            tracing::enabled!(target: "rintawa_world_start_timing", tracing::Level::TRACE)
+                .then(std::time::Instant::now);
         let mut overlay = ActivatedComposition {
             _lifecycle: Some(lifecycle),
             ..ActivatedComposition::default()
@@ -2049,7 +2149,16 @@ impl HostRuntime {
             clear_world_scope_topology(&mut self.engine, &scope_id);
             return Err(error);
         }
+        if let Some(started) = composition_started {
+            tracing::trace!(target: "rintawa_world_start_timing", stage="activate_composition", elapsed_us=started.elapsed().as_micros() as u64);
+        }
+        let prepare_started =
+            tracing::enabled!(target: "rintawa_world_start_timing", tracing::Level::TRACE)
+                .then(std::time::Instant::now);
         let prepared = prepare_world_runtime(self, home, world_id, &overlay.registered_instances);
+        if let Some(started) = prepare_started {
+            tracing::trace!(target: "rintawa_world_start_timing", stage="prepare_world_runtime", elapsed_us=started.elapsed().as_micros() as u64, success=prepared.is_ok());
+        }
         let runtime_parts = match prepared {
             Ok(parts) => parts,
             Err(error) => {
@@ -2238,34 +2347,110 @@ impl HostRuntime {
         let Some(access) = self.host_access.clone() else {
             return Ok(0);
         };
-        let requests = access.world_sessions.drain_pending()?;
-        if requests.is_empty() {
+        let pending = access.world_sessions.pending_snapshot()?;
+        let finished = self
+            .world_preparation
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished());
+        if !finished
+            && !pending.iter().any(|(id, desired)| {
+                self.world_preparation
+                    .as_ref()
+                    .is_none_or(|job| job.world_id != *id && !*desired)
+            })
+        {
             return Ok(0);
         }
         let home = access
             .home()
             .map_err(|_| HostError::WorldSessionControlUnavailable)?;
-        let mut handled = 0_usize;
-        for (world_id, desired_active) in requests {
+        let mut handled = 0;
+        if self
+            .world_preparation
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished())
+        {
+            let job = self.world_preparation.take().expect("finished preparation");
+            let result = job.worker.join().unwrap_or_else(|_| {
+                Err(EngineError::Io(std::io::Error::other(
+                    "WASM preparation worker failed",
+                )))
+            });
+            if access.world_sessions.take_pending(job.world_id, true)? {
+                let result = result.map_err(HostError::from).and_then(|()| {
+                    self.finish_world_activation(&home, job.world_id, job.lifecycle, job.profile)
+                });
+                self.record_world_session_result(job.world_id, &result)?;
+                handled += 1;
+            }
+            // Superseded request: drop lease and prepared profile, no activation.
+        }
+        for (world_id, desired_active) in access.world_sessions.pending_snapshot()? {
+            if self
+                .world_preparation
+                .as_ref()
+                .is_some_and(|job| job.world_id == world_id)
+            {
+                continue;
+            }
             if desired_active == self.is_world_active(world_id)
                 && !self.pending_world_cleanup.contains_key(&world_id)
             {
-                access
+                if access
                     .world_sessions
-                    .record_outcome(world_id, desired_active, None)?;
-                handled += 1;
+                    .take_pending(world_id, desired_active)?
+                {
+                    access
+                        .world_sessions
+                        .record_outcome(world_id, desired_active, None)?;
+                    handled += 1;
+                }
                 continue;
             }
-            // Apply the transition without re-entering the public wrapper so the
-            // package-domain failure can be contained while control-state failures
-            // still terminate the host pump.
-            let lifecycle_result = if desired_active {
-                self.activate_world_inner(&home, world_id)
-            } else {
-                self.deactivate_world_inner(world_id)
-            };
-            self.record_world_session_result(world_id, &lifecycle_result)?;
-            handled += 1;
+            if !desired_active {
+                if access.world_sessions.take_pending(world_id, false)? {
+                    let result = self.deactivate_world_inner(world_id);
+                    self.record_world_session_result(world_id, &result)?;
+                    handled += 1;
+                }
+                continue;
+            }
+            if self.world_preparation.is_some() {
+                continue;
+            }
+            let preparation = (|| -> HostResult<WorldActivationPreparation> {
+                let (lifecycle, profile) = self.prepare_world_activation(&home, world_id)?;
+                let digests = profile
+                    .activations
+                    .iter()
+                    .filter(|a| a.enabled)
+                    .map(|a| a.artifact.clone())
+                    .collect();
+                let job = self
+                    .engine
+                    .wasm_precompile_job(home.artifact_store().root().to_owned(), digests)?;
+                let worker = std::thread::Builder::new()
+                    .name("world-wasm-prepare".into())
+                    .spawn(job)?;
+                Ok(WorldActivationPreparation {
+                    world_id,
+                    lifecycle,
+                    profile,
+                    worker,
+                })
+            })();
+            match preparation {
+                Ok(job) => {
+                    self.world_preparation = Some(job);
+                    handled += 1;
+                }
+                Err(error) => {
+                    if access.world_sessions.take_pending(world_id, true)? {
+                        self.record_world_session_result(world_id, &Err(error))?;
+                        handled += 1;
+                    }
+                }
+            }
         }
         Ok(handled)
     }
@@ -2280,8 +2465,9 @@ impl HostRuntime {
         }
         self.pump_world_session_requests()?;
         let engine_delay = self.engine.poll_runtime()?;
+        let observed = std::time::Instant::now();
         self.pump_world_session_requests()?;
-        Ok(engine_delay)
+        Ok(engine_delay.map(|delay| delay.saturating_sub(observed.elapsed())))
     }
 
     /// Closes admission, then gracefully drains Worlds and stops baseline instances.
@@ -2293,6 +2479,7 @@ impl HostRuntime {
             access.secret_operations.shutdown();
         }
         self.shutting_down = true;
+        drop(self.world_preparation.take());
         let mut world_failures = Vec::new();
         let mut cleanup_failures = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3039,6 +3226,27 @@ fn bootstrap_batch_error(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compilation_cache_requires_a_private_owned_directory() -> HostResult<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let mut engine = ExtensionEngine::new();
+        let cache = home.root().join(".wasmtime-cache");
+        let other = root.path().join("other");
+        std::fs::create_dir(&other)?;
+        symlink(&other, &cache)?;
+        assert!(configure_local_wasm_cache(&mut engine, &home).is_err());
+        std::fs::remove_file(&cache)?;
+        std::fs::create_dir(&cache)?;
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755))?;
+        assert!(configure_local_wasm_cache(&mut engine, &home).is_err());
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700))?;
+        configure_local_wasm_cache(&mut engine, &home)?;
+        Ok(())
+    }
+
     fn submit_parts(
         parts: &super::ActiveWorldRuntimeParts,
         command: WorldCommand,
@@ -3261,6 +3469,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: Vec::new(),
             host_shell_provider: None,
@@ -3349,6 +3558,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: Vec::new(),
             host_shell_provider: None,
@@ -3705,6 +3915,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: vec![owner.clone(), sibling.clone(), foreign_world.clone()],
             host_shell_provider: None,
@@ -3848,6 +4059,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: Vec::new(),
             host_shell_provider: None,
@@ -3922,6 +4134,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: Vec::new(),
             host_shell_provider: None,
@@ -3973,6 +4186,7 @@ mod tests {
             active_worlds: BTreeMap::new(),
             shutting_down: false,
             pending_world_cleanup: BTreeMap::new(),
+            world_preparation: None,
             engine,
             started_instances: Vec::new(),
             host_shell_provider: None,
@@ -4305,7 +4519,7 @@ mod tests {
             .request(ids[0], false)
             .expect("coalescing an existing world must not consume extra capacity");
         let drained = control
-            .drain_pending()
+            .pending_snapshot()
             .expect("bounded queue must remain healthy");
         assert_eq!(drained.len(), MAX_PENDING_WORLD_SESSION_REQUESTS);
         assert!(drained.contains(&(ids[0], false)));
@@ -4326,7 +4540,8 @@ mod tests {
         control
             .request(world_id, true)
             .expect("initial activation request must fit queue");
-        assert_eq!(control.drain_pending()?, vec![(world_id, true)]);
+        assert_eq!(control.pending_snapshot()?, vec![(world_id, true)]);
+        assert!(control.take_pending(world_id, true)?);
 
         control
             .request(world_id, false)
@@ -4363,6 +4578,57 @@ mod tests {
             observed.last_error.as_deref(),
             Some("cleanup failed after stop")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_world_session_stop_supersedes_inflight_compilation() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let mut host = HostRuntime::start(&home)?;
+        let access = host.host_access.as_ref().unwrap().clone();
+        let created = WorldSessionAccess::create_world(access.as_ref()).unwrap();
+        let world_id = created.world_id.parse()?;
+        let other = WorldSessionAccess::create_world(access.as_ref()).unwrap();
+        let other_id = other.world_id.parse()?;
+        host.activate_world(&home, other_id)?;
+        assert!(host.is_world_active(other_id));
+        access.world_sessions.request(world_id, true).unwrap();
+        let (lifecycle, profile) = host.prepare_world_activation(&home, world_id)?;
+        let (send, receive) = std::sync::mpsc::channel();
+        host.world_preparation = Some(WorldActivationPreparation {
+            world_id,
+            lifecycle,
+            profile,
+            worker: std::thread::spawn(move || {
+                receive.recv().unwrap();
+                Ok(())
+            }),
+        });
+        host.poll_runtime()?;
+        assert_eq!(
+            access.world_sessions.pending_snapshot()?,
+            vec![(world_id, true)]
+        );
+        assert!(!host.is_world_active(world_id));
+        access.world_sessions.request(other_id, false).unwrap();
+        host.poll_runtime()?;
+        assert!(
+            !host.is_world_active(other_id),
+            "other world stops while compiler is still running"
+        );
+        assert!(host.world_preparation.is_some());
+        access.world_sessions.request(world_id, false).unwrap();
+        send.send(())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.world_preparation.is_some() && std::time::Instant::now() < deadline {
+            host.poll_runtime()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.world_preparation.is_none());
+        assert!(!host.is_world_active(world_id));
+        assert!(access.world_sessions.pending_snapshot()?.is_empty());
+        WorldSessionAccess::delete_world(access.as_ref(), &created.world_id).unwrap();
         Ok(())
     }
 
@@ -4420,7 +4686,11 @@ mod tests {
         assert!(!pending.active);
         assert_eq!(pending.pending_active, Some(true));
 
-        host.poll_runtime()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !host.is_world_active(world_id) && std::time::Instant::now() < deadline {
+            host.poll_runtime()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert!(host.is_world_active(world_id));
         let active = WorldSessionAccess::list_worlds(access.as_ref())
             .expect("world-session access must list active world")
@@ -4467,6 +4737,87 @@ mod tests {
                 .iter()
                 .all(|world| world.world_id != created.world_id)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn host_wake_delay_accounts_for_post_sweep_world_lifecycle_work() -> anyhow::Result<()> {
+        struct RequestStop {
+            id: ComponentId,
+            control: WorldSessionRuntimeControl,
+            world: WorldId,
+        }
+        impl Component for RequestStop {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn id(&self) -> &ComponentId {
+                &self.id
+            }
+            fn poll_runtime(
+                &mut self,
+                _: &mut dyn rintawa_sdk::context::ComponentContext,
+            ) -> ExtensionResult<Option<Duration>> {
+                self.control.request(self.world, false).map_err(|error| {
+                    ExtensionError::Message(format!("test lifecycle request: {error:?}"))
+                })?;
+                Ok(Some(Duration::from_millis(30)))
+            }
+        }
+        struct SlowStop(ComponentId);
+        impl Component for SlowStop {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn id(&self) -> &ComponentId {
+                &self.0
+            }
+            fn stop(
+                &mut self,
+                _: &mut dyn rintawa_sdk::context::ComponentContext,
+            ) -> ExtensionResult<()> {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let world = home.create_world()?.id;
+        let mut host = HostRuntime::start(&home)?;
+        host.activate_world(&home, world)?;
+        let control = host.host_access.as_ref().unwrap().world_sessions.clone();
+        let requester = ExtensionInstanceId::new("z-wake-request");
+        host.engine.register_extension_instance(
+            requester.clone(),
+            RuntimeScopeId::new(HOST_SCOPE),
+            test_manifest("z-wake-request"),
+            vec![Box::new(RequestStop {
+                id: ComponentId::new("runtime"),
+                control,
+                world,
+            })],
+        )?;
+        host.engine.start_extension_instance(&requester)?;
+        host.started_instances.push(requester);
+
+        let stopper = ExtensionInstanceId::new("a-wake-stop");
+        host.engine.register_extension_instance(
+            stopper.clone(),
+            world_runtime_scope_id(world),
+            test_manifest("a-wake-stop"),
+            vec![Box::new(SlowStop(ComponentId::new("runtime")))],
+        )?;
+        host.engine.start_extension_instance(&stopper)?;
+        let active = host.active_worlds.get_mut(&world).unwrap();
+        active.registered_instances.push(stopper.clone());
+        active.started_instances.push(stopper);
+
+        // The request arrives during the engine sweep. Only the post-sweep
+        // lifecycle pump runs SlowStop, consuming the observed engine delay.
+        assert_eq!(host.poll_runtime()?, Some(Duration::ZERO));
+        assert!(!host.is_world_active(world));
+        host.shutdown()?;
         Ok(())
     }
 

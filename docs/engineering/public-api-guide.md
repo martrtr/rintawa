@@ -67,6 +67,31 @@ small documents and binary files; consumers interpret their contents. It does no
 activate a package or access files outside the RTW. Package bytes are not secret
 storage. World-scoped components cannot use this administrative interface.
 
+## Scoped credentials
+
+`secret-prompt` requests the trusted Host picker. `credentials` provides direct,
+write-only `list`, `create`, `edit`, `delete` and `select` actions through the same
+bounded begin/status/cancel/release lifecycle. Direct actions require a separate
+`credential-manage` grant. Neither permission grants global `secret-manage` access.
+
+Host admits only a live sibling's manifest-covered slot. Its collection belongs to
+`scope + installed instance + consuming component + slot`; package names establish
+no authority. An explicit update of that installed instance preserves its collection.
+Other copies and Worlds have independent collections. Sharing uses the trusted
+picker and an exact consumer binding. A borrowed selected entry appears as read-only
+metadata; it cannot be edited, deleted or used to enumerate the source collection.
+
+Entry metadata contains ID, label, revision and an optional display suffix. Values
+cannot be read back through either UI API. Disclosure is off by default; creation
+may specify `display: {suffixChars: 1..4}`. Replacement preserves that policy unless
+explicitly changed. Enabling disclosure requires supplying the value; a hint never
+reveals the entire value. Names, formats and consumer types do not determine masking.
+
+Create and select commit separately. Unknown mutations must be reconciled, never
+replayed. Credentials stay outside World data, preferences, browser storage, logs
+and exports. `Client.credential(componentId, slot, action)` exposes typed actions;
+`Client.requestSecret(componentId, slot)` opens the trusted shared-key picker.
+
 ## API reference
 
 Build from the rintawa root:

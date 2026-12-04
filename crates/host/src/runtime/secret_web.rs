@@ -5,7 +5,7 @@ use crate::runtime::LocalHostAccess;
 mod tests;
 use crate::{SecretReadGrant, SecretStorageError};
 use rintawa_extension_engine::{
-    HostAccessError, HostAccessResult, LivePolicyTarget, SecretAccess, SecretPromptAuthority,
+    HostAccessError, HostAccessResult, LivePolicyTarget, SecretAccess, SecretSlotAuthority,
 };
 use rintawa_sdk::secrets::{SecretPath, SecretValue};
 use serde::Deserialize;
@@ -35,7 +35,7 @@ struct Operation {
     prompt: Option<Arc<Prompt>>,
 }
 struct Prompt {
-    authority: SecretPromptAuthority,
+    authority: SecretSlotAuthority,
     expires: Instant,
     cancelled: Arc<AtomicBool>,
     binding: AtomicBool,
@@ -99,6 +99,43 @@ enum Request {
         id: Uuid,
     },
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CredentialIntent {
+    component_id: String,
+    slot: SecretPath,
+    credential: CredentialRequest,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+enum CredentialRequest {
+    List {
+        offset: u32,
+    },
+    Create {
+        label: String,
+        value: String,
+        #[serde(default)]
+        automatic: bool,
+        #[serde(default)]
+        display: crate::shared_secrets::SecretDisplay,
+    },
+    Edit {
+        id: Uuid,
+        revision: u64,
+        label: String,
+        value: Option<String>,
+        display: Option<crate::shared_secrets::SecretDisplay>,
+    },
+    Delete {
+        id: Uuid,
+        revision: u64,
+    },
+    Select {
+        id: Uuid,
+    },
+}
+
 fn fail(e: HostAccessError) -> String {
     match e {
         HostAccessError::Rejected => "stale",
@@ -150,13 +187,49 @@ impl SecretAccess for LocalHostAccess {
         self: Arc<Self>,
         owner: &LivePolicyTarget,
         request: &str,
-        prompt: Option<SecretPromptAuthority>,
+        mut prompt: Option<SecretSlotAuthority>,
         cancelled: Arc<AtomicBool>,
     ) -> HostAccessResult<u64> {
         if request.len() > 60 * 1024 {
             return Err(HostAccessError::MessageTooLarge);
         }
-        let parsed = if prompt.is_none() {
+        let scoped = if prompt.as_ref().is_some_and(|a| {
+            a.required_permission()
+                == rintawa_sdk::runtime_permissions::RuntimePermission::CredentialManage
+        }) {
+            let intent: CredentialIntent =
+                serde_json::from_str(request).map_err(|_| HostAccessError::InvalidRequest)?;
+            let authority = prompt.as_ref().ok_or(HostAccessError::Rejected)?;
+            if intent.component_id != authority.target().component_id
+                || intent.slot != *authority.slot()
+            {
+                return Err(HostAccessError::Rejected);
+            }
+            Some(intent.credential)
+        } else {
+            if let Some(authority) = prompt.as_ref() {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct PickerIntent {
+                    component_id: String,
+                    slot: SecretPath,
+                }
+                let intent: PickerIntent =
+                    serde_json::from_str(request).map_err(|_| HostAccessError::InvalidRequest)?;
+                if intent.component_id != authority.target().component_id
+                    || intent.slot != *authority.slot()
+                {
+                    return Err(HostAccessError::Rejected);
+                }
+            }
+            None
+        };
+        let credential_authority = if scoped.is_some() {
+            prompt.take()
+        } else {
+            None
+        };
+        let parsed = if prompt.is_none() && scoped.is_none() {
             Some(
                 serde_json::from_str::<Request>(request)
                     .map_err(|_| HostAccessError::InvalidRequest)?,
@@ -236,7 +309,7 @@ impl SecretAccess for LocalHostAccess {
             },
         );
         drop(book);
-        if let Some(request) = parsed {
+        if parsed.is_some() || scoped.is_some() {
             let access = self.clone();
             let owner = owner.clone();
             if std::thread::Builder::new()
@@ -245,7 +318,15 @@ impl SecretAccess for LocalHostAccess {
                     let outcome = if cancelled.load(Ordering::Acquire) {
                         Err("cancelled".into())
                     } else {
-                        access.perform_secret(&owner, request, &cancelled)
+                        match (parsed, scoped, credential_authority) {
+                            (Some(request), None, None) => {
+                                access.perform_secret(&owner, request, &cancelled)
+                            }
+                            (None, Some(request), Some(authority)) => {
+                                access.perform_credential(&authority, request, &cancelled)
+                            }
+                            _ => Err("invalid-request".into()),
+                        }
                     };
                     if let Ok(mut slot) = result.lock() {
                         *slot = Some(outcome);
@@ -344,6 +425,151 @@ impl LocalHostAccess {
             .and_then(|op| op.prompt.clone())
             .ok_or(HostAccessError::NotFound)
     }
+    fn perform_credential(
+        &self,
+        authority: &SecretSlotAuthority,
+        request: CredentialRequest,
+        cancelled: &AtomicBool,
+    ) -> Result<Value, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
+        // Metadata fences can be held by a concurrent settings/model read. Wait only
+        // before mutation admission; never replay a storage or binding commit.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            match authority.validate() {
+                Ok(()) => break,
+                Err(HostAccessError::Unavailable) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(fail(error)),
+            }
+        }
+        let target = authority.target();
+        // Persisted Host identity survives an explicit update of this instance.
+        // Neither package IDs nor caller-supplied labels establish collection ownership.
+        let collection = serde_json::to_string(&(
+            &target.scope_id,
+            &target.instance_id,
+            &target.component_id,
+            authority.slot(),
+        ))
+        .map_err(|_| "unavailable")?;
+        let store = self.secrets.as_ref().ok_or("unavailable")?;
+        let check = |id| -> Result<(), String> {
+            if store
+                .list()
+                .map_err(storage)?
+                .iter()
+                .any(|e| e.id == id && e.collection.as_deref() == Some(&collection))
+            {
+                Ok(())
+            } else {
+                Err("not-found".into())
+            }
+        };
+        let selected_entry = || -> Result<Option<Uuid>, String> {
+            Ok(self
+                .home()
+                .map_err(fail)?
+                .list_secret_consumers()
+                .map_err(|_| "unavailable")?
+                .into_iter()
+                .find(|g| {
+                    g.scope_id.as_str() == target.scope_id
+                        && g.instance_id.as_str() == target.instance_id
+                        && g.component_id.as_str() == target.component_id
+                        && g.path == *authority.slot()
+                })
+                .and_then(|g| g.entry_id))
+        };
+        match request {
+            CredentialRequest::List { offset } => {
+                let all = store.list().map_err(storage)?;
+                let entries: Vec<_> = all
+                    .clone()
+                    .into_iter()
+                    .filter(|e| e.collection.as_deref() == Some(&collection))
+                    .collect();
+                let selected = selected_entry()?;
+                let mut result = page(entries, offset)?;
+                result["selected"] = json!(selected);
+                result["selectedEntry"] = json!(all.iter().find(|e| Some(e.id) == selected));
+                if let Some(items) = result["items"].as_array_mut() {
+                    for item in items {
+                        item["owned"] = json!(true);
+                    }
+                }
+                Ok(result)
+            }
+            CredentialRequest::Create {
+                label,
+                value,
+                automatic,
+                display,
+            } => {
+                let entry = store
+                    .create_in(
+                        &label,
+                        &SecretValue::new(value),
+                        Some(&collection),
+                        automatic,
+                        display,
+                    )
+                    .map_err(storage)?;
+                Ok(json!(entry))
+            }
+            CredentialRequest::Edit {
+                id,
+                revision,
+                label,
+                value,
+                display,
+            } => {
+                let value = value.map(SecretValue::new);
+                Ok(json!(
+                    store
+                        .edit_in(
+                            id,
+                            revision,
+                            Some(&label),
+                            value.as_ref(),
+                            Some(&collection),
+                            display,
+                        )
+                        .map_err(storage)?
+                ))
+            }
+            CredentialRequest::Delete { id, revision } => {
+                store
+                    .remove_in(id, revision, Some(&collection))
+                    .map_err(storage)?;
+                Ok(json!({}))
+            }
+            CredentialRequest::Select { id } => {
+                // A trusted picker may already have bound a foreign collection entry.
+                // Keeping that exact selection is not permission to administer it.
+                if selected_entry()? == Some(id) {
+                    return Ok(json!({}));
+                }
+                check(id)?;
+                self.bind_secret_selection(
+                    authority.target(),
+                    authority.slot().clone(),
+                    id,
+                    Some(authority),
+                    Some(cancelled),
+                )
+                .map_err(fail)?;
+                Ok(json!({}))
+            }
+        }
+    }
+
     fn perform_secret(
         &self,
         owner: &LivePolicyTarget,

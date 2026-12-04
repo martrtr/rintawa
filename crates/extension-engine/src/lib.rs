@@ -29,7 +29,7 @@ mod live_policy;
 mod runtime_permissions;
 pub use live_policy::{
     LivePolicyChange, LivePolicyControl, LivePolicyDelta, LivePolicySnapshot, LivePolicyTarget,
-    SecretPromptAuthority,
+    SecretSlotAuthority,
 };
 
 pub use activation::{ActivationPlan, ActivationPlanError};

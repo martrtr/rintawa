@@ -170,3 +170,72 @@ fn test_component_admission_refuses_before_partial_start_and_releases_slots() ->
     assert_eq!(starts.load(Ordering::SeqCst), 129);
     Ok(())
 }
+
+#[test]
+fn runtime_wake_delay_accounts_for_later_component_work() -> EngineResult<()> {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    struct WakeComponent {
+        id: ComponentId,
+        work: Duration,
+        delay: Option<Duration>,
+        calls: Arc<Mutex<Vec<ComponentId>>>,
+    }
+    impl Component for WakeComponent {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn id(&self) -> &ComponentId {
+            &self.id
+        }
+        fn poll_runtime(
+            &mut self,
+            _: &mut dyn ComponentContext,
+        ) -> ExtensionResult<Option<Duration>> {
+            self.calls.lock().unwrap().push(self.id.clone());
+            std::thread::sleep(self.work);
+            Ok(self.delay)
+        }
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = ExtensionEngine::new();
+    let manifest = ExtensionManifest {
+        id: ExtensionId::new("wake-fixture"),
+        name: "wake-fixture".into(),
+        version: "0.0.1".into(),
+        sdk: "^0.0".into(),
+        components: Vec::new(),
+    };
+    let id = manifest.id.clone();
+    engine.register_extension(
+        manifest,
+        vec![
+            Box::new(WakeComponent {
+                id: ComponentId::new("z-later"),
+                work: Duration::from_millis(30),
+                delay: Some(Duration::MAX),
+                calls: calls.clone(),
+            }),
+            Box::new(WakeComponent {
+                id: ComponentId::new("a-earlier"),
+                work: Duration::ZERO,
+                delay: Some(Duration::from_millis(5)),
+                calls: calls.clone(),
+            }),
+        ],
+    )?;
+    engine.start_extension(&id)?;
+    // The earlier wake is already due by the time the later callback returns;
+    // a stale relative minimum would instead sleep another five milliseconds.
+    assert_eq!(engine.poll_runtime()?, Some(Duration::ZERO));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![ComponentId::new("a-earlier"), ComponentId::new("z-later")]
+    );
+    engine.stop_extension(&id)?;
+    assert_eq!(engine.poll_runtime()?, None);
+    Ok(())
+}

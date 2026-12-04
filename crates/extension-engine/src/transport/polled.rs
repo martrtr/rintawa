@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use zenoh::{
     Wait,
@@ -27,6 +27,10 @@ use zenoh::{
     query::{ConsolidationMode, Query, QueryTarget, Queryable, Reply},
 };
 
+// Directed polled owners run cooperatively and can be descheduled while a
+// local model occupies the CPU. Do not confuse this internal route deadline
+// with the shorter synchronous/broadcast discovery budget.
+const DIRECTED_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_OWNED_QUERIES: usize = 16;
 const MAX_RUNNING_QUERIES: usize = 64;
 const MAX_CONTROL_WORK: usize = 256;
@@ -34,6 +38,14 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
 fn clock() -> Instant {
     *CLOCK.get_or_init(Instant::now)
+}
+// Optional diagnostic correlation uses the existing deadline coordinate. The
+// deadline+activation tuple is not a protocol identifier; discard collisions.
+fn trace_now_us() -> u64 {
+    clock().elapsed().as_micros() as u64
+}
+fn trace_deadline_ns(deadline: Instant) -> u64 {
+    deadline.saturating_duration_since(clock()).as_nanos() as u64
 }
 fn handle() -> Result<u64, Error> {
     NEXT_HANDLE
@@ -400,7 +412,12 @@ impl Transport {
         mode: RecipientMode,
     ) -> Result<u64, Error> {
         clock();
-        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let deadline = Instant::now()
+            + if expected.is_some() {
+                DIRECTED_QUERY_TIMEOUT
+            } else {
+                QUERY_TIMEOUT
+            };
         let key = scoped_key(&owner.scope, point)?;
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(Error::LimitExceeded);
@@ -457,6 +474,13 @@ impl Transport {
                 bytes: 0,
                 failure: None,
             },
+        );
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "admitted", mono_us = trace_now_us(), outgoing = handle,
+            caller_activation = owner.principal.activation,
+            expected_activation = expected.as_ref().map_or(0, |p| p.activation),
+            deadline_ns = trace_deadline_ns(deadline),
         );
         state.polled.push(Work::Begin {
             handle,
@@ -535,6 +559,12 @@ impl Transport {
         if matches!(sources, Err(Error::Unavailable)) {
             return Ok(None);
         }
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "result_consumed", mono_us = trace_now_us(), outgoing = handle,
+            caller_activation = owner.principal.activation,
+            deadline_ns = trace_deadline_ns(query.deadline),
+        );
         let query = state.polled.outgoing.remove(&handle).unwrap();
         if let Some(error) = query.failure {
             return Err(error);
@@ -556,6 +586,11 @@ impl Transport {
             return Err(Error::InvalidHandle);
         }
         state.polled.outgoing.remove(&handle);
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "closed", mono_us = trace_now_us(), outgoing = handle,
+            caller_activation = owner.principal.activation,
+        );
         Ok(())
     }
     pub(crate) fn declare_polled(
@@ -672,6 +707,13 @@ impl Transport {
             .get_mut(&id)
             .ok_or(Error::InvalidHandle)?;
         request.checked_out = true;
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "checked_out", mono_us = trace_now_us(), incoming = id,
+            caller_activation = request.caller.principal.activation,
+            provider_activation = owner.principal.activation,
+            deadline_ns = trace_deadline_ns(request.deadline),
+        );
         Ok(Some(InboundQuery {
             handle: id,
             caller: request.caller.principal.clone(),
@@ -700,6 +742,13 @@ impl Transport {
         self.contexts.try_validate(&request.caller)?;
         state.polled.room()?;
         let request = state.polled.remove_request(handle).unwrap();
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "reply_accepted", mono_us = trace_now_us(), incoming = handle,
+            caller_activation = request.caller.principal.activation,
+            provider_activation = owner.principal.activation,
+            deadline_ns = trace_deadline_ns(request.deadline),
+        );
         state.polled.push(Work::Reply { request, payload });
         Ok(())
     }
@@ -751,6 +800,13 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
     match work {
         Work::Dispose(disposal) => disposal.dispose(),
         Work::Reply { request, payload } => {
+            tracing::trace!(
+                target: "rintawa_transport_timing",
+                stage = "reply_dequeued", mono_us = trace_now_us(),
+                caller_activation = request.caller.principal.activation,
+                provider_activation = request.owner.principal.activation,
+                deadline_ns = trace_deadline_ns(request.deadline),
+            );
             if request.deadline > Instant::now()
                 && contexts.validate(&request.owner).is_ok()
                 && contexts.validate(&request.caller).is_ok()
@@ -823,6 +879,12 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
             mode,
             permit,
         } => {
+            tracing::trace!(
+                target: "rintawa_transport_timing",
+                stage = "begin_dequeued", mono_us = trace_now_us(), outgoing = handle,
+                caller_activation = owner.principal.activation,
+                deadline_ns = trace_deadline_ns(deadline),
+            );
             let Some(shared) = weak.upgrade() else {
                 return;
             };
@@ -880,7 +942,11 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
                 let dropped_weak = weak.clone();
                 let mut held_permit = Some(permit.clone());
                 let metadata = metadata(&owner.principal, deadline, expected, mode)?;
-                session
+                tracing::trace!(
+                    target: "rintawa_transport_timing",
+                    stage = "zenoh_get_start", mono_us = trace_now_us(), outgoing = handle,
+                );
+                let result = session
                     .get(key)
                     .payload(payload)
                     .attachment(metadata)
@@ -899,16 +965,31 @@ fn run_work(weak: &Weak<std::sync::Mutex<State>>, contexts: &ExecutionContexts, 
                                     .get_mut(&handle)
                             {
                                 query.done = true;
+                                tracing::trace!(
+                                    target: "rintawa_transport_timing",
+                                    stage = "reply_done", mono_us = trace_now_us(), outgoing = handle,
+                                );
                             }
                             drop(held_permit.take());
                         },
                     })
                     .wait()
-                    .map_err(|_| Error::Unavailable)
+                    .map_err(|_| Error::Unavailable);
+                tracing::trace!(
+                    target: "rintawa_transport_timing",
+                    stage = "zenoh_get_finish", mono_us = trace_now_us(), outgoing = handle,
+                    success = result.is_ok(),
+                );
+                result
             });
             let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(query) = state.polled.outgoing.get_mut(&handle) {
                 query.dispatch_pending = false;
+                tracing::trace!(
+                    target: "rintawa_transport_timing",
+                    stage = "dispatch_finished", mono_us = trace_now_us(), outgoing = handle,
+                    success = result.is_ok(),
+                );
                 if let Err(error) = result {
                     query.failure = Some(error);
                     query.done = true;
@@ -930,6 +1011,11 @@ fn collect_reply(weak: &Weak<std::sync::Mutex<State>>, handle: u64, reply: Reply
     }
     query.count += 1;
     let result = reply.result();
+    tracing::trace!(
+        target: "rintawa_transport_timing",
+        stage = "reply_collected", mono_us = trace_now_us(), outgoing = handle,
+        success = result.is_ok(),
+    );
     let length = match result {
         Ok(sample) => sample.payload().len(),
         Err(error) => error.payload().len(),
@@ -1006,6 +1092,14 @@ fn admit_incoming(
             .payload()
             .map(|p| p.to_bytes().into_owned())
             .unwrap_or_default();
+        tracing::trace!(
+            target: "rintawa_transport_timing",
+            stage = "ingress", mono_us = trace_now_us(), incoming = handle,
+            caller_activation = caller.principal.activation,
+            provider_activation = owner.principal.activation,
+            expected_activation = request.expected.as_ref().map_or(0, |p| p.activation),
+            deadline_ns = trace_deadline_ns(request.deadline),
+        );
         state
             .polled
             .declarations

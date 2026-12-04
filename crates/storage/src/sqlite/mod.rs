@@ -18,8 +18,9 @@ mod tests;
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
+    ops::Deref,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -41,17 +42,53 @@ thread_local! {
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// One exclusively borrowed read-only connection. A snapshot retains it
+/// until dropped; only an autocommit connection can re-enter the idle slot.
+/// Weak ownership ensures a surviving snapshot cannot retain the storage.
+#[derive(Debug)]
+struct ReadConnection {
+    connection: Option<Connection>,
+    idle: Weak<Mutex<Option<Connection>>>,
+}
+
+impl Deref for ReadConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("live reader")
+    }
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        if !connection.is_autocommit() && connection.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        let Some(idle) = self.idle.upgrade() else {
+            return;
+        };
+        if let Ok(mut slot) = idle.lock()
+            && slot.is_none()
+        {
+            *slot = Some(connection);
+        }
+    }
+}
+
 /// SQLite storage for exactly one authoritative world.
 ///
 /// One database file embeds one WorldId. Writes use SQLite `IMMEDIATE`
 /// transactions and the runtime exposes one logical writer queue per active
-/// world, so no persisted revision counter is needed. Readers open their own WAL
-/// connections and pin a snapshot.
+/// world, so no persisted revision counter is needed. Readers borrow independent
+/// read-only WAL connections and pin fresh snapshots; one idle reader is reused.
 #[derive(Debug)]
 pub struct SqliteWorldStorage {
     path: PathBuf,
     world_id: WorldId,
     writer: Mutex<Connection>,
+    idle_reader: Arc<Mutex<Option<Connection>>>,
     // Declared last: close SQLite/WAL before releasing OS ownership.
     _ownership: File,
 }
@@ -129,6 +166,7 @@ impl SqliteWorldStorage {
             path,
             world_id,
             writer: Mutex::new(connection),
+            idle_reader: Arc::new(Mutex::new(None)),
             _ownership: ownership,
         })
     }
@@ -174,6 +212,7 @@ impl SqliteWorldStorage {
             path,
             world_id,
             writer: Mutex::new(connection),
+            idle_reader: Arc::new(Mutex::new(None)),
             _ownership: ownership,
         })
     }
@@ -311,9 +350,11 @@ impl SqliteWorldStorage {
         let Self {
             path,
             writer,
+            idle_reader,
             _ownership,
             ..
         } = self;
+        drop(idle_reader);
         let connection = writer
             .into_inner()
             .map_err(|_| StorageError::ConnectionUnavailable)?;
@@ -454,10 +495,26 @@ impl SqliteWorldStorage {
             .map_err(|_| StorageError::ConnectionUnavailable)
     }
 
-    fn reader(&self) -> StorageResult<Connection> {
-        let connection = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        Ok(connection)
+    fn reader(&self) -> StorageResult<ReadConnection> {
+        // A poisoned cache is only a lost optimization, never a failed read.
+        let connection = match self
+            .idle_reader
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            Some(connection) => connection,
+            None => {
+                let connection =
+                    Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                connection
+            }
+        };
+        Ok(ReadConnection {
+            connection: Some(connection),
+            idle: Arc::downgrade(&self.idle_reader),
+        })
     }
 }
 

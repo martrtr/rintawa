@@ -5,7 +5,6 @@
 //! DNS, TLS, upload or a remote provider. No redirects are followed.
 
 use std::{
-    io::Read,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,18 +15,18 @@ use std::{
 };
 
 use reqwest::{
-    Method,
-    blocking::Response,
+    Method, Response,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use rintawa_sdk::{contracts::ComponentRef, runtime_permissions::RuntimePermission};
+use tokio::sync::Notify;
 use url::Url;
 
 use crate::{
     runtime::wasm::{
         HttpFetchError, HttpRequestError, HttpRequestHost, RuntimePermissionCheck, WasmHostState,
         WitHttpEvent, WitHttpHeader, WitHttpRequest, WitHttpResponseHead,
-        network::build_bounded_http_client,
+        network::build_bounded_async_http_client,
     },
     runtime_permissions::is_local_http_origin,
 };
@@ -93,6 +92,7 @@ pub(super) struct OwnedHttpRequest {
     activation: u64,
     buffer: Arc<Mutex<HttpBuffer>>,
     cancelled: Arc<AtomicBool>,
+    wake_cancelled: Arc<Notify>,
     policy: Option<Arc<crate::runtime_permissions::RuntimeCancellation>>,
     local_origin: Option<Url>,
     deadline: Instant,
@@ -100,9 +100,16 @@ pub(super) struct OwnedHttpRequest {
     failure: Option<HttpRequestError>,
 }
 
+impl OwnedHttpRequest {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake_cancelled.notify_one();
+    }
+}
+
 impl Drop for OwnedHttpRequest {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel();
     }
 }
 
@@ -190,6 +197,7 @@ impl WasmHostState {
                     pending_chunk: Vec::new(),
                 })),
                 cancelled,
+                wake_cancelled: Arc::new(Notify::new()),
                 policy: None,
                 local_origin,
                 deadline: Instant::now() + Duration::from_millis(self.http_fetch_timeout_ms),
@@ -206,7 +214,7 @@ impl WasmHostState {
         &mut self,
         request: WitHttpRequest,
         timeout_ms: u64,
-    ) -> Result<u64, HttpRequestError> {
+    ) -> Result<(u64, thread::JoinHandle<()>), HttpRequestError> {
         let owner = self.current_http_owner()?;
         if self
             .http_requests
@@ -248,6 +256,8 @@ impl WasmHostState {
         let deadline = Instant::now() + timeout;
         self.http_requests.get_mut(&handle).unwrap().deadline = deadline;
         let buffer = self.http_requests[&handle].buffer.clone();
+        let wake_cancelled = self.http_requests[&handle].wake_cancelled.clone();
+        let worker_wake_cancelled = wake_cancelled.clone();
         let result = (|| {
             let policy = self
                 .runtime_permissions
@@ -257,6 +267,7 @@ impl WasmHostState {
                     &validated.url,
                     cancelled.clone(),
                     Some(Box::new(move || {
+                        wake_cancelled.notify_one();
                         let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
                         buffer.receiver.take();
                         buffer.pending_chunk.clear();
@@ -265,14 +276,20 @@ impl WasmHostState {
                 .map_err(|_| HttpRequestError::PermissionDenied)?;
             self.http_requests.get_mut(&handle).unwrap().policy = Some(policy);
             let permit = HttpWorkerPermit::acquire()?;
-            thread::Builder::new()
+            let worker = thread::Builder::new()
                 .name("rintawa-http-request".into())
                 .spawn(move || {
                     let _permit = permit;
-                    run_http_worker(validated, deadline, sender, worker_cancelled);
+                    run_http_worker(
+                        validated,
+                        deadline,
+                        sender,
+                        worker_cancelled,
+                        worker_wake_cancelled,
+                    );
                 })
                 .map_err(|_| HttpRequestError::Unavailable)?;
-            Ok(handle)
+            Ok((handle, worker))
         })();
         if result.is_err() {
             self.http_requests.remove(&handle);
@@ -284,6 +301,7 @@ impl WasmHostState {
 impl HttpRequestHost for WasmHostState {
     fn start(&mut self, request: WitHttpRequest) -> Result<u64, HttpRequestError> {
         self.start_http_request(request, self.http_fetch_timeout_ms)
+            .map(|(handle, _worker)| handle)
     }
     fn start_with_timeout(
         &mut self,
@@ -296,6 +314,7 @@ impl HttpRequestHost for WasmHostState {
             return Err(HttpRequestError::LimitExceeded);
         }
         self.start_http_request(request, u64::from(timeout_ms))
+            .map(|(handle, _worker)| handle)
     }
 
     fn poll(&mut self, handle: u64, max_bytes: u32) -> Result<WitHttpEvent, HttpRequestError> {
@@ -337,7 +356,7 @@ impl HttpRequestHost for WasmHostState {
                 .has_http_loopback_origin(&owner, origin)
                 .map_err(|()| HttpRequestError::Unavailable)?;
             if !is_authorized {
-                request.cancelled.store(true, Ordering::Release);
+                request.cancel();
                 request
                     .buffer
                     .lock()
@@ -348,7 +367,7 @@ impl HttpRequestHost for WasmHostState {
             }
         }
         if !request.completed && request.failure.is_none() && Instant::now() >= request.deadline {
-            request.cancelled.store(true, Ordering::Release);
+            request.cancel();
             request
                 .buffer
                 .lock()
@@ -400,7 +419,7 @@ impl HttpRequestHost for WasmHostState {
         }) {
             Ok(Some(result)) => result,
             Ok(None) => {
-                request.cancelled.store(true, Ordering::Release);
+                request.cancel();
                 request
                     .buffer
                     .lock()
@@ -533,9 +552,25 @@ fn run_http_worker(
     deadline: Instant,
     sender: SyncSender<WorkerEvent>,
     cancelled: Arc<AtomicBool>,
+    wake_cancelled: Arc<Notify>,
 ) {
     let timeout = deadline.saturating_duration_since(Instant::now());
-    let outcome = perform_http_request(&request, timeout, deadline, &sender, &cancelled);
+    // A dedicated current-thread runtime keeps every connection task owned by
+    // this bounded worker. Dropping the in-flight future and then the runtime
+    // closes even a completely silent response before the worker slot is freed.
+    let outcome = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = wake_cancelled.notified() => Err(HttpRequestError::Unavailable),
+                result = perform_http_request(&request, timeout, deadline, &sender, &cancelled) => result,
+            }
+        }),
+        Err(_) => Err(HttpRequestError::Unavailable),
+    };
     if !cancelled.load(Ordering::Acquire) {
         let terminal = match outcome {
             Ok(()) => WorkerEvent::Completed,
@@ -545,7 +580,7 @@ fn run_http_worker(
     }
 }
 
-fn perform_http_request(
+async fn perform_http_request(
     request: &ValidatedRequest,
     timeout: Duration,
     deadline: Instant,
@@ -562,7 +597,7 @@ fn perform_http_request(
     if is_loopback_http && !has_active_local_grant(request)? {
         return Err(HttpRequestError::ForbiddenDestination);
     }
-    let client = build_bounded_http_client(&request.url, timeout, is_loopback_http)
+    let client = build_bounded_async_http_client(&request.url, timeout, is_loopback_http)
         .map_err(map_fetch_error)?;
     if cancelled.load(Ordering::Acquire) {
         return Err(HttpRequestError::Unavailable);
@@ -580,6 +615,7 @@ fn perform_http_request(
         .body(request.body.clone())
         .timeout(remaining)
         .send()
+        .await
         .map_err(map_transport_error)?;
 
     if response
@@ -598,7 +634,6 @@ fn perform_http_request(
     }
 
     let mut total_bytes = 0usize;
-    let mut buffer = [0u8; HTTP_WORKER_READ_BYTES];
     loop {
         if cancelled.load(Ordering::Acquire) {
             return Err(HttpRequestError::Unavailable);
@@ -609,29 +644,24 @@ fn perform_http_request(
         if Instant::now() >= deadline {
             return Err(HttpRequestError::Timeout);
         }
-        let read = response.read(&mut buffer).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                HttpRequestError::Timeout
-            } else {
-                HttpRequestError::Unavailable
-            }
-        })?;
-        if read == 0 {
+        let Some(chunk) = response.chunk().await.map_err(map_transport_error)? else {
             return Ok(());
-        }
+        };
         total_bytes = total_bytes
-            .checked_add(read)
+            .checked_add(chunk.len())
             .ok_or(HttpRequestError::ResponseTooLarge)?;
         if total_bytes > request.response_limit {
             return Err(HttpRequestError::ResponseTooLarge);
         }
-        if !send_event(
-            sender,
-            cancelled,
-            WorkerEvent::Chunk(buffer[..read].to_vec()),
-            deadline,
-        ) {
-            return Err(HttpRequestError::Unavailable);
+        for bytes in chunk.chunks(HTTP_WORKER_READ_BYTES) {
+            if !send_event(
+                sender,
+                cancelled,
+                WorkerEvent::Chunk(bytes.to_vec()),
+                deadline,
+            ) {
+                return Err(HttpRequestError::Unavailable);
+            }
         }
     }
 }
@@ -1219,6 +1249,7 @@ mod tests {
                     Instant::now() + Duration::from_millis(50),
                     sender,
                     worker_cancelled,
+                    Arc::new(Notify::new()),
                 )
             }
         });
@@ -1510,6 +1541,91 @@ mod loopback_http_integration_tests {
         assert_eq!(collect(&mut state, handle), (200, b"hello world".to_vec()));
         HttpRequestHost::close(&mut state, handle).expect("close should succeed");
         server.join().expect("test server should finish");
+    }
+
+    #[test]
+    fn silent_loopback_socket_and_worker_retire_on_close_revoke_or_drop() {
+        for action in ["close", "revoke", "drop"] {
+            for send_headers in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let (ready, wait_ready) = mpsc::sync_channel(1);
+                let server = thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_http_request(&mut stream);
+                    if send_headers {
+                        // The provider sends an incomplete response, then remains
+                        // silent indefinitely unless the client cancels the socket.
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst")
+                            .unwrap();
+                    }
+                    ready.send(()).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    match stream.read(&mut [0u8; 1]) {
+                        Ok(0) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                        result => {
+                            panic!("silent provider did not observe socket close: {result:?}")
+                        }
+                    }
+                });
+                let mut state = state("cancel");
+                let who = owner("cancel");
+                state
+                    .runtime_permissions
+                    .approve_http_loopback_origin(who.clone(), &origin)
+                    .unwrap();
+                let (handle, worker) = state
+                    .start_http_request(make_request(&format!("{origin}/test"), "GET", b""), 30_000)
+                    .unwrap();
+                wait_ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                if send_headers {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    let mut received = Vec::new();
+                    loop {
+                        assert!(Instant::now() < deadline, "response not observed");
+                        match HttpRequestHost::poll(&mut state, handle, 1024).unwrap() {
+                            WitHttpEvent::Pending => thread::sleep(Duration::from_millis(1)),
+                            WitHttpEvent::Response(_) => {}
+                            WitHttpEvent::Data(bytes) => {
+                                received.extend(bytes);
+                                if received.len() >= 5 {
+                                    assert_eq!(received, b"first");
+                                    break;
+                                }
+                            }
+                            _ => panic!("expected initial response, not a terminal event"),
+                        }
+                    }
+                }
+
+                let cancelled_at = Instant::now();
+                match action {
+                    "close" => HttpRequestHost::close(&mut state, handle).unwrap(),
+                    "revoke" => state
+                        .runtime_permissions
+                        .revoke_http_loopback_origin(&who, &origin)
+                        .unwrap(),
+                    "drop" => drop(state),
+                    _ => unreachable!(),
+                }
+                server.join().unwrap();
+                // The OS thread owns the global worker permit; when it finishes
+                // the permit has necessarily been returned, not just the handle.
+                while !worker.is_finished() {
+                    assert!(
+                        cancelled_at.elapsed() < Duration::from_secs(2),
+                        "{action} failed to retire the worker before its 30s deadline (headers={send_headers})"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                worker.join().unwrap();
+                assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+            }
+        }
     }
 
     #[test]

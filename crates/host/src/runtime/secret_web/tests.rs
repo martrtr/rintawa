@@ -37,7 +37,7 @@ kind = "runtime"
 target = "rintawa.runtime.wasm-component@1"
 entry = "component.wasm"
 [components.permissions]
-runtime = ["secret-prompt", "secret-manage"]
+runtime = ["secret-prompt", "credential-manage", "secret-manage"]
 [[components]]
 id = "backend"
 kind = "runtime"
@@ -60,6 +60,11 @@ secret-read = ["mail.*"]
         RuntimeScopeId::new(HOST_SCOPE),
         caller.clone(),
         RuntimePermission::SecretManage,
+    )?;
+    home.grant_runtime_permission(
+        RuntimeScopeId::new(HOST_SCOPE),
+        caller.clone(),
+        RuntimePermission::CredentialManage,
     )?;
     let runtime = HostRuntime::start(&home)?;
     let requester = runtime
@@ -110,7 +115,7 @@ fn prompt(f: &Fixture) -> u64 {
     access(f)
         .begin(
             &f.requester,
-            "{}",
+            r#"{"componentId":"backend","slot":"mail.password"}"#,
             Some(authority),
             Arc::new(AtomicBool::new(false)),
         )
@@ -470,5 +475,277 @@ fn expired_prompt_and_changed_persisted_artifact_cannot_bind() -> anyhow::Result
     );
     assert_eq!(wait(&f, h)["code"], "stale");
     assert!(f.home.list_secret_consumers()?.is_empty());
+    Ok(())
+}
+
+fn credential(f: &Fixture, slot: &str, request: Value) -> Value {
+    let authority = access(f)
+        .policy_control()
+        .unwrap()
+        .admit_secret_credentials(
+            &f.requester,
+            &"backend".into(),
+            SecretPath::parse(slot).unwrap(),
+        )
+        .unwrap();
+    let h = access(f)
+        .begin(
+            &f.requester,
+            &json!({"componentId":"backend","slot":slot,"credential":request}).to_string(),
+            Some(authority),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+    let result = wait(f, h);
+    access(f).close(&f.requester, h, true).unwrap();
+    result
+}
+
+#[test]
+fn scoped_credentials_are_write_only_and_isolated_without_global_management() -> anyhow::Result<()>
+{
+    let f = fixture()?;
+    access(&f)
+        .apply_policy(&LivePolicyChange {
+            target: f.requester.clone(),
+            delta: LivePolicyDelta {
+                revoke_runtime: vec![RuntimePermission::SecretManage],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let one = credential(
+        &f,
+        "mail.password",
+        json!({"action":"create","label":"Mail","automatic":true,"value":"synthetic-a82f","display":{"suffixChars":4}}),
+    );
+    assert_eq!(one["status"], "completed", "{one}");
+    assert_eq!(one["result"]["label"], "Mail");
+    assert_eq!(one["result"]["suffix"], "a82f");
+    assert!(!one.to_string().contains("synthetic-a82f"));
+    let id = one["result"]["id"].clone();
+    let two = credential(
+        &f,
+        "mail.password",
+        json!({"action":"create","label":"Mail","automatic":true,"value":"synthetic-b91c"}),
+    );
+    assert_eq!(two["result"]["label"], "Mail 2");
+    let foreign = credential(&f, "mail.other", json!({"action":"list","offset":0}));
+    assert_eq!(foreign["result"]["total"], 0);
+    for action in [
+        json!({"action":"select","id":id}),
+        json!({"action":"edit","id":id,"revision":1,"label":"Stolen","value":null}),
+        json!({"action":"delete","id":id,"revision":999}),
+    ] {
+        assert_eq!(credential(&f, "mail.other", action)["code"], "not-found");
+    }
+    assert_eq!(
+        credential(&f, "mail.password", json!({"action":"select","id":id}))["status"],
+        "completed"
+    );
+    let listed = credential(&f, "mail.password", json!({"action":"list","offset":0}));
+    assert_eq!(listed["result"]["selected"], id);
+    assert_eq!(listed["result"]["total"], 2);
+    let renamed = credential(
+        &f,
+        "mail.password",
+        json!({"action":"edit","id":id,"revision":1,"label":"Work","value":"replacement-f29d"}),
+    );
+    assert_eq!(renamed["result"]["revision"], 2);
+    assert_eq!(renamed["result"]["suffix"], "f29d");
+    assert_eq!(
+        credential(
+            &f,
+            "mail.password",
+            json!({"action":"delete","id":id,"revision":1})
+        )["code"],
+        "revision-conflict"
+    );
+    assert_eq!(
+        credential(
+            &f,
+            "mail.password",
+            json!({"action":"delete","id":id,"revision":2})
+        )["status"],
+        "completed"
+    );
+    assert_eq!(f.home.list_shared_secrets()?.len(), 1);
+    // A deleted binding stays visible rather than silently falling back to another key.
+    assert_eq!(
+        f.home.list_secret_consumers()?[0]
+            .entry_id
+            .unwrap()
+            .to_string(),
+        id.as_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_binding_waits_for_profile_contention_before_committing() -> anyhow::Result<()> {
+    let f = fixture()?;
+    let entry = credential(
+        &f,
+        "mail.password",
+        json!({"action":"create","label":"Mail","value":"synthetic-value"}),
+    );
+    let lock = f
+        .home
+        .lock_composition_scope(&RuntimeScopeId::new(HOST_SCOPE))?;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(lock);
+    });
+    let selected = credential(
+        &f,
+        "mail.password",
+        json!({"action":"select","id":entry["result"]["id"]}),
+    );
+    release.join().unwrap();
+    assert_eq!(selected["status"], "completed", "{selected}");
+    Ok(())
+}
+
+#[test]
+fn prompt_does_not_authorize_inline_mutation() -> anyhow::Result<()> {
+    let f = fixture()?;
+    let authority = access(&f)
+        .policy_control()
+        .unwrap()
+        .admit_secret_prompt(
+            &f.requester,
+            &"backend".into(),
+            SecretPath::parse("mail.password")?,
+        )
+        .unwrap();
+    let result = access(&f).begin(&f.requester,
+        &json!({"componentId":"backend","slot":"mail.password","credential":{"action":"delete","id":Uuid::new_v4(),"revision":1}}).to_string(),
+        Some(authority), Arc::new(AtomicBool::new(false)));
+    assert!(matches!(result, Err(HostAccessError::InvalidRequest)));
+    assert!(f.home.list_shared_secrets()?.is_empty());
+    access(&f)
+        .apply_policy(&LivePolicyChange {
+            target: f.requester.clone(),
+            delta: LivePolicyDelta {
+                revoke_runtime: vec![RuntimePermission::CredentialManage],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert!(
+        access(&f)
+            .policy_control()
+            .unwrap()
+            .admit_secret_credentials(
+                &f.requester,
+                &"backend".into(),
+                SecretPath::parse("mail.password")?
+            )
+            .is_err()
+    );
+    assert!(
+        access(&f)
+            .policy_control()
+            .unwrap()
+            .admit_secret_prompt(
+                &f.requester,
+                &"backend".into(),
+                SecretPath::parse("mail.password")?
+            )
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn collections_follow_host_instances_across_updates_and_explicit_shared_selection()
+-> anyhow::Result<()> {
+    let mut f = fixture()?;
+    let entry = credential(
+        &f,
+        "mail.password",
+        json!({"action":"create","label":"Owned","value":"synthetic-value"}),
+    );
+    assert_eq!(entry["status"], "completed");
+    assert!(
+        entry["result"]["suffix"].is_null(),
+        "default must not reveal secret characters"
+    );
+    let id: Uuid = serde_json::from_value(entry["result"]["id"].clone())?;
+    let original_instance = f.requester.instance_id.clone();
+    let original_artifact = f.home.load_profile()?.activations[0].artifact.clone();
+    f.runtime.shutdown()?;
+    let source = f._root.path().join("source");
+    let manifest = std::fs::read_to_string(source.join("manifest.toml"))?.replace("0.0.1", "0.0.2");
+    std::fs::write(source.join("manifest.toml"), manifest)?;
+    let package = f._root.path().join("updated.rtw");
+    rintawa_artifacts::pack_directory(&source, &package, rintawa_artifacts::RtwLimits::default())?;
+    let updated = f.home.install_local_rtw(package, None)?.activation;
+    assert_eq!(updated.instance_id.as_str(), original_instance);
+    f.runtime = HostRuntime::start(&f.home)?;
+    f.requester = f
+        .runtime
+        .secret_consumer_target(
+            &RuntimeScopeId::new(HOST_SCOPE),
+            &ComponentRef::new(original_instance, "settings"),
+        )
+        .unwrap();
+    let listed = credential(&f, "mail.password", json!({"action":"list","offset":0}));
+    assert_eq!(
+        listed["result"]["items"][0]["id"],
+        json!(id),
+        "explicitly updating the owner preserves storage"
+    );
+    let world = f.home.create_world()?;
+    let copy = f
+        .home
+        .select_world_stored_rtw(world.id, &original_artifact, Some(true))?;
+    let scope = crate::world_runtime_scope_id(world.id);
+    f.home.grant_runtime_permission(
+        scope.clone(),
+        ComponentRef::new(copy.instance_id.clone(), "settings"),
+        RuntimePermission::CredentialManage,
+    )?;
+    f.runtime.activate_world(&f.home, world.id)?;
+    f.requester = f
+        .runtime
+        .secret_consumer_target(&scope, &ComponentRef::new(copy.instance_id, "settings"))
+        .unwrap();
+    let listed = credential(&f, "mail.password", json!({"action":"list","offset":0}));
+    assert_eq!(
+        listed["result"]["total"], 0,
+        "same package ID and slot in another instance confer no authority"
+    );
+    for action in [
+        json!({"action":"select","id":id}),
+        json!({"action":"edit","id":id,"revision":1,"label":"Stolen","value":null}),
+        json!({"action":"delete","id":id,"revision":1}),
+    ] {
+        assert_eq!(credential(&f, "mail.password", action)["code"], "not-found");
+    }
+    let target = access(&f)
+        .policy_control()
+        .unwrap()
+        .snapshot(scope.as_str(), &f.requester.instance_id, "backend")
+        .unwrap()
+        .target;
+    f.runtime
+        .bind_shared_secret(&target, SecretPath::parse("mail.password")?, id)
+        .unwrap();
+    let listed = credential(&f, "mail.password", json!({"action":"list","offset":0}));
+    assert_eq!(listed["result"]["total"], 0);
+    assert_eq!(listed["result"]["selectedEntry"]["id"], json!(id));
+    assert_eq!(
+        credential(&f, "mail.password", json!({"action":"select","id":id}))["status"],
+        "completed"
+    );
+    assert_eq!(
+        credential(
+            &f,
+            "mail.password",
+            json!({"action":"delete","id":id,"revision":1})
+        )["code"],
+        "not-found"
+    );
     Ok(())
 }

@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rintawa_sdk::{
@@ -163,6 +163,7 @@ pub struct ExtensionEngine {
     execution_targets: ExecutionTargetRegistry,
     host_access: HostAccessServices,
     memory: Arc<crate::runtime::MemoryBudget>,
+    wasm_compiler: Mutex<Option<Arc<crate::runtime::WasmCompiler>>>,
 }
 
 /// Runtime scope used by legacy convenience APIs that do not specify one.
@@ -197,6 +198,7 @@ impl Default for ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
+            wasm_compiler: Mutex::new(None),
         }
     }
 }
@@ -321,6 +323,7 @@ impl ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
+            wasm_compiler: Mutex::new(None),
         }
     }
 
@@ -467,6 +470,66 @@ impl ExtensionEngine {
         &self.secrets
     }
 
+    /// Configure Wasmtime's native compilation cache before loading components.
+    /// Only trusted native Host code may supply a private configuration file.
+    /// This does not share Store state or host bindings.
+    /// # Errors
+    /// Returns an error if the configuration or compiler cannot be initialized.
+    pub fn configure_wasm_compilation_cache(
+        &mut self,
+        config: &std::path::Path,
+    ) -> EngineResult<()> {
+        *self
+            .wasm_compiler
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(
+            crate::runtime::WasmCompiler::with_cache_config(Some(config))?,
+        ));
+        Ok(())
+    }
+
+    fn wasm_compiler(&self) -> EngineResult<Arc<crate::runtime::WasmCompiler>> {
+        let compiler = {
+            let mut slot = self
+                .wasm_compiler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*slot {
+                Some(compiler) => compiler.clone(),
+                None => {
+                    let compiler = Arc::new(crate::runtime::WasmCompiler::new()?);
+                    *slot = Some(compiler.clone());
+                    compiler
+                }
+            }
+        };
+        Ok(compiler)
+    }
+
+    /// Prepare immutable compiled code for exact stored extension artifacts.
+    /// The returned native job owns no guest state, permission grants, or World
+    /// resources and can run outside the cooperative runtime pump.
+    /// # Errors
+    /// Returns compiler initialization errors; the job returns artifact or compilation errors.
+    pub fn wasm_precompile_job(
+        &self,
+        store_root: std::path::PathBuf,
+        digests: Vec<rintawa_artifacts::ArtifactDigest>,
+    ) -> EngineResult<Box<dyn FnOnce() -> EngineResult<()> + Send>> {
+        let compiler = self.wasm_compiler()?;
+        Ok(Box::new(move || {
+            let store = rintawa_artifacts::ArtifactStore::open(
+                store_root,
+                rintawa_artifacts::RtwLimits::default(),
+            )?;
+            let loader = crate::artifact_loader::RtwExtensionLoader::new();
+            for digest in digests {
+                loader.precompile_stored_extension(&compiler, &store, &digest)?;
+            }
+            Ok(())
+        }))
+    }
+
     /// Creates a WASM runtime bound to this engine's secret policy.
     ///
     /// Use this factory for components that may request `secret-read`. Creating
@@ -478,6 +541,7 @@ impl ExtensionEngine {
     /// Returns [`EngineError::WasmRuntime`] when Wasmtime cannot create the
     /// configured Component Model engine.
     pub fn wasm_runtime_engine(&self) -> EngineResult<WasmRuntimeEngine> {
+        let compiler = self.wasm_compiler()?;
         WasmRuntimeEngine::with_host_services(
             self.secrets.clone(),
             self.transport.clone(),
@@ -485,6 +549,7 @@ impl ExtensionEngine {
             self.runtime_permissions.clone(),
             self.host_access.clone(),
             self.memory.clone(),
+            compiler,
         )
     }
 
@@ -1709,6 +1774,10 @@ impl ExtensionEngine {
     /// Returns an error only when host-owned runtime infrastructure cannot be
     /// pumped safely. Extension callback failures are logged and contained.
     pub fn poll_runtime(&mut self) -> EngineResult<Option<Duration>> {
+        let sweep_started =
+            tracing::enabled!(target: "rintawa_runtime_timing", tracing::Level::TRACE)
+                .then(Instant::now);
+        tracing::trace!(target: "rintawa_runtime_timing", stage = "sweep_start");
         let mut components = Vec::new();
         for extension in self
             .extensions
@@ -1732,7 +1801,10 @@ impl ExtensionEngine {
                 .then_with(|| left.3.as_str().cmp(right.3.as_str()))
         });
 
-        let mut next_wake = None;
+        // Anchor each relative delay at callback completion, rather than at the
+        // end of the serial sweep. The pair represents an absolute due time
+        // even for Duration values too large to add to Instant.
+        let mut next_wake: Option<(Instant, Duration)> = None;
         for (extension_id, instance_id, scope_id, component_id, handle) in components {
             if !self
                 .extensions
@@ -1742,6 +1814,7 @@ impl ExtensionEngine {
                 continue;
             }
 
+            let component_started = sweep_started.map(|_| Instant::now());
             let poll_result = {
                 let identity = ComponentIdentity::new(
                     extension_id.clone(),
@@ -1758,10 +1831,25 @@ impl ExtensionEngine {
                 }
             };
 
+            let completed = Instant::now();
+            if let Some(started) = component_started {
+                tracing::trace!(
+                    target: "rintawa_runtime_timing",
+                    stage = "component_poll",
+                    extension = %extension_id, instance = %instance_id, component = %component_id,
+                    elapsed_us = started.elapsed().as_micros() as u64,
+                    next_delay_us = ?poll_result.as_ref().ok().copied().flatten().map(|d| d.as_micros() as u64),
+                    success = poll_result.is_ok(),
+                );
+            }
             match poll_result {
                 Ok(Some(delay)) => {
-                    next_wake =
-                        Some(next_wake.map_or(delay, |current: Duration| current.min(delay)));
+                    if next_wake.is_none_or(|(observed, earlier)| {
+                        earlier.saturating_sub(completed.saturating_duration_since(observed))
+                            > delay
+                    }) {
+                        next_wake = Some((completed, delay));
+                    }
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -1777,7 +1865,16 @@ impl ExtensionEngine {
             }
         }
 
-        Ok(next_wake)
+        let remaining =
+            || next_wake.map(|(observed, delay)| delay.saturating_sub(observed.elapsed()));
+        if let Some(started) = sweep_started {
+            tracing::trace!(
+                target: "rintawa_runtime_timing",
+                stage = "sweep_finish", elapsed_us = started.elapsed().as_micros() as u64,
+                next_delay_us = ?remaining().map(|d| d.as_micros() as u64),
+            );
+        }
+        Ok(remaining())
     }
 
     /// Builds a deterministic provider-before-consumer plan for registered instances.

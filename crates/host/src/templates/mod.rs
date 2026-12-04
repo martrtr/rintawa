@@ -22,6 +22,7 @@ use rintawa_sdk::{
     manifest::ExtensionManifest,
     secrets::SecretPath,
     types::{ComponentId, ExtensionInstanceId, RuntimeScopeId},
+    world::WorldId,
 };
 use rintawa_storage::SqliteWorldStorage;
 use rintawa_world::WorldManifest;
@@ -52,7 +53,7 @@ pub struct TemplateSummary {
     pub name: String,
     /// Bounded description.
     pub description: String,
-    /// A malformed generic CAS import is visible but cannot be selected as a template.
+    /// Malformed templates or unmet exact Host prerequisites prevent selection.
     pub invalid_reason: Option<String>,
 }
 /// A generic RTW installation changes no composition or permission policy.
@@ -80,6 +81,7 @@ struct Prepared {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreationRequest {
+    world_id: String,
     digest: ArtifactDigest,
     title: String,
     approve_runtime_permissions: bool,
@@ -150,12 +152,17 @@ impl HostHome {
             let mut archive = self.store.open_artifact(&digest)?;
             if archive.manifest().content.to_string() == CONTENT {
                 match descriptor(&mut archive) {
-                    Ok(data) => result.push(TemplateSummary {
-                        digest,
-                        name: data.name,
-                        description: data.description,
-                        invalid_reason: None,
-                    }),
+                    Ok(data) => {
+                        let invalid_reason = self.check_host_requirements(&data).err().map(|_| {
+                            "Required exact Host runtime is not installed or enabled".to_owned()
+                        });
+                        result.push(TemplateSummary {
+                            digest,
+                            name: data.name,
+                            description: data.description,
+                            invalid_reason,
+                        });
+                    }
                     Err(error) => {
                         let mut reason = error.to_string();
                         let boundary = reason
@@ -193,7 +200,13 @@ impl HostHome {
         title: Option<&str>,
         approve_runtime_permissions: bool,
     ) -> HostResult<CreatedTemplateWorld> {
-        self.create_template_world(digest, title, approve_runtime_permissions, &[])
+        self.create_template_world(
+            WorldId::new(),
+            digest,
+            title,
+            approve_runtime_permissions,
+            &[],
+        )
     }
 
     pub(crate) fn create_world_from_template_with_permissions(
@@ -205,6 +218,15 @@ impl HostHome {
         }
         let request: CreationRequest = serde_json::from_str(request)
             .map_err(|_| invalid("invalid World creation permission request"))?;
+        let world = request
+            .world_id
+            .parse::<WorldId>()
+            .map_err(|_| invalid("invalid World creation identity"))?;
+        if world.as_uuid().is_nil() || world.to_string() != request.world_id {
+            return Err(invalid(
+                "World creation identity must be a canonical nonnil UUID",
+            ));
+        }
         let count = request
             .permissions
             .iter()
@@ -225,6 +247,7 @@ impl HostHome {
             ));
         }
         self.create_template_world(
+            world,
             &request.digest,
             Some(&request.title),
             request.approve_runtime_permissions,
@@ -234,6 +257,7 @@ impl HostHome {
 
     fn create_template_world(
         &self,
+        world: WorldId,
         digest: &ArtifactDigest,
         title: Option<&str>,
         approve_runtime_permissions: bool,
@@ -273,35 +297,38 @@ impl HostHome {
             metadata
         };
         let manifest = metadata.write_to_manifest(&source_manifest)?;
-        self.publish_world_with_profile(&recipe, prepared.seed.as_deref(), &manifest, |profile| {
-            for (index, permission) in targets.into_iter().zip(permissions) {
-                // materialize_all preserves recipe order, including repeated artifacts.
-                let activation = &profile.activations[index];
-                let component_id = ComponentId::new(&permission.component_id);
-                profile
-                    .http_loopback_origins
-                    .extend(
-                        permission
-                            .http_origins
-                            .iter()
-                            .map(|origin| HttpLoopbackOriginGrant {
+        self.publish_world_with_profile(
+            world,
+            &recipe,
+            prepared.seed.as_deref(),
+            &manifest,
+            |profile| {
+                for (index, permission) in targets.into_iter().zip(permissions) {
+                    // materialize_all preserves recipe order, including repeated artifacts.
+                    let activation = &profile.activations[index];
+                    let component_id = ComponentId::new(&permission.component_id);
+                    profile
+                        .http_loopback_origins
+                        .extend(permission.http_origins.iter().map(|origin| {
+                            HttpLoopbackOriginGrant {
                                 scope_id: activation.scope_id.clone(),
                                 instance_id: activation.instance_id.clone(),
                                 component_id: component_id.clone(),
                                 origin: origin.clone(),
-                            }),
-                    );
-                profile
-                    .secret_read_grants
-                    .extend(permission.secret_read.iter().map(|path| SecretReadGrant {
-                        scope_id: activation.scope_id.clone(),
-                        instance_id: activation.instance_id.clone(),
-                        component_id: component_id.clone(),
-                        path: path.clone(),
-                        entry_id: None,
-                    }));
-            }
-        })
+                            }
+                        }));
+                    profile
+                        .secret_read_grants
+                        .extend(permission.secret_read.iter().map(|path| SecretReadGrant {
+                            scope_id: activation.scope_id.clone(),
+                            instance_id: activation.instance_id.clone(),
+                            component_id: component_id.clone(),
+                            path: path.clone(),
+                            entry_id: None,
+                        }));
+                }
+            },
+        )
     }
 
     pub(crate) fn extension_manifest(

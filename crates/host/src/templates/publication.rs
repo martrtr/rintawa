@@ -136,18 +136,18 @@ impl HostHome {
         seed: Option<&Path>,
         manifest: &WorldManifest,
     ) -> HostResult<crate::CreatedTemplateWorld> {
-        self.publish_world_with_profile(recipe, seed, manifest, |_| {})
+        self.publish_world_with_profile(WorldId::new(), recipe, seed, manifest, |_| {})
     }
 
     pub(super) fn publish_world_with_profile(
         &self,
+        world: WorldId,
         recipe: &CompositionProfile,
         seed: Option<&Path>,
         manifest: &WorldManifest,
         configure: impl FnOnce(&mut CompositionProfile),
     ) -> HostResult<crate::CreatedTemplateWorld> {
         let stage = Stage::new(self)?;
-        let world = WorldId::new();
         let database = stage.path().join(WORLD_DATABASE_FILE);
         let storage = match seed {
             Some(seed) => SqliteWorldStorage::create_from_seed(seed, &database, world, manifest)?,
@@ -188,9 +188,24 @@ impl HostHome {
         sync_directory(stage.path())?;
         let _coordination = coordination(self)?;
         let destination = self.worlds_directory.join(world.to_string());
-        if destination.try_exists()? {
-            return Err(HostError::WorldIdCollision);
+        // Never adopt or replace an occupied identity, including a dangling link.
+        // The coordination lock serializes Host publications. On Linux the
+        // rename itself also refuses replacement atomically.
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => return Err(HostError::WorldIdCollision),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            match renameat_with(CWD, stage.path(), CWD, &destination, RenameFlags::NOREPLACE) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => return Err(HostError::WorldIdCollision),
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         fs::rename(stage.path(), destination)?;
         let _ = stage.directory.keep();
         // Failure here is an unknown publication outcome. Never delete a published World.
