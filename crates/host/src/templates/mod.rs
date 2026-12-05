@@ -116,6 +116,8 @@ impl HostHome {
     }
 
     /// Validates/stores a local RTW without selecting or starting any activation.
+    /// On Linux, best-effort compilation populates the private local WASM cache
+    /// from verified extension bytes; cache failures do not invalidate installation.
     pub fn install_package(&self, source: impl AsRef<Path>) -> HostResult<PackageInstallResult> {
         let stage = Stage::new(self)?;
         let copy = stage.path().join("package.rtw");
@@ -136,10 +138,29 @@ impl HostHome {
         for path in paths {
             archive.copy_to(&path, &mut std::io::sink(), u64::MAX)?;
         }
+        let mut wasm_packages = BTreeSet::new();
         if content.to_string() == CONTENT {
-            self.prepare(&mut archive, &stage)?;
+            let prepared = self.prepare(&mut archive, &stage)?;
+            wasm_packages.extend(
+                prepared
+                    .data
+                    .components
+                    .into_iter()
+                    .map(|slot| slot.artifact),
+            );
+            wasm_packages.extend(
+                prepared
+                    .data
+                    .host_requirements
+                    .into_iter()
+                    .map(|requirement| requirement.artifact),
+            );
         }
         let imported = self.store.import(&copy)?;
+        if content.to_string() == "rintawa.extension@1" {
+            wasm_packages.insert(imported.digest().clone());
+        }
+        self.prepare_wasm_artifacts(wasm_packages);
         Ok(PackageInstallResult {
             digest: imported.digest().clone(),
             content,

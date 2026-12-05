@@ -163,7 +163,7 @@ pub struct ExtensionEngine {
     execution_targets: ExecutionTargetRegistry,
     host_access: HostAccessServices,
     memory: Arc<crate::runtime::MemoryBudget>,
-    wasm_compiler: Mutex<Option<Arc<crate::runtime::WasmCompiler>>>,
+    wasm_compiler: Arc<Mutex<Option<Arc<crate::runtime::WasmCompiler>>>>,
 }
 
 /// Runtime scope used by legacy convenience APIs that do not specify one.
@@ -198,7 +198,7 @@ impl Default for ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
-            wasm_compiler: Mutex::new(None),
+            wasm_compiler: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -216,21 +216,25 @@ impl Drop for ExtensionEngine {
 
 impl ExtensionEngine {
     /// Creates an isolated registration stage with the currently live component
-    /// hosts. It never owns or revokes the source Engine's target registry.
+    /// hosts and immutable compiled WASM code. It never owns or revokes the
+    /// source Engine's target registry or shares guest Stores.
     pub fn registration_preflight_engine(&self) -> Self {
         let mut stage = Self::new();
         stage.execution_targets = self.execution_targets.snapshot_for_registration();
+        stage.wasm_compiler = self.wasm_compiler.clone();
         stage
     }
 
     /// Returns a factory that snapshots live execution-target hosts at each use.
-    /// The factory captures the target registry, not the Engine. Retirement removes
+    /// The factory captures the target registry and compiler, not guest Stores. Retirement removes
     /// source hosts; each invocation owns a separate temporary registration map.
     pub fn registration_preflight_factory(&self) -> Arc<dyn Fn() -> Self + Send + Sync> {
         let targets = self.execution_targets.clone();
+        let compiler = self.wasm_compiler.clone();
         Arc::new(move || {
             let mut stage = Self::new();
             stage.execution_targets = targets.snapshot_for_registration();
+            stage.wasm_compiler = compiler.clone();
             stage
         })
     }
@@ -323,7 +327,7 @@ impl ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
-            wasm_compiler: Mutex::new(None),
+            wasm_compiler: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -479,12 +483,9 @@ impl ExtensionEngine {
         &mut self,
         config: &std::path::Path,
     ) -> EngineResult<()> {
-        *self
-            .wasm_compiler
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(
+        self.wasm_compiler = Arc::new(Mutex::new(Some(Arc::new(
             crate::runtime::WasmCompiler::with_cache_config(Some(config))?,
-        ));
+        ))));
         Ok(())
     }
 
@@ -2198,5 +2199,23 @@ impl ExtensionEngine {
         instance_id: &ExtensionInstanceId,
     ) -> Option<ExtensionState> {
         self.extensions.get(instance_id).map(|ext| ext.state)
+    }
+}
+
+#[cfg(test)]
+mod compilation_stage_tests {
+    use super::*;
+
+    #[test]
+    fn registration_stages_and_factory_share_only_the_compiler() {
+        let engine = ExtensionEngine::new();
+        let factory = engine.registration_preflight_factory();
+        let stage = factory();
+        let nested = stage.registration_preflight_engine();
+        let compiler = engine.wasm_compiler().unwrap();
+        assert!(Arc::ptr_eq(&compiler, &stage.wasm_compiler().unwrap()));
+        assert!(Arc::ptr_eq(&compiler, &nested.wasm_compiler().unwrap()));
+        assert!(!Arc::ptr_eq(&engine.memory, &stage.memory));
+        assert!(!Arc::ptr_eq(&stage.memory, &nested.memory));
     }
 }

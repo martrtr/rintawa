@@ -278,6 +278,107 @@ fn fixture(directory: &Path) -> anyhow::Result<Fixture> {
         reference,
     })
 }
+#[cfg(target_os = "linux")]
+fn has_file(path: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if (entry.file_type()?.is_file()
+            && !entry.file_name().to_string_lossy().ends_with(".stats"))
+            || (entry.file_type()?.is_dir() && has_file(&entry.path())?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn installing_template_prepares_local_code_without_creating_world_or_grants() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let package = root.path().join("preparation.rtw");
+    std::fs::write(&package, &source.bytes)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let cache = home.root().join(".wasmtime-cache/modules");
+    assert!(!cache.exists());
+    let installed = home.install_package(&package)?;
+    assert!(has_file(&cache)?);
+    let profile = home.load_profile()?;
+    assert!(profile.activations.is_empty());
+    assert!(profile.runtime_permissions.is_empty());
+    assert!(home.list_worlds()?.is_empty());
+    assert_eq!(home.list_templates()?[0].digest, installed.digest);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_install_and_exact_selection_prepare_wasm_before_activation() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let template = root.path().join("source.rtw");
+    std::fs::write(&template, &source.bytes)?;
+    let mut archive = RtwArchive::open(&template, RtwLimits::default())?;
+    let bytes = archive.read(&ArtifactPath::parse("artifacts/story.rtw")?)?;
+    let extension = root.path().join("story.rtw");
+    std::fs::write(&extension, &bytes)?;
+
+    let home = HostHome::open(root.path().join("direct"))?;
+    let installed = home.install_local_rtw(&extension, Some(false))?;
+    assert!(!installed.activation.enabled);
+    assert!(has_file(&home.root().join(".wasmtime-cache/modules"))?);
+    assert!(home.list_worlds()?.is_empty());
+    assert!(home.load_profile()?.runtime_permissions.is_empty());
+    std::fs::remove_dir_all(home.root().join(".wasmtime-cache"))?;
+    home.set_enabled(&installed.activation.subject, true)?;
+    assert!(has_file(&home.root().join(".wasmtime-cache/modules"))?);
+
+    // Generic CAS insertion is not selection. Even an exact previously stored
+    // package is prepared when selected in either baseline or default recipe.
+    for default_world in [false, true] {
+        let home = HostHome::open(root.path().join(format!("selected-{default_world}")))?;
+        let imported = home.import_rtw_bytes(&bytes)?;
+        let cache = home.root().join(".wasmtime-cache/modules");
+        assert!(!cache.exists());
+        if default_world {
+            home.select_default_world_stored_rtw(imported.digest(), Some(false))?;
+        } else {
+            home.select_stored_rtw(imported.digest(), Some(false))?;
+        }
+        assert!(has_file(&cache)?);
+    }
+
+    // Offline World selection uses a real preflight and the same disk cache.
+    let home = HostHome::open(root.path().join("world"))?;
+    let imported = home.import_rtw_bytes(&bytes)?;
+    let world = home.create_world()?;
+    home.select_world_stored_rtw(world.id, imported.digest(), Some(false))?;
+    assert!(has_file(&home.root().join(".wasmtime-cache/modules"))?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn template_installation_survives_unavailable_local_compilation_cache() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let package = root.path().join("preparation.rtw");
+    std::fs::write(&package, &source.bytes)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let external = root.path().join("external");
+    std::fs::create_dir(&external)?;
+    symlink(&external, home.root().join(".wasmtime-cache"))?;
+    let installed = home.install_package(&package)?;
+    assert_eq!(std::fs::read_dir(&external)?.count(), 0);
+    assert!(home.list_worlds()?.is_empty());
+    let created = home.create_world_from_template(&installed.digest, None, true)?;
+    assert_eq!(home.list_worlds()?[0].id, created.world.id);
+    Ok(())
+}
+
 #[test]
 fn template_roundtrip_forks_graph_assets_and_approvals_in_clean_home() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;

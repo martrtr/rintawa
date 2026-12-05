@@ -1001,7 +1001,9 @@ impl HostHome {
     /// Imports validated RTW bytes into the immutable CAS without selecting them.
     ///
     /// This primitive is source-agnostic: repository URLs, update policy, and version
-    /// selection stay outside the host.
+    /// selection stay outside the host. This is raw CAS storage, not package
+    /// installation: selecting an extension prepares its code; install_package
+    /// is the verified preparation path for a complete World template.
     pub fn import_rtw_bytes(&self, bytes: &[u8]) -> HostResult<rintawa_artifacts::ArtifactImport> {
         Ok(self.store.import_bytes(bytes)?)
     }
@@ -1243,6 +1245,9 @@ impl HostHome {
         let manifest =
             RtwExtensionLoader::new().read_stored_manifest(&engine, &self.store, digest)?;
         let composition_scope = self.persisted_composition_scope(&scope_id)?;
+        // Native CLI installation and direct selection of a previously imported
+        // exact extension use the same preparation path as package transfers.
+        self.prepare_wasm_artifacts([digest.clone()]);
         let mut profile = self.load_composition_for_scope_locked(&scope_id)?;
         let subject = manifest.id.to_string();
         let instance_id = match composition_scope {
@@ -1531,7 +1536,17 @@ impl HostHome {
     ) -> HostResult<()> {
         let _profile_lock = self.lock_composition_scope(scope_id)?;
         let mut profile = self.load_composition_for_scope_locked(scope_id)?;
+        let prepare = if enabled {
+            profile
+                .activations
+                .iter()
+                .find(|a| a.subject == subject && a.slot.is_none() && !a.enabled)
+                .map(|a| a.artifact.clone())
+        } else {
+            None
+        };
         profile.set_enabled(subject, enabled)?;
+        self.prepare_wasm_artifacts(prepare);
         self.save_composition_for_scope(scope_id, &profile)
     }
 

@@ -1784,8 +1784,40 @@ pub struct HostRuntime {
     world_data: WorldDataRuntimeControl,
 }
 
+impl HostHome {
+    // Best-effort preparation at package installation/selection, never a new
+    // authority or prerequisite for activation. Only exact stored extensions.
+    pub(crate) fn prepare_wasm_artifacts(&self, digests: impl IntoIterator<Item = ArtifactDigest>) {
+        #[cfg(target_os = "linux")]
+        {
+            let digests: BTreeSet<_> = digests.into_iter().collect();
+            if digests.is_empty() {
+                return;
+            }
+            let result = (|| -> HostResult<()> {
+                let mut engine = ExtensionEngine::new();
+                configure_local_wasm_cache(&mut engine, self)?;
+                let job = engine.wasm_precompile_job(
+                    self.artifact_store().root().to_owned(),
+                    digests.into_iter().collect(),
+                )?;
+                job()?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                tracing::warn!(%error, "WASM preparation unavailable; activation can compile on demand");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = digests;
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn configure_local_wasm_cache(engine: &mut ExtensionEngine, home: &HostHome) -> HostResult<()> {
+pub(crate) fn configure_local_wasm_cache(
+    engine: &mut ExtensionEngine,
+    home: &HostHome,
+) -> HostResult<()> {
     use std::io::Write;
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -2542,7 +2574,13 @@ pub(crate) fn preflight_world_composition(
     profile: &CompositionProfile,
     world_id: WorldId,
 ) -> HostResult<()> {
-    preflight_world_composition_with_engine(home, profile, world_id, ExtensionEngine::new())
+    #[allow(unused_mut)]
+    let mut engine = ExtensionEngine::new();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = configure_local_wasm_cache(&mut engine, home) {
+        tracing::warn!(%error, "WASM compilation disk cache unavailable during preflight");
+    }
+    preflight_world_composition_with_engine(home, profile, world_id, engine)
 }
 
 fn preflight_world_composition_with_engine(
