@@ -224,6 +224,9 @@ impl ManagedSecrets {
                 value TEXT NOT NULL, collection TEXT, suffix TEXT,
                 suffix_chars INTEGER NOT NULL CHECK(suffix_chars BETWEEN 0 AND 4)
             );
+            CREATE TABLE IF NOT EXISTS shared_selections (
+                namespace TEXT PRIMARY KEY NOT NULL, entry_id TEXT NOT NULL REFERENCES managed(id) ON DELETE CASCADE
+            );
             CREATE TABLE IF NOT EXISTS direct (
                 path TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL
             );
@@ -260,6 +263,7 @@ impl ManagedSecrets {
         )
         .map_err(db)?;
         conn.busy_timeout(Duration::from_millis(250)).map_err(db)?;
+        conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
         Ok(conn)
     }
 
@@ -267,6 +271,84 @@ impl ManagedSecrets {
     pub(crate) fn hold_create(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.before_create = Some(Arc::new(hook));
         self
+    }
+
+    pub(crate) fn selected_in(&self, namespace: &str) -> Result<Option<Uuid>> {
+        self.connection()?
+            .query_row(
+                "SELECT entry_id FROM shared_selections WHERE namespace=?1",
+                [namespace],
+                |r| {
+                    let id: String = r.get(0)?;
+                    Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    pub(crate) fn select_in(&self, namespace: &str, id: Uuid, owned: bool) -> Result<()> {
+        let changed = self.connection()?.execute(
+            "INSERT INTO shared_selections(namespace,entry_id) SELECT ?1,id FROM managed WHERE id=?2 AND (NOT ?3 OR collection=?1) ON CONFLICT(namespace) DO UPDATE SET entry_id=excluded.entry_id",
+            params![namespace,id.to_string(),owned]).map_err(db)?;
+        if changed != 1 {
+            return Err(SecretStorageError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_in(&self, namespace: &str) -> Result<()> {
+        self.connection()?
+            .execute(
+                "DELETE FROM shared_selections WHERE namespace=?1",
+                [namespace],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub(crate) fn shared_consumers(&self) -> Result<Vec<crate::SecretReadGrant>> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT namespace,entry_id FROM shared_selections ORDER BY namespace")
+            .map_err(db)?;
+        stmt.query_map([], |row| {
+            let namespace: String = row.get(0)?;
+            let (scope, instance, component, path): (String, String, String, String) =
+                serde_json::from_str(&namespace).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let id: String = row.get(1)?;
+            Ok(crate::SecretReadGrant {
+                scope_id: scope.into(),
+                instance_id: instance.into(),
+                component_id: component.into(),
+                path: SecretPath::parse(path).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                entry_id: Some(Uuid::parse_str(&id).map_err(|_| rusqlite::Error::InvalidQuery)?),
+            })
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)
+    }
+
+    pub(crate) fn disconnect_shared(&self, grant: &crate::SecretReadGrant) -> Result<()> {
+        let namespace = serde_json::to_string(&(
+            grant.scope_id.as_str(),
+            grant.instance_id.as_str(),
+            grant.component_id.as_str(),
+            grant.path.as_str(),
+        ))
+        .map_err(|_| SecretStorageError::InvalidInput)?;
+        let changed = self
+            .connection()?
+            .execute(
+                "DELETE FROM shared_selections WHERE namespace=?1 AND entry_id=?2",
+                params![namespace, grant.entry_id.map(|id| id.to_string())],
+            )
+            .map_err(db)?;
+        if changed != 1 {
+            return Err(SecretStorageError::NotFound);
+        }
+        Ok(())
     }
 
     pub(crate) fn manager(&self) -> SecretManager {
@@ -513,6 +595,14 @@ impl SecretVault for ManagedSecrets {
             .optional()
             .map(|v| v.map(SecretValue::new))
             .map_err(|_| SecretAccessError::Unavailable)
+    }
+    fn load_shared(
+        &self,
+        namespace: &str,
+    ) -> std::result::Result<Option<SecretValue>, SecretAccessError> {
+        self.connection().map_err(|_|SecretAccessError::Unavailable)?
+            .query_row("SELECT managed.value FROM shared_selections JOIN managed ON managed.id=shared_selections.entry_id WHERE namespace=?1",[namespace],|r|r.get::<_,String>(0))
+            .optional().map(|v|v.map(SecretValue::new)).map_err(|_|SecretAccessError::Unavailable)
     }
     fn delete(&self, path: &SecretPath) -> std::result::Result<bool, SecretAccessError> {
         self.connection()

@@ -45,6 +45,38 @@ pub(crate) struct PublishedPreferenceSource {
     pub(crate) write_requested: bool,
 }
 
+impl PublishedPreferenceSource {
+    pub(crate) fn partition_scope(&self, local: bool) -> &RuntimeScopeId {
+        if local {
+            &self.consumer.scope
+        } else {
+            &self.source.scope
+        }
+    }
+
+    pub(crate) fn partition_key(&self, local: bool) -> String {
+        if local {
+            format!(
+                "published-local:{}",
+                rintawa_artifacts::ArtifactDigest::sha256(self.key.as_bytes())
+            )
+        } else {
+            self.key.clone()
+        }
+    }
+}
+
+/// A shared slot is opt-in, and the actual namespace cannot name a foreign scope.
+pub(crate) fn shared_slot(path: &rintawa_sdk::secrets::SecretPath) -> Option<bool> {
+    if path.as_str().starts_with("shared.global.") {
+        Some(false)
+    } else if path.as_str().starts_with("shared.local.") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 struct Binding {
     verified: Option<VerifiedComponent>,
     context: ExecutionContext,
@@ -264,6 +296,42 @@ impl ExecutionContexts {
                 .runtime
                 .contains(&RuntimePermission::PublishedPreferenceWrite),
         })
+    }
+
+    pub(crate) fn shared_credential_source(
+        &self,
+        consumer: &ExecutionContext,
+        slot: &rintawa_sdk::secrets::SecretPath,
+    ) -> Result<(PublishedPreferenceSource, String), TransportError> {
+        let local = shared_slot(slot).ok_or(TransportError::Unavailable)?;
+        let (current, verified) = self.policy_identity(&consumer.principal.component())?;
+        if current != *consumer
+            || !verified
+                .permissions
+                .runtime
+                .contains(&RuntimePermission::SharedCredentialRead)
+            || !verified
+                .permissions
+                .secret_read
+                .iter()
+                .any(|p| p.matches(slot))
+        {
+            return Err(TransportError::Inactive);
+        }
+        let source = self.published_preference_source(consumer)?;
+        let scope = if local {
+            consumer.scope.as_str()
+        } else {
+            "host"
+        };
+        let namespace = serde_json::to_string(&(
+            scope,
+            source.source.principal.instance_id.as_str(),
+            source.source.principal.component_id.as_str(),
+            slot.as_str(),
+        ))
+        .map_err(|_| TransportError::Unavailable)?;
+        Ok((source, namespace))
     }
 
     pub(crate) fn validate_published_read(
@@ -665,6 +733,51 @@ mod published_tests {
             .unwrap();
         contexts.activate_instance(&owner.instance_id);
         contexts.context(&owner, false).unwrap()
+    }
+    #[test]
+    fn shared_credential_namespace_follows_publisher_and_local_scope() {
+        let contexts = ExecutionContexts::default();
+        let verified = VerifiedComponent {
+            digest: rintawa_artifacts::ArtifactDigest::sha256(b"fixture"),
+            published_key: Some("fixture.shared.v2".into()),
+            permissions: rintawa_sdk::manifest::ComponentPermissions {
+                runtime: vec![RuntimePermission::SharedCredentialRead],
+                secret_read: vec![
+                    rintawa_sdk::secrets::SecretPathPattern::parse("shared.*").unwrap(),
+                ],
+            },
+        };
+        let bind = |name: &str, scope: &str| {
+            let owner = ComponentRef::new(name, "backend");
+            contexts
+                .begin_verified(
+                    owner.clone(),
+                    RuntimeScopeId::new(scope),
+                    Some(verified.clone()),
+                )
+                .unwrap();
+            contexts.activate_instance(&owner.instance_id);
+            contexts.context(&owner, false).unwrap()
+        };
+        let home = bind("home", "host");
+        let a = bind("a", "world:A");
+        let a_copy = bind("a-copy", "world:A");
+        let b = bind("b", "world:B");
+        let global = rintawa_sdk::secrets::SecretPath::parse("shared.global.fixture.key").unwrap();
+        let local = rintawa_sdk::secrets::SecretPath::parse("shared.local.fixture.key").unwrap();
+        let namespace = |c: &ExecutionContext, p: &rintawa_sdk::secrets::SecretPath| {
+            contexts.shared_credential_source(c, p).unwrap().1
+        };
+        assert_eq!(namespace(&home, &global), namespace(&a, &global));
+        assert_eq!(namespace(&a, &global), namespace(&b, &global));
+        assert_eq!(namespace(&a, &local), namespace(&a_copy, &local));
+        assert_ne!(namespace(&a, &local), namespace(&b, &local));
+        assert_ne!(namespace(&home, &local), namespace(&a, &local));
+        assert_ne!(namespace(&a, &local), namespace(&a, &global));
+        let source = contexts.published_preference_source(&a).unwrap();
+        assert_eq!(source.partition_scope(false).as_str(), "host");
+        assert_eq!(source.partition_scope(true).as_str(), "world:A");
+        assert_ne!(source.partition_key(true), source.partition_key(false));
     }
     #[test]
     fn concurrent_metadata_readers_validate_live_identities_without_contention() {

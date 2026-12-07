@@ -81,6 +81,22 @@ Other copies and Worlds have independent collections. Sharing uses the trusted
 picker and an exact consumer binding. A borrowed selected entry appears as read-only
 metadata; it cannot be edited, deleted or used to enumerate the source collection.
 
+An ordinary backend with an explicit `published-preference` and
+`shared-credential-read` grant can also declare manifest-covered
+`shared.global.*` and `shared.local.*` slots. Their collections and selected
+entries are owned by the exact verified baseline publisher, not individual
+consumers. Global slots share a selection across scopes; local slots use the
+authenticated caller scope. No per-instance secret binding is created.
+Settings mutations require their own `credential-manage` or `secret-prompt`
+grant and the World backend's published-write grant. The shared-slot `clear`
+action disconnects a selection without removing its saved value.
+
+Published preferences also support `read-local-published-preference` and
+`compare-exchange-local-published-preference`. They use the same publisher
+and permission checks as the global operations, with a separate partition
+stored in the current scope's composition. World-local preferences are not
+part of portable World exports.
+
 Entry metadata contains ID, label, revision and an optional display suffix. Values
 cannot be read back through either UI API. Disclosure is off by default; creation
 may specify `display: {suffixChars: 1..4}`. Replacement preserves that policy unless

@@ -2876,12 +2876,14 @@ impl PreferenceAccess for PublishedPreferences {
     }
     fn compare_exchange_published(
         &self,
+        scope: &RuntimeScopeId,
         owner: &rintawa_sdk::contracts::ComponentRef,
         digest: &rintawa_artifacts::ArtifactDigest,
         key: &str,
         expected: Option<&str>,
         value: Option<&str>,
     ) -> HostAccessResult<bool> {
+        assert_eq!(scope.as_str(), "host");
         assert_eq!(owner.instance_id.as_str(), "baseline-owner");
         assert_eq!(owner.component_id.as_str(), "backend");
         assert_eq!(

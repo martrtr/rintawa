@@ -34,6 +34,11 @@ pub trait SecretVault: Send + Sync {
         self.load(entry)
     }
 
+    /// Loads a host-resolved shared slot. Standalone vaults have none.
+    fn load_shared(&self, _: &str) -> Result<Option<SecretValue>, SecretAccessError> {
+        Ok(None)
+    }
+
     /// Deletes one secret, returning whether it existed.
     fn delete(&self, path: &SecretPath) -> Result<bool, SecretAccessError>;
 }
@@ -209,6 +214,12 @@ impl SecretManager {
         if grants.remove(owner).is_some() {
             self.policy_revision.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn read_shared(&self, namespace: &str) -> Result<SecretValue, SecretAccessError> {
+        self.vault
+            .load_shared(namespace)?
+            .ok_or(SecretAccessError::NotFound)
     }
 
     pub(crate) fn read_for_component(

@@ -1242,6 +1242,7 @@ impl PreferenceAccess for LocalHostAccess {
 
     fn compare_exchange_published(
         &self,
+        scope: &RuntimeScopeId,
         owner: &ComponentRef,
         digest: &ArtifactDigest,
         key: &str,
@@ -1249,7 +1250,7 @@ impl PreferenceAccess for LocalHostAccess {
         value: Option<&str>,
     ) -> HostAccessResult<bool> {
         self.home()?
-            .compare_exchange_published_preference(owner, digest, key, expected, value)
+            .compare_exchange_published_preference(scope, owner, digest, key, expected, value)
             .map_err(|error| match error {
                 HostError::PreferenceQuotaExceeded => HostAccessError::PreferenceQuotaExceeded,
                 _ => HostAccessError::Unavailable,

@@ -134,6 +134,7 @@ enum CredentialRequest {
     Select {
         id: Uuid,
     },
+    Clear,
 }
 
 fn fail(e: HostAccessError) -> String {
@@ -451,13 +452,20 @@ impl LocalHostAccess {
         let target = authority.target();
         // Persisted Host identity survives an explicit update of this instance.
         // Neither package IDs nor caller-supplied labels establish collection ownership.
-        let collection = serde_json::to_string(&(
-            &target.scope_id,
-            &target.instance_id,
-            &target.component_id,
-            authority.slot(),
-        ))
-        .map_err(|_| "unavailable")?;
+        let shared = authority
+            .shared_namespace(!matches!(&request, CredentialRequest::List { .. }))
+            .map_err(fail)?;
+        let collection = if let Some(namespace) = &shared {
+            namespace.clone()
+        } else {
+            serde_json::to_string(&(
+                &target.scope_id,
+                &target.instance_id,
+                &target.component_id,
+                authority.slot(),
+            ))
+            .map_err(|_| "unavailable")?
+        };
         let store = self.secrets.as_ref().ok_or("unavailable")?;
         let check = |id| -> Result<(), String> {
             if store
@@ -472,6 +480,10 @@ impl LocalHostAccess {
             }
         };
         let selected_entry = || -> Result<Option<Uuid>, String> {
+            if let Some(namespace) = &shared {
+                return store.selected_in(namespace).map_err(storage);
+            }
+
             Ok(self
                 .home()
                 .map_err(fail)?
@@ -549,10 +561,27 @@ impl LocalHostAccess {
                     .map_err(storage)?;
                 Ok(json!({}))
             }
+            CredentialRequest::Clear => {
+                let namespace = shared.as_deref().ok_or("invalid-request")?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                authority.shared_namespace(true).map_err(fail)?;
+                store.clear_in(namespace).map_err(storage)?;
+                Ok(json!({}))
+            }
             CredentialRequest::Select { id } => {
                 // A trusted picker may already have bound a foreign collection entry.
                 // Keeping that exact selection is not permission to administer it.
                 if selected_entry()? == Some(id) {
+                    return Ok(json!({}));
+                }
+                if let Some(namespace) = &shared {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    authority.shared_namespace(true).map_err(fail)?;
+                    store.select_in(namespace, id, true).map_err(storage)?;
                     return Ok(json!({}));
                 }
                 check(id)?;
@@ -651,13 +680,23 @@ impl LocalHostAccess {
                 if prompt.binding.swap(true, Ordering::AcqRel) {
                     return Err("stale".into());
                 }
-                let result = self.bind_secret_selection(
-                    prompt.authority.target(),
-                    prompt.authority.slot().clone(),
-                    id,
-                    Some(&prompt.authority),
-                    Some(&prompt.cancelled),
-                );
+                let result = (|| {
+                    if let Some(namespace) = prompt.authority.shared_namespace(true)? {
+                        self.secrets
+                            .as_ref()
+                            .ok_or(HostAccessError::Unavailable)?
+                            .select_in(&namespace, id, false)
+                            .map_err(|_| HostAccessError::Unavailable)
+                    } else {
+                        self.bind_secret_selection(
+                            prompt.authority.target(),
+                            prompt.authority.slot().clone(),
+                            id,
+                            Some(&prompt.authority),
+                            Some(&prompt.cancelled),
+                        )
+                    }
+                })();
                 match result {
                     Ok(()) => {
                         *prompt.outcome.lock().map_err(|_| "unavailable")? = Some("bound");

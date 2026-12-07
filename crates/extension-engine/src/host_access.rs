@@ -427,10 +427,11 @@ pub trait PreferenceAccess: Send + Sync {
         key: &str,
     ) -> HostAccessResult<()>;
 
-    /// Exchanges the exact baseline publisher's raw preference value atomically.
+    /// Exchanges the exact baseline publisher's raw preference in the admitted scope.
     /// The persisted owner must still select `digest`. Returns `false` for a value mismatch.
     fn compare_exchange_published(
         &self,
+        _scope: &RuntimeScopeId,
         _owner: &ComponentRef,
         _digest: &rintawa_artifacts::ArtifactDigest,
         _key: &str,

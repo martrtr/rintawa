@@ -1047,15 +1047,37 @@ impl WasmHostState {
             .ok_or(SecretError::AccessNotActive)?;
         let path = SecretPath::parse(path).map_err(|_| SecretError::InvalidPath)?;
 
-        let value = self
-            .secrets
-            .read_for_component(owner, &path)
-            .map_err(|error| match error {
-                SecretAccessError::InvalidPath => SecretError::InvalidPath,
-                SecretAccessError::AccessDenied => SecretError::AccessDenied,
-                SecretAccessError::NotFound => SecretError::NotFound,
-                SecretAccessError::Unavailable => SecretError::Unavailable,
-            })?;
+        let value = if crate::execution_context::shared_slot(&path).is_some() {
+            let context = self
+                .execution_context
+                .as_ref()
+                .filter(|c| self.registered_owner() == Some(c.principal.component()))
+                .ok_or(SecretError::AccessNotActive)?;
+            self.runtime_permissions
+                .while_granted(owner, RuntimePermission::SharedCredentialRead, || {
+                    let (source, namespace) = self
+                        .transport
+                        .contexts
+                        .shared_credential_source(context, &path)
+                        .map_err(|_| SecretAccessError::AccessDenied)?;
+                    let value = self.secrets.read_shared(&namespace)?;
+                    self.transport
+                        .contexts
+                        .validate_published_read(&source)
+                        .map_err(|_| SecretAccessError::AccessDenied)?;
+                    Ok(value)
+                })
+                .map_err(|_| SecretError::Unavailable)?
+                .ok_or(SecretError::AccessDenied)?
+        } else {
+            self.secrets.read_for_component(owner, &path)
+        }
+        .map_err(|error| match error {
+            SecretAccessError::InvalidPath => SecretError::InvalidPath,
+            SecretAccessError::AccessDenied => SecretError::AccessDenied,
+            SecretAccessError::NotFound => SecretError::NotFound,
+            SecretAccessError::Unavailable => SecretError::Unavailable,
+        })?;
         let context = self
             .execution_context
             .as_ref()

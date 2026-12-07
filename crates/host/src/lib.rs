@@ -1608,16 +1608,16 @@ impl HostHome {
 
     fn compare_exchange_published_preference(
         &self,
+        scope_id: &RuntimeScopeId,
         owner: &ComponentRef,
         digest: &ArtifactDigest,
         key: &str,
         expected: Option<&str>,
         value: Option<&str>,
     ) -> HostResult<bool> {
-        let scope_id = RuntimeScopeId::new(HOST_SCOPE);
         let _profile_lock = CompositionProfile::try_lock(&self.profile_path)?;
-        let mut profile = self.load_profile()?;
-        let mut selections = profile
+        let baseline = self.load_profile()?;
+        let mut selections = baseline
             .activations
             .iter()
             .filter(|activation| activation.instance_id == owner.instance_id);
@@ -1629,7 +1629,19 @@ impl HostHome {
             return Err(HostError::ActivationNotFound(owner.instance_id.to_string()));
         }
 
-        if profile.get_preference(&scope_id, owner, key)?.as_deref() != expected {
+        // Local partitions live in the current World's composition, so their
+        // lifetime and quota follow the World rather than the baseline publisher.
+        let _scope_lock = if scope_id.as_str() == HOST_SCOPE {
+            None
+        } else {
+            Some(self.lock_composition_scope(scope_id)?)
+        };
+        let mut profile = if scope_id.as_str() == HOST_SCOPE {
+            baseline
+        } else {
+            self.load_composition_for_scope_locked(scope_id)?
+        };
+        if profile.get_preference(scope_id, owner, key)?.as_deref() != expected {
             return Ok(false);
         }
         if expected != value {
@@ -1640,9 +1652,9 @@ impl HostHome {
                     key.to_string(),
                     value.to_string(),
                 )?,
-                None => profile.delete_preference(&scope_id, owner, key)?,
+                None => profile.delete_preference(scope_id, owner, key)?,
             }
-            self.save_composition_for_scope(&scope_id, &profile)?;
+            self.save_composition_for_scope(scope_id, &profile)?;
         }
         Ok(true)
     }

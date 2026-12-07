@@ -265,3 +265,117 @@ fn private_storage_directory_policy_is_rechecked() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_selection_is_persistent_and_independent_of_local_slots() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path())?;
+    let vault = local(&home);
+    let global = r#"["host","publisher","backend","shared.global.fixture.key"]"#;
+    let local_a = r#"["world:A","publisher","backend","shared.local.fixture.key"]"#;
+    let local_b = r#"["world:B","publisher","backend","shared.local.fixture.key"]"#;
+    let first = vault.create_in(
+        "global",
+        &SecretValue::new("synthetic-global"),
+        Some(global),
+        false,
+        SecretDisplay::default(),
+    )?;
+    let second = vault.create_in(
+        "local",
+        &SecretValue::new("synthetic-local"),
+        Some(local_a),
+        false,
+        SecretDisplay::default(),
+    )?;
+    vault.select_in(global, first.id, true)?;
+    vault.select_in(local_a, second.id, true)?;
+    assert!(vault.selected_in(local_b)?.is_none());
+    let reopened = local(&home);
+    assert_eq!(reopened.selected_in(global)?, Some(first.id));
+    assert_eq!(
+        reopened.load_shared(global)?.unwrap().expose_secret(),
+        "synthetic-global"
+    );
+    assert_eq!(
+        reopened.load_shared(local_a)?.unwrap().expose_secret(),
+        "synthetic-local"
+    );
+    reopened.clear_in(global)?;
+    assert!(reopened.load_shared(global)?.is_none());
+    assert!(reopened.load_bound(&entry_path(first.id))?.is_some());
+    reopened.remove(second.id, second.revision)?;
+    assert!(reopened.selected_in(local_a)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn shared_consumers_follow_publisher_and_world_lifetime() -> anyhow::Result<()> {
+    use crate::{
+        ActivationRecord, CompositionProfile, EXTENSION_CONTENT_V1, HOST_SCOPE,
+        world_runtime_scope_id,
+    };
+    use rintawa_artifacts::ArtifactDigest;
+    use rintawa_sdk::types::{ExtensionInstanceId, RuntimeScopeId};
+
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path())?;
+    let activation = ActivationRecord {
+        subject: "fixture.publisher".into(),
+        slot: None,
+        content: EXTENSION_CONTENT_V1.parse()?,
+        artifact: ArtifactDigest::sha256(b"fixture"),
+        instance_id: ExtensionInstanceId::new("publisher"),
+        scope_id: RuntimeScopeId::new(HOST_SCOPE),
+        enabled: false,
+    };
+    CompositionProfile {
+        activations: vec![activation],
+        ..Default::default()
+    }
+    .save(&home.profile_path)?;
+    let a = home.create_world()?.id;
+    let b = home.create_world()?.id;
+    let vault = local(&home);
+    let entry = vault.create("saved key", &SecretValue::new("synthetic-value"))?;
+    let global = serde_json::to_string(&(
+        HOST_SCOPE,
+        "publisher",
+        "backend",
+        "shared.global.fixture.key",
+    ))?;
+    let local_a = serde_json::to_string(&(
+        world_runtime_scope_id(a).as_str(),
+        "publisher",
+        "backend",
+        "shared.local.fixture.key",
+    ))?;
+    let local_b = serde_json::to_string(&(
+        world_runtime_scope_id(b).as_str(),
+        "publisher",
+        "backend",
+        "shared.local.fixture.key",
+    ))?;
+    for namespace in [&global, &local_a, &local_b] {
+        vault.select_in(namespace, entry.id, false)?;
+    }
+    assert_eq!(home.list_secret_consumers()?.len(), 3);
+    home.delete_world(a)?;
+    let reopened = HostHome::open(home.root())?;
+    let consumers = reopened.list_secret_consumers()?;
+    assert_eq!(consumers.len(), 2);
+    assert!(
+        consumers
+            .iter()
+            .all(|grant| grant.scope_id != world_runtime_scope_id(a))
+    );
+    assert!(
+        consumers
+            .iter()
+            .any(|grant| grant.scope_id == world_runtime_scope_id(b))
+    );
+    reopened.remove_activation("fixture.publisher")?;
+    assert!(reopened.list_secret_consumers()?.is_empty());
+    assert!(vault.load_bound(&entry_path(entry.id))?.is_some());
+    Ok(())
+}

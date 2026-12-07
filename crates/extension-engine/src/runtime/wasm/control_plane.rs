@@ -978,28 +978,38 @@ impl WorldSessionsHost for WasmHostState {
     }
 }
 
-impl PreferencesHost for WasmHostState {
-    fn read_published_preference(&mut self) -> Result<Option<String>, PublishedPreferenceError> {
+impl WasmHostState {
+    fn read_shared_preference(
+        &mut self,
+        local: bool,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
         if !self.host_access_active || self.world_system_snapshot.is_some() {
             return Err(PublishedPreferenceError::AccessNotActive);
         }
         let (scope, owner) = self
             .preference_owner()
             .map_err(|_| PublishedPreferenceError::AccessNotActive)?;
-        if self
-            .host_access
-            .runtime_context
-            .world_id_for_scope(&scope)
-            .map_err(|_| PublishedPreferenceError::Unavailable)?
-            .is_none()
-        {
-            return Err(PublishedPreferenceError::AccessNotActive);
+        let baseline = scope.as_str() == "host";
+        if !baseline {
+            if self
+                .host_access
+                .runtime_context
+                .world_id_for_scope(&scope)
+                .map_err(|_| PublishedPreferenceError::Unavailable)?
+                .is_none()
+            {
+                return Err(PublishedPreferenceError::AccessNotActive);
+            }
+            self.runtime_permission_owner(RuntimePermission::PublishedPreferenceRead)
+                .map_err(|e| match e {
+                    super::RuntimePermissionCheck::Denied => {
+                        PublishedPreferenceError::PermissionDenied
+                    }
+                    super::RuntimePermissionCheck::Unavailable => {
+                        PublishedPreferenceError::Unavailable
+                    }
+                })?;
         }
-        self.runtime_permission_owner(RuntimePermission::PublishedPreferenceRead)
-            .map_err(|e| match e {
-                super::RuntimePermissionCheck::Denied => PublishedPreferenceError::PermissionDenied,
-                super::RuntimePermissionCheck::Unavailable => PublishedPreferenceError::Unavailable,
-            })?;
         let context = self
             .execution_context
             .as_ref()
@@ -1014,14 +1024,19 @@ impl PreferencesHost for WasmHostState {
                 }
                 _ => PublishedPreferenceError::Unavailable,
             })?;
+        if self.registered_owner() != Some(context.principal.component())
+            || (baseline && read.source != *context)
+        {
+            return Err(PublishedPreferenceError::AccessNotActive);
+        }
         let value = self
             .host_access
             .preferences
             .get(
-                read.source.scope.as_str(),
+                read.partition_scope(local).as_str(),
                 read.source.principal.instance_id.as_str(),
                 read.source.principal.component_id.as_str(),
-                &read.key,
+                &read.partition_key(local),
             )
             .map_err(|_| PublishedPreferenceError::Unavailable)?;
         if value
@@ -1030,18 +1045,26 @@ impl PreferencesHost for WasmHostState {
         {
             return Err(PublishedPreferenceError::MessageTooLarge);
         }
-        self.runtime_permissions
-            .while_granted(&owner, RuntimePermission::PublishedPreferenceRead, || {
-                self.transport.contexts.validate_published_read(&read)
-            })
-            .map_err(|_| PublishedPreferenceError::Unavailable)?
-            .ok_or(PublishedPreferenceError::PermissionDenied)?
-            .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        if baseline {
+            self.transport
+                .contexts
+                .validate_published_read(&read)
+                .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        } else {
+            self.runtime_permissions
+                .while_granted(&owner, RuntimePermission::PublishedPreferenceRead, || {
+                    self.transport.contexts.validate_published_read(&read)
+                })
+                .map_err(|_| PublishedPreferenceError::Unavailable)?
+                .ok_or(PublishedPreferenceError::PermissionDenied)?
+                .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        }
         Ok(value)
     }
 
-    fn compare_exchange_published_preference(
+    fn exchange_shared_preference(
         &mut self,
+        local: bool,
         expected: Option<String>,
         value: Option<String>,
     ) -> Result<(), PublishedPreferenceWriteError> {
@@ -1110,9 +1133,10 @@ impl PreferencesHost for WasmHostState {
             .host_access
             .preferences
             .compare_exchange_published(
+                source.partition_scope(local),
                 &source.source.principal.component(),
                 &source.digest,
-                &source.key,
+                &source.partition_key(local),
                 expected.as_deref(),
                 value.as_deref(),
             )
@@ -1126,7 +1150,31 @@ impl PreferencesHost for WasmHostState {
             Err(Error::Conflict)
         }
     }
+}
 
+impl PreferencesHost for WasmHostState {
+    fn read_published_preference(&mut self) -> Result<Option<String>, PublishedPreferenceError> {
+        self.read_shared_preference(false)
+    }
+    fn read_local_published_preference(
+        &mut self,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
+        self.read_shared_preference(true)
+    }
+    fn compare_exchange_published_preference(
+        &mut self,
+        expected: Option<String>,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        self.exchange_shared_preference(false, expected, value)
+    }
+    fn compare_exchange_local_published_preference(
+        &mut self,
+        expected: Option<String>,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        self.exchange_shared_preference(true, expected, value)
+    }
     fn get(&mut self, key: String) -> Result<Option<String>, PreferenceError> {
         let (scope_id, owner) = self.preference_owner()?;
         if key.len() > self.max_host_message_bytes {

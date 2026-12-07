@@ -36,10 +36,29 @@ impl HostHome {
     /// Lists all persisted consumers, including disabled activations/inactive Worlds.
     /// Trusted native administration only; no global catalog is exposed to guests.
     pub fn list_secret_consumers(&self) -> HostResult<Vec<SecretReadGrant>> {
-        let mut grants = self.load_profile()?.secret_read_grants;
-        for world in self.list_worlds()? {
+        let baseline = self.load_profile()?;
+        let mut grants = baseline.secret_read_grants;
+        let worlds = self.list_worlds()?;
+        for world in &worlds {
             grants.extend(self.load_world_composition(world.id)?.secret_read_grants);
         }
+        // A shared selection is a consumer only while its canonical publisher
+        // and scope still exist. Saved values outlive disconnected consumers.
+        grants.extend(
+            crate::shared_secrets::ManagedSecrets::selected(self)?
+                .shared_consumers()?
+                .into_iter()
+                .filter(|grant| {
+                    baseline
+                        .activations
+                        .iter()
+                        .any(|activation| activation.instance_id == grant.instance_id)
+                        && (grant.scope_id.as_str() == crate::HOST_SCOPE
+                            || worlds.iter().any(|world| {
+                                crate::world_runtime_scope_id(world.id) == grant.scope_id
+                            }))
+                }),
+        );
         Ok(grants)
     }
 

@@ -15,6 +15,10 @@ impl LocalHostAccess {
         prompt: Option<&SecretSlotAuthority>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(), HostAccessError> {
+        if slot.as_str().starts_with("shared.global.") || slot.as_str().starts_with("shared.local.")
+        {
+            return Err(HostAccessError::Rejected);
+        }
         let home = self.home()?;
         let scope = RuntimeScopeId::new(target.scope_id.as_str());
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -112,6 +116,19 @@ impl LocalHostAccess {
         expected: &SecretReadGrant,
         cancelled: &AtomicBool,
     ) -> Result<(), HostAccessError> {
+        if expected.path.as_str().starts_with("shared.global.")
+            || expected.path.as_str().starts_with("shared.local.")
+        {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(HostAccessError::Rejected);
+            }
+            return self
+                .secrets
+                .as_ref()
+                .ok_or(HostAccessError::Unavailable)?
+                .disconnect_shared(expected)
+                .map_err(|_| HostAccessError::Rejected);
+        }
         let home = self.home()?;
         let scope = &expected.scope_id;
         let owner = ComponentRef::new(expected.instance_id.clone(), expected.component_id.clone());

@@ -628,8 +628,11 @@ interface preferences {
     }
 
     /// Reads one explicitly published non-secret preference from the exact active
-    /// baseline counterpart. World ordinary backends only; separately granted.
+    /// baseline counterpart. Local selects the caller scope partition; global is shared.
+    /// World ordinary backends need the separately granted permission.
     read-published-preference: func() -> result<option<string>, published-error>;
+    /// Reads the publisher-owned partition in the authenticated current scope.
+    read-local-published-preference: func() -> result<option<string>, published-error>;
 
     /// Failure while comparing and exchanging the explicitly published value.
     variant published-write-error {
@@ -646,6 +649,8 @@ interface preferences {
     /// Baseline owners write their own published key. World counterparts require
     /// an explicit published-preference-write grant for the exact active publisher.
     compare-exchange-published-preference: func(expected: option<string>, value: option<string>) -> result<_, published-write-error>;
+    /// Exchanges the publisher-owned partition in the authenticated current scope.
+    compare-exchange-local-published-preference: func(expected: option<string>, value: option<string>) -> result<_, published-write-error>;
 }
 
 /// Generic mutation/read boundary for the host baseline composition.

@@ -21,6 +21,8 @@ pub enum RuntimePermission {
     BackgroundTask,
     /// Allows a World backend to read its exact baseline counterpart's published configuration.
     PublishedPreferenceRead,
+    /// Reads a shared credential slot of the exact verified baseline publisher.
+    SharedCredentialRead,
     /// Allows a World backend to exchange its exact baseline counterpart's published configuration.
     PublishedPreferenceWrite,
     /// Allows binding a TCP listener only on the local loopback interface.
@@ -62,6 +64,7 @@ impl fmt::Display for RuntimePermission {
             Self::SecretPrompt => formatter.write_str("secret-prompt"),
             Self::CredentialManage => formatter.write_str("credential-manage"),
             Self::PublishedPreferenceRead => formatter.write_str("published-preference-read"),
+            Self::SharedCredentialRead => formatter.write_str("shared-credential-read"),
             Self::PublishedPreferenceWrite => formatter.write_str("published-preference-write"),
             Self::BackgroundTask => formatter.write_str("background-task"),
             Self::LoopbackListen => formatter.write_str("loopback-listen"),
@@ -104,6 +107,7 @@ impl FromStr for RuntimePermission {
             "secret-prompt" => Ok(Self::SecretPrompt),
             "credential-manage" => Ok(Self::CredentialManage),
             "published-preference-read" => Ok(Self::PublishedPreferenceRead),
+            "shared-credential-read" => Ok(Self::SharedCredentialRead),
             "published-preference-write" => Ok(Self::PublishedPreferenceWrite),
             "background-task" => Ok(Self::BackgroundTask),
             "loopback-listen" => Ok(Self::LoopbackListen),

@@ -113,6 +113,53 @@ impl SecretSlotAuthority {
         Ok(())
     }
 
+    /// Resolves an explicitly shared slot through the exact verified live publisher.
+    /// Ordinary slots retain their existing component-scoped semantics.
+    pub fn shared_namespace(&self, write: bool) -> HostAccessResult<Option<String>> {
+        if crate::execution_context::shared_slot(&self.slot).is_none() {
+            return Ok(None);
+        }
+        self.validate()?;
+        let owner = ComponentRef::new(
+            self.target.instance_id.as_str(),
+            self.target.component_id.as_str(),
+        );
+        let (target, _) = self
+            .control
+            .contexts
+            .policy_identity(&owner)
+            .map_err(identity_error)?;
+        let (source, namespace) = self
+            .control
+            .contexts
+            .shared_credential_source(&target, &self.slot)
+            .map_err(identity_error)?;
+        if !self
+            .control
+            .runtime
+            .has_grant(&owner, RuntimePermission::SharedCredentialRead)
+            .map_err(|_| HostAccessError::Unavailable)?
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        if write
+            && target.scope.as_str() != "host"
+            && (!source.write_requested
+                || !self
+                    .control
+                    .runtime
+                    .has_grant(&owner, RuntimePermission::PublishedPreferenceWrite)
+                    .map_err(|_| HostAccessError::Unavailable)?)
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        self.control
+            .contexts
+            .validate_published_read(&source)
+            .map_err(identity_error)?;
+        Ok(Some(namespace))
+    }
+
     /// Publishes an exact grant only while both captured activations and prompt grant survive.
     pub fn bind(
         &self,

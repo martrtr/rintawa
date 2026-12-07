@@ -31,6 +31,7 @@ fn test_published_preference_compares_raw_strings_and_absence() -> anyhow::Resul
     let (_root, home, activation, owner) = publisher()?;
     let compare = |expected, value| {
         home.compare_exchange_published_preference(
+            &RuntimeScopeId::new(HOST_SCOPE),
             &owner,
             &activation.artifact,
             KEY,
@@ -69,6 +70,7 @@ fn test_published_preference_rejects_busy_or_changed_baseline_selection() -> any
     let (_root, home, activation, owner) = publisher()?;
     let compare = |expected, value| {
         home.compare_exchange_published_preference(
+            &RuntimeScopeId::new(HOST_SCOPE),
             &owner,
             &activation.artifact,
             KEY,
@@ -104,6 +106,7 @@ fn test_published_preference_rejects_busy_or_changed_baseline_selection() -> any
         Some(ORIGINAL)
     );
     assert!(home.compare_exchange_published_preference(
+        &RuntimeScopeId::new(HOST_SCOPE),
         &owner,
         &new_digest,
         KEY,
@@ -118,6 +121,7 @@ fn test_published_preference_contenders_cannot_both_commit() -> anyhow::Result<(
     let (_root, home, activation, owner) = publisher()?;
     let compare = |value| {
         home.compare_exchange_published_preference(
+            &RuntimeScopeId::new(HOST_SCOPE),
             &owner,
             &activation.artifact,
             KEY,
@@ -175,6 +179,7 @@ fn test_published_preference_save_failure_preserves_profile() -> anyhow::Result<
     let (_root, home, activation, owner) = publisher()?;
     let compare = |expected, value| {
         home.compare_exchange_published_preference(
+            &RuntimeScopeId::new(HOST_SCOPE),
             &owner,
             &activation.artifact,
             KEY,
@@ -201,5 +206,37 @@ fn test_published_preference_save_failure_preserves_profile() -> anyhow::Result<
         );
         assert_eq!(std::fs::read(&home.profile_path)?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn published_local_partitions_follow_world_lifecycle() -> anyhow::Result<()> {
+    let (_root, home, activation, owner) = publisher()?;
+    let a = home.create_world()?.id;
+    let b = home.create_world()?.id;
+    let a_scope = world_runtime_scope_id(a);
+    let b_scope = world_runtime_scope_id(b);
+    assert!(home.compare_exchange_published_preference(
+        &a_scope,
+        &owner,
+        &activation.artifact,
+        KEY,
+        None,
+        Some("local A")
+    )?);
+    assert_eq!(
+        home.get_preference(&a_scope, &owner, KEY)?.as_deref(),
+        Some("local A")
+    );
+    assert_eq!(home.get_preference(&b_scope, &owner, KEY)?, None);
+    assert_eq!(
+        home.get_preference(&RuntimeScopeId::new(HOST_SCOPE), &owner, KEY)?,
+        None
+    );
+    let reopened = HostHome::open(home.root())?;
+    assert_eq!(
+        reopened.get_preference(&a_scope, &owner, KEY)?.as_deref(),
+        Some("local A")
+    );
     Ok(())
 }
