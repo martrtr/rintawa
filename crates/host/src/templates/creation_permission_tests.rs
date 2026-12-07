@@ -31,7 +31,6 @@ fn managed_secret_values_and_bindings_are_absent_from_world_exports_and_fresh_co
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let home = HostHome::open(root.path().join("source"))?;
-    home.select_secret_backend(crate::SecretBackend::LocalFile)?;
     let request = installed_fixture(&home)?;
     let created = home.create_world_from_template_with_permissions(&request.to_string())?;
     let sentinel = "synthetic shared export sentinel";

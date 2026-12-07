@@ -1,65 +1,25 @@
-//! Home-local shared entries and an explicitly selected native credential backend.
-
-#[cfg(target_os = "linux")]
-mod files;
-#[cfg(all(test, target_os = "linux"))]
+//! Home-local SQLite credential vault. Values never cross the metadata API.
+#[cfg(test)]
 mod tests;
 
 use crate::{HostHome, HostResult};
-use rintawa_extension_engine::{SecretManager, SecretVault, SystemSecretVault};
+use rintawa_extension_engine::{SecretManager, SecretVault};
 use rintawa_sdk::secrets::{SecretAccessError, SecretPath, SecretValue};
-#[cfg(target_os = "linux")]
-use serde::Deserialize;
-use serde::Serialize;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-use std::sync::Arc;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
-#[cfg(target_os = "linux")]
 const MAX_ENTRIES: usize = 256;
-#[cfg(target_os = "linux")]
 const MAX_LABEL: usize = 128;
-#[cfg(target_os = "linux")]
 const MAX_VALUE: usize = 65536;
-#[cfg(target_os = "linux")]
 const MAX_TOTAL: usize = 16 * 1024 * 1024;
-// A JSON string can encode each source byte as six ASCII bytes (e.g. NUL).
-#[cfg(target_os = "linux")]
-const MAX_RECORD: usize = 6 * (MAX_VALUE + MAX_LABEL) + 4096;
-
-/// Explicit installation-local selection. Changing it never copies credentials.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SecretBackend {
-    /// Platform credentials; legacy direct paths remain account-global.
-    #[default]
-    System,
-    /// Linux plaintext records protected by OS ownership and permissions.
-    LocalFile,
-}
-
-impl SecretBackend {
-    /// Canonical CLI/configuration spelling.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::LocalFile => "local-file",
-        }
-    }
-}
-
-impl std::str::FromStr for SecretBackend {
-    type Err = SecretStorageError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "system" => Ok(Self::System),
-            "local-file" => Ok(Self::LocalFile),
-            _ => Err(SecretStorageError::InvalidInput),
-        }
-    }
-}
+type Result<T> = std::result::Result<T, SecretStorageError>;
 
 /// Trusted-manager metadata. It deliberately contains no value or physical path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -72,18 +32,18 @@ pub struct ManagedSecretEntry {
     pub revision: u64,
     /// Display-only suffix; never the complete value.
     pub suffix: Option<String>,
-    /// Collection namespace derived from an authenticated package and logical slot.
+    /// Collection namespace derived from the exact authenticated component and slot.
     pub collection: Option<String>,
 }
 
 /// Sanitized native administration failures. Backend/record text is never included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SecretStorageError {
-    /// Invalid label, value, revision or backend selection.
+    /// Invalid label, value or revision.
     #[error("invalid secret input (label: 1..128 bytes; value: 1..65536 UTF-8 bytes)")]
     InvalidInput,
-    /// Missing managed entry in the selected backend/home.
-    #[error("shared secret is missing in the selected backend")]
+    /// Missing managed entry in this home.
+    #[error("shared secret is missing in this home")]
     NotFound,
     /// Concurrent administrative edit; inspect current metadata before retrying.
     #[error("shared secret changed; inspect it before retrying")]
@@ -94,70 +54,30 @@ pub enum SecretStorageError {
     /// Ownership, type, permissions, links or parent directories are unsafe.
     #[error("unsafe secret storage ownership, permissions or file type")]
     UnsafeStorage,
-    /// A bounded record or selection is malformed.
+    /// Database data is malformed.
     #[error("secret storage is corrupt")]
     CorruptStorage,
-    /// I/O or platform vault failure, without raw backend diagnostics.
+    /// I/O or database failure, without raw backend diagnostics.
     #[error("secret storage is unavailable")]
     Unavailable,
-    /// Publication completed but its directory sync failed.
-    #[error("secret change was published but durability is unknown; recheck before retrying")]
+    /// SQLite could not confirm commit durability.
+    #[error("secret change durability is unknown; recheck before retrying")]
     DurabilityUnknown,
-    /// Staged value or temporary-file cleanup failed.
-    #[error("secret operation failed and staged data cleanup failed")]
-    CleanupFailed,
 }
 
 /// Optional caller-selected disclosure. Zero (the default) reveals no value bytes.
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SecretDisplay {
     #[serde(default)]
     pub suffix_chars: u8,
 }
-#[cfg(target_os = "linux")]
 impl SecretDisplay {
-    fn validate(self) -> Result<(), SecretStorageError> {
+    fn validate(self) -> Result<()> {
         if self.suffix_chars > 4 {
             Err(SecretStorageError::InvalidInput)
         } else {
             Ok(())
-        }
-    }
-}
-
-// Never derive Debug or expose this record through the manager/bridge API.
-#[cfg(target_os = "linux")]
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    id: Uuid,
-    label: String,
-    revision: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<String>,
-    // System values are outside the file, but still count towards decoded quotas.
-    value_bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    collection: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    suffix: Option<String>,
-    #[serde(default)]
-    display: SecretDisplay,
-}
-
-#[cfg(target_os = "linux")]
-impl Record {
-    fn metadata(&self) -> ManagedSecretEntry {
-        ManagedSecretEntry {
-            id: self.id,
-            label: self.label.clone(),
-            revision: self.revision,
-            suffix: (self.display.suffix_chars > 0)
-                .then(|| self.suffix.clone())
-                .flatten(),
-            collection: self.collection.clone(),
         }
     }
 }
@@ -175,140 +95,232 @@ fn entry_id(path: &SecretPath) -> Option<Uuid> {
 
 #[derive(Clone)]
 pub(crate) struct ManagedSecrets {
-    #[cfg(target_os = "linux")]
-    home: PathBuf,
-    backend: SecretBackend,
-    system: Arc<dyn SecretVault>,
+    path: PathBuf,
+    #[cfg(test)]
+    before_create: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+fn db(_: rusqlite::Error) -> SecretStorageError {
+    SecretStorageError::Unavailable
+}
+
+// Validate top-down: once a parent is protected, another OS user cannot
+// substitute its owned child. Root-owned sticky ancestors (e.g. /tmp) are
+// allowed; the home itself must always be owned by this user and non-shared.
+fn validate_home(home: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = rustix::process::geteuid().as_raw();
+        let ancestors: Vec<_> = home.ancestors().collect();
+        for path in ancestors.into_iter().rev() {
+            let meta =
+                std::fs::symlink_metadata(path).map_err(|_| SecretStorageError::Unavailable)?;
+            let owned = meta.uid() == uid;
+            let root_owned = meta.uid() == 0;
+            let private = meta.mode() & 0o022 == 0;
+            let root_sticky = root_owned && meta.mode() & 0o1000 != 0;
+            if !meta.is_dir()
+                || if path == home {
+                    !owned || !private
+                } else {
+                    !(owned || root_owned) || !(private || root_sticky)
+                }
+            {
+                return Err(SecretStorageError::UnsafeStorage);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Host homes must be private application data directories on platforms
+        // where file access is inherited from the OS (e.g. Windows ACLs).
+        let meta = std::fs::symlink_metadata(home).map_err(|_| SecretStorageError::Unavailable)?;
+        if !meta.is_dir() {
+            return Err(SecretStorageError::UnsafeStorage);
+        }
+    }
+    Ok(())
+}
+
+fn validate_private_directory(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| SecretStorageError::Unavailable)?;
+    if !meta.is_dir() {
+        return Err(SecretStorageError::UnsafeStorage);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o700 || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(SecretStorageError::UnsafeStorage);
+        }
+    }
+    Ok(())
+}
+
+fn validate_private_file(path: &Path, optional: bool) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(SecretStorageError::Unavailable),
+    };
+    if !meta.is_file() {
+        return Err(SecretStorageError::UnsafeStorage);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(SecretStorageError::UnsafeStorage);
+        }
+    }
+    Ok(())
 }
 
 impl ManagedSecrets {
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn test_system(home: PathBuf, vault: Arc<dyn SecretVault>) -> Self {
-        Self {
-            home,
-            backend: SecretBackend::System,
-            system: vault,
+    pub(crate) fn selected(home: &HostHome) -> Result<Self> {
+        validate_home(home.root())?;
+        let directory = home.root().join("credentials");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        match builder.create(&directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(SecretStorageError::Unavailable),
+        }
+        validate_private_directory(&directory)?;
+        let path = directory.join("secrets.sqlite3");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(SecretStorageError::Unavailable),
+        }
+        let store = Self {
+            path,
+            #[cfg(test)]
+            before_create: None,
+        };
+        store
+            .connection()?
+            .execute_batch(
+                "
+            CREATE TABLE IF NOT EXISTS managed (
+                id TEXT PRIMARY KEY NOT NULL, label TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                value TEXT NOT NULL, collection TEXT, suffix TEXT,
+                suffix_chars INTEGER NOT NULL CHECK(suffix_chars BETWEEN 0 AND 4)
+            );
+            CREATE TABLE IF NOT EXISTS direct (
+                path TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL
+            );
+        ",
+            )
+            .map_err(db)?;
+        Ok(store)
     }
 
-    pub(crate) fn selected(home: &HostHome) -> Result<Self, SecretStorageError> {
-        Ok(Self {
-            #[cfg(target_os = "linux")]
-            home: home.root().to_owned(),
-            backend: home.secret_backend()?,
-            system: Arc::new(SystemSecretVault),
-        })
+    fn connection(&self) -> Result<Connection> {
+        let directory = self
+            .path
+            .parent()
+            .ok_or(SecretStorageError::UnsafeStorage)?;
+        validate_home(
+            directory
+                .parent()
+                .ok_or(SecretStorageError::UnsafeStorage)?,
+        )?;
+        validate_private_directory(directory)?;
+        validate_private_file(&self.path, false)?;
+        // SQLite manages its own journal/sidecars, but they share the vault's
+        // confidentiality boundary. An absent (or just removed) sidecar is normal.
+        for name in [
+            "secrets.sqlite3-journal",
+            "secrets.sqlite3-wal",
+            "secrets.sqlite3-shm",
+        ] {
+            validate_private_file(&directory.join(name), true)?;
+        }
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db)?;
+        conn.busy_timeout(Duration::from_millis(250)).map_err(db)?;
+        Ok(conn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_create(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.before_create = Some(Arc::new(hook));
+        self
     }
 
     pub(crate) fn manager(&self) -> SecretManager {
         SecretManager::with_vault(Arc::new(self.clone()))
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn backend_name(&self) -> &'static str {
-        self.backend.as_str()
+        "sqlite"
     }
 
-    #[cfg(target_os = "linux")]
-    fn import_legacy(
-        &self,
-        path: &SecretPath,
-        label: &str,
-    ) -> Result<ManagedSecretEntry, SecretStorageError> {
-        if self.backend != SecretBackend::System {
-            return Err(SecretStorageError::InvalidInput);
+    fn metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedSecretEntry> {
+        let raw: String = row.get(0)?;
+        let id = Uuid::parse_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(ManagedSecretEntry {
+            id,
+            label: row.get(1)?,
+            revision: u64::try_from(row.get::<_, i64>(2)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            collection: row.get(3)?,
+            suffix: row.get(4)?,
+        })
+    }
+
+    pub(crate) fn list(&self) -> Result<Vec<ManagedSecretEntry>> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT id,label,revision,collection,suffix FROM managed ORDER BY id")
+            .map_err(db)?;
+        stmt.query_map([], Self::metadata)
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)
+    }
+
+    fn quota(conn: &Connection, old: usize, added: usize, creating: bool) -> Result<()> {
+        let (count, bytes): (i64, i64) = conn
+            .query_row(
+                "SELECT count(*),coalesce(sum(length(CAST(value AS BLOB))),0) FROM managed",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db)?;
+        let count = usize::try_from(count).map_err(|_| SecretStorageError::CorruptStorage)?;
+        let bytes = usize::try_from(bytes).map_err(|_| SecretStorageError::CorruptStorage)?;
+        if (creating && count >= MAX_ENTRIES) || bytes.saturating_sub(old) + added > MAX_TOTAL {
+            return Err(SecretStorageError::QuotaExceeded);
         }
-        let value = self
-            .system
-            .load(path)
-            .map_err(|_| SecretStorageError::Unavailable)?
-            .ok_or(SecretStorageError::NotFound)?;
-        self.create(label, &value)
+        Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn directory(&self, create: bool) -> Result<Option<files::Directory>, SecretStorageError> {
-        let Some(root) = files::Directory::credentials(&self.home, create)? else {
-            return Ok(None);
-        };
-        root.child(self.backend.as_str(), create)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn records(&self, directory: &files::Directory) -> Result<Vec<Record>, SecretStorageError> {
-        let mut records = Vec::new();
-        let mut total = 0usize;
-        for name in directory.names()? {
-            if name.starts_with(".tmp_") {
-                continue;
-            }
-            let id = Uuid::parse_str(&name).map_err(|_| SecretStorageError::CorruptStorage)?;
-            if name != id.simple().to_string() || records.len() >= MAX_ENTRIES {
-                return Err(SecretStorageError::CorruptStorage);
-            }
-            let record = self
-                .read_record(directory, id)?
-                .ok_or(SecretStorageError::CorruptStorage)?;
-            total += record.value_bytes;
-            if total > MAX_TOTAL {
-                return Err(SecretStorageError::CorruptStorage);
-            }
-            records.push(record);
-        }
-        Ok(records)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn read_record(
-        &self,
-        directory: &files::Directory,
-        id: Uuid,
-    ) -> Result<Option<Record>, SecretStorageError> {
-        let Some(bytes) = directory.read(&id.simple().to_string(), MAX_RECORD)? else {
-            return Ok(None);
-        };
-        let record: Record =
-            serde_json::from_slice(&bytes).map_err(|_| SecretStorageError::CorruptStorage)?;
-        if record.id != id
-            || record.revision == 0
-            || record.label.is_empty()
-            || record.label.len() > MAX_LABEL
-            || !(1..=MAX_VALUE).contains(&record.value_bytes)
-            || match self.backend {
-                SecretBackend::LocalFile => {
-                    record.value.as_ref().map(String::len) != Some(record.value_bytes)
-                }
-                SecretBackend::System => record.value.is_some(),
-            }
-        {
-            return Err(SecretStorageError::CorruptStorage);
-        }
-        Ok(Some(record))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn list(&self) -> Result<Vec<ManagedSecretEntry>, SecretStorageError> {
-        let Some(directory) = self.directory(false)? else {
-            return Ok(Vec::new());
-        };
-        let _lock = directory.lock()?;
-        Ok(self
-            .records(&directory)?
-            .iter()
-            .map(Record::metadata)
-            .collect())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn create(
-        &self,
-        label: &str,
-        value: &SecretValue,
-    ) -> Result<ManagedSecretEntry, SecretStorageError> {
+    pub(crate) fn create(&self, label: &str, value: &SecretValue) -> Result<ManagedSecretEntry> {
         self.create_in(label, value, None, false, SecretDisplay::default())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn create_in(
         &self,
         label: &str,
@@ -316,79 +328,59 @@ impl ManagedSecrets {
         collection: Option<&str>,
         automatic: bool,
         display: SecretDisplay,
-    ) -> Result<ManagedSecretEntry, SecretStorageError> {
+    ) -> Result<ManagedSecretEntry> {
         validate_input(label, value)?;
         display.validate()?;
-        let directory = self
-            .directory(true)?
-            .ok_or(SecretStorageError::Unavailable)?;
-        let _lock = directory.lock()?;
-        directory.reclaim()?;
-        let records = self.records(&directory)?;
-        if records.len() >= MAX_ENTRIES
-            || records.iter().map(|r| r.value_bytes).sum::<usize>() + value.expose_secret().len()
-                > MAX_TOTAL
-        {
-            return Err(SecretStorageError::QuotaExceeded);
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_create {
+            hook();
         }
+        Self::quota(&tx, 0, value.expose_secret().len(), true)?;
         let mut name = label.to_owned();
         if automatic {
             let mut number = 1;
-            while records
-                .iter()
-                .any(|r| r.collection.as_deref() == collection && r.label == name)
+            while tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM managed WHERE collection IS ?1 AND label = ?2)",
+                    params![collection, name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db)?
             {
                 number += 1;
                 name = format!("{label} {number}");
-            }
-            if name.len() > MAX_LABEL {
-                return Err(SecretStorageError::InvalidInput);
+                if name.len() > MAX_LABEL {
+                    return Err(SecretStorageError::InvalidInput);
+                }
             }
         }
-        let record = Record {
+        let entry = ManagedSecretEntry {
             id: Uuid::new_v4(),
             label: name,
             revision: 1,
-            value: (self.backend == SecretBackend::LocalFile)
-                .then(|| value.expose_secret().to_owned()),
-            value_bytes: value.expose_secret().len(),
             collection: collection.map(str::to_owned),
             suffix: display_suffix(value, display),
-            display,
         };
-        // A collision is never treated as authorization to replace an old entry.
-        if self.read_record(&directory, record.id)?.is_some() {
-            return Err(SecretStorageError::RevisionConflict);
-        }
-        if self.backend == SecretBackend::System {
-            self.system
-                .store(&entry_path(record.id), value)
-                .map_err(|_| SecretStorageError::Unavailable)?;
-        }
-        if let Err(error) = write_record(&directory, &record) {
-            if self.backend == SecretBackend::System
-                && error != SecretStorageError::DurabilityUnknown
-                && self.system.delete(&entry_path(record.id)).is_err()
-            {
-                return Err(SecretStorageError::CleanupFailed);
-            }
-            return Err(error);
-        }
-        Ok(record.metadata())
+        tx.execute("INSERT INTO managed(id,label,revision,value,collection,suffix,suffix_chars) VALUES (?1,?2,1,?3,?4,?5,?6)",params![entry.id.to_string(),entry.label,value.expose_secret(),entry.collection,entry.suffix,display.suffix_chars]).map_err(db)?;
+        tx.commit()
+            .map_err(|_| SecretStorageError::DurabilityUnknown)?;
+        Ok(entry)
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn edit(
         &self,
         id: Uuid,
         revision: u64,
         label: Option<&str>,
         value: Option<&SecretValue>,
-    ) -> Result<ManagedSecretEntry, SecretStorageError> {
+    ) -> Result<ManagedSecretEntry> {
         self.edit_in(id, revision, label, value, None, None)
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn edit_in(
         &self,
         id: Uuid,
@@ -397,167 +389,140 @@ impl ManagedSecrets {
         value: Option<&SecretValue>,
         collection: Option<&str>,
         display: Option<SecretDisplay>,
-    ) -> Result<ManagedSecretEntry, SecretStorageError> {
-        if let Some(display) = display {
-            display.validate()?;
-            if display.suffix_chars > 0 && value.is_none() {
+    ) -> Result<ManagedSecretEntry> {
+        if let Some(d) = display {
+            d.validate()?;
+            if d.suffix_chars > 0 && value.is_none() {
                 return Err(SecretStorageError::InvalidInput);
             }
         }
-        let directory = self.directory(false)?.ok_or(SecretStorageError::NotFound)?;
-        let _lock = directory.lock()?;
-        directory.reclaim()?;
-        let records = self.records(&directory)?;
-        let mut record = self
-            .read_record(&directory, id)?
-            .ok_or(SecretStorageError::NotFound)?;
-        if collection.is_some() && record.collection.as_deref() != collection {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let (mut entry, old_bytes, old_display) = tx.query_row("SELECT id,label,revision,collection,suffix,length(CAST(value AS BLOB)),suffix_chars FROM managed WHERE id=?1", [id.to_string()], |r| Ok((Self::metadata(r)?,r.get::<_,i64>(5)?,SecretDisplay{suffix_chars:r.get(6)?}))).optional().map_err(db)?.ok_or(SecretStorageError::NotFound)?;
+        if collection.is_some() && entry.collection.as_deref() != collection {
             return Err(SecretStorageError::NotFound);
         }
-        if record.revision != revision {
+        if entry.revision != revision {
             return Err(SecretStorageError::RevisionConflict);
-        }
-        if let Some(display) = display {
-            record.display = display;
-            if display.suffix_chars == 0 {
-                record.suffix = None;
-            }
         }
         if let Some(label) = label {
             if label.is_empty() || label.len() > MAX_LABEL {
                 return Err(SecretStorageError::InvalidInput);
             }
-            record.label = label.to_owned();
+            entry.label = label.to_owned();
+        }
+        let display = display.unwrap_or(old_display);
+        if display.suffix_chars == 0 {
+            entry.suffix = None;
         }
         if let Some(value) = value {
-            validate_input(&record.label, value)?;
-            if records.iter().map(|r| r.value_bytes).sum::<usize>() - record.value_bytes
-                + value.expose_secret().len()
-                > MAX_TOTAL
-            {
-                return Err(SecretStorageError::QuotaExceeded);
-            }
-            record.suffix = display_suffix(value, record.display);
-            record.value_bytes = value.expose_secret().len();
-            record.value = (self.backend == SecretBackend::LocalFile)
-                .then(|| value.expose_secret().to_owned());
+            validate_input(&entry.label, value)?;
+            Self::quota(
+                &tx,
+                usize::try_from(old_bytes).map_err(|_| SecretStorageError::CorruptStorage)?,
+                value.expose_secret().len(),
+                false,
+            )?;
+            entry.suffix = display_suffix(value, display);
         }
-        record.revision = record
-            .revision
+        entry.revision = revision
             .checked_add(1)
             .ok_or(SecretStorageError::InvalidInput)?;
-        if let Some(value) = value.filter(|_| self.backend == SecretBackend::System) {
-            self.system
-                .store(&entry_path(id), value)
-                .map_err(|_| SecretStorageError::Unavailable)?;
-            // The keyring has committed independently. File failure cannot roll it back.
-            write_record(&directory, &record).map_err(|_| SecretStorageError::DurabilityUnknown)?;
-        } else {
-            write_record(&directory, &record)?;
-        }
-        Ok(record.metadata())
+        tx.execute("UPDATE managed SET label=?2,revision=?3,value=coalesce(?4,value),suffix=?5,suffix_chars=?6 WHERE id=?1",params![id.to_string(),entry.label,i64::try_from(entry.revision).map_err(|_| SecretStorageError::InvalidInput)?,value.map(SecretValue::expose_secret),entry.suffix,display.suffix_chars]).map_err(db)?;
+        tx.commit()
+            .map_err(|_| SecretStorageError::DurabilityUnknown)?;
+        Ok(entry)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn remove(&self, id: Uuid, revision: u64) -> Result<(), SecretStorageError> {
+    pub(crate) fn remove(&self, id: Uuid, revision: u64) -> Result<()> {
         self.remove_in(id, revision, None)
     }
-
-    #[cfg(target_os = "linux")]
     pub(crate) fn remove_in(
         &self,
         id: Uuid,
         revision: u64,
         collection: Option<&str>,
-    ) -> Result<(), SecretStorageError> {
-        let directory = self.directory(false)?.ok_or(SecretStorageError::NotFound)?;
-        let _lock = directory.lock()?;
-        directory.reclaim()?;
-        let record = self
-            .read_record(&directory, id)?
+    ) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let entry = tx
+            .query_row(
+                "SELECT id,label,revision,collection,suffix FROM managed WHERE id=?1",
+                [id.to_string()],
+                Self::metadata,
+            )
+            .optional()
+            .map_err(db)?
             .ok_or(SecretStorageError::NotFound)?;
-        if collection.is_some() && record.collection.as_deref() != collection {
+        if collection.is_some() && entry.collection.as_deref() != collection {
             return Err(SecretStorageError::NotFound);
         }
-        if record.revision != revision {
+        if entry.revision != revision {
             return Err(SecretStorageError::RevisionConflict);
         }
-        // Remove metadata first: even failed keyring cleanup cannot expose the deleted entry.
-        directory.unlink(&id.simple().to_string())?;
-        if self.backend == SecretBackend::System {
-            self.system
-                .delete(&entry_path(id))
-                .map_err(|_| SecretStorageError::CleanupFailed)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn load_entry(&self, id: Uuid) -> Result<Option<SecretValue>, SecretStorageError> {
-        let Some(directory) = self.directory(false)? else {
-            return Ok(None);
-        };
-        let Some(record) = self.read_record(&directory, id)? else {
-            return Ok(None);
-        };
-        match self.backend {
-            SecretBackend::LocalFile => Ok(record.value.map(SecretValue::new)),
-            SecretBackend::System => self
-                .system
-                .load(&entry_path(id))
-                .map_err(|_| SecretStorageError::Unavailable),
-        }
+        tx.execute("DELETE FROM managed WHERE id=?1", [id.to_string()])
+            .map_err(db)?;
+        tx.commit()
+            .map_err(|_| SecretStorageError::DurabilityUnknown)
     }
 }
 
 impl SecretVault for ManagedSecrets {
-    fn store(&self, path: &SecretPath, value: &SecretValue) -> Result<(), SecretAccessError> {
-        // Legacy direct paths remain system-only, including pre-existing names.
-        if self.backend != SecretBackend::System {
+    fn store(
+        &self,
+        path: &SecretPath,
+        value: &SecretValue,
+    ) -> std::result::Result<(), SecretAccessError> {
+        if entry_id(path).is_some() || !(1..=MAX_VALUE).contains(&value.expose_secret().len()) {
             return Err(SecretAccessError::Unavailable);
         }
-        self.system.store(path, value)
+        self.connection().map_err(|_|SecretAccessError::Unavailable)?.execute("INSERT INTO direct(path,value) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET value=excluded.value",params![path.as_str(),value.expose_secret()]).map_err(|_|SecretAccessError::Unavailable)?;
+        Ok(())
     }
-
-    fn load(&self, path: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
-        if self.backend == SecretBackend::System {
-            self.system.load(path)
-        } else {
-            Err(SecretAccessError::Unavailable)
-        }
+    fn load(
+        &self,
+        path: &SecretPath,
+    ) -> std::result::Result<Option<SecretValue>, SecretAccessError> {
+        self.connection()
+            .map_err(|_| SecretAccessError::Unavailable)?
+            .query_row(
+                "SELECT value FROM direct WHERE path=?1",
+                [path.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map(|v| v.map(SecretValue::new))
+            .map_err(|_| SecretAccessError::Unavailable)
     }
-
-    fn load_bound(&self, entry: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
-        let id = entry_id(entry).ok_or(SecretAccessError::Unavailable)?;
-        #[cfg(target_os = "linux")]
-        return self
-            .load_entry(id)
-            .map_err(|_| SecretAccessError::Unavailable);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = id;
-            return Err(SecretAccessError::Unavailable);
-        }
+    fn load_bound(
+        &self,
+        path: &SecretPath,
+    ) -> std::result::Result<Option<SecretValue>, SecretAccessError> {
+        let id = entry_id(path).ok_or(SecretAccessError::Unavailable)?;
+        self.connection()
+            .map_err(|_| SecretAccessError::Unavailable)?
+            .query_row(
+                "SELECT value FROM managed WHERE id=?1",
+                [id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map(|v| v.map(SecretValue::new))
+            .map_err(|_| SecretAccessError::Unavailable)
     }
-
-    fn delete(&self, path: &SecretPath) -> Result<bool, SecretAccessError> {
-        if self.backend != SecretBackend::System {
-            return Err(SecretAccessError::Unavailable);
-        }
-        self.system.delete(path)
+    fn delete(&self, path: &SecretPath) -> std::result::Result<bool, SecretAccessError> {
+        self.connection()
+            .map_err(|_| SecretAccessError::Unavailable)?
+            .execute("DELETE FROM direct WHERE path=?1", [path.as_str()])
+            .map(|n| n != 0)
+            .map_err(|_| SecretAccessError::Unavailable)
     }
 }
 
-#[cfg(target_os = "linux")]
-fn write_record(directory: &files::Directory, record: &Record) -> Result<(), SecretStorageError> {
-    let bytes = serde_json::to_vec(record).map_err(|_| SecretStorageError::Unavailable)?;
-    if bytes.len() > MAX_RECORD {
-        return Err(SecretStorageError::InvalidInput);
-    }
-    directory.write(&record.id.simple().to_string(), &bytes)
-}
-
-#[cfg(target_os = "linux")]
 fn display_suffix(value: &SecretValue, display: SecretDisplay) -> Option<String> {
     let text = value.expose_secret();
     let count = usize::from(display.suffix_chars);
@@ -572,8 +537,7 @@ fn display_suffix(value: &SecretValue, display: SecretDisplay) -> Option<String>
     })
 }
 
-#[cfg(target_os = "linux")]
-fn validate_input(label: &str, value: &SecretValue) -> Result<(), SecretStorageError> {
+fn validate_input(label: &str, value: &SecretValue) -> Result<()> {
     if label.is_empty()
         || label.len() > MAX_LABEL
         || !(1..=MAX_VALUE).contains(&value.expose_secret().len())
@@ -584,67 +548,17 @@ fn validate_input(label: &str, value: &SecretValue) -> Result<(), SecretStorageE
 }
 
 impl HostHome {
-    /// Explicitly copies one legacy system path into a new managed system entry.
-    /// Leaves the original value and its existing readers unchanged.
-    #[cfg(target_os = "linux")]
-    pub fn import_legacy_secret(
-        &self,
-        path: &SecretPath,
-        label: &str,
-    ) -> HostResult<ManagedSecretEntry> {
-        Ok(ManagedSecrets::selected(self)?.import_legacy(path, label)?)
-    }
-
-    /// Reads the explicit home-local selection; absent configuration means system.
-    pub fn secret_backend(&self) -> Result<SecretBackend, SecretStorageError> {
-        #[cfg(target_os = "linux")]
-        {
-            let Some(directory) = files::Directory::credentials(self.root(), false)? else {
-                return Ok(SecretBackend::System);
-            };
-            let Some(bytes) = directory.read("backend", 16)? else {
-                return Ok(SecretBackend::System);
-            };
-            let text =
-                std::str::from_utf8(&bytes).map_err(|_| SecretStorageError::CorruptStorage)?;
-            text.parse().map_err(|_| SecretStorageError::CorruptStorage)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(SecretBackend::System)
-        }
-    }
-
-    /// Explicitly selects a backend for future managers/startups. No migration or fallback.
-    pub fn select_secret_backend(&self, backend: SecretBackend) -> Result<(), SecretStorageError> {
-        #[cfg(target_os = "linux")]
-        {
-            let directory = files::Directory::credentials(self.root(), true)?
-                .ok_or(SecretStorageError::Unavailable)?;
-            let _lock = directory.lock()?;
-            directory.reclaim()?;
-            directory.write("backend", backend.as_str().as_bytes())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = backend;
-            Err(SecretStorageError::Unavailable)
-        }
-    }
-
-    /// Constructs the same explicitly selected backend used by native administration.
+    /// Constructs the same home-local vault used by native administration.
     pub fn secret_manager(&self) -> HostResult<SecretManager> {
         Ok(ManagedSecrets::selected(self)?.manager())
     }
 
     /// Lists metadata only for the trusted native manager, never for an extension.
-    #[cfg(target_os = "linux")]
     pub fn list_shared_secrets(&self) -> HostResult<Vec<ManagedSecretEntry>> {
         Ok(ManagedSecrets::selected(self)?.list()?)
     }
 
     /// Creates a new shared entry without approving any consumer.
-    #[cfg(target_os = "linux")]
     pub fn create_shared_secret(
         &self,
         label: &str,
@@ -654,7 +568,6 @@ impl HostHome {
     }
 
     /// Renames an entry without changing its identity, value or bindings.
-    #[cfg(target_os = "linux")]
     pub fn rename_shared_secret(
         &self,
         id: Uuid,
@@ -665,7 +578,6 @@ impl HostHome {
     }
 
     /// Replaces a value for all readers. Native UI must explain this before consent.
-    #[cfg(target_os = "linux")]
     pub fn replace_shared_secret(
         &self,
         id: Uuid,
@@ -676,7 +588,6 @@ impl HostHome {
     }
 
     /// Deletes the entry; existing consumer bindings remain visibly missing.
-    #[cfg(target_os = "linux")]
     pub fn delete_shared_secret(&self, id: Uuid, revision: u64) -> HostResult<()> {
         Ok(ManagedSecrets::selected(self)?.remove(id, revision)?)
     }

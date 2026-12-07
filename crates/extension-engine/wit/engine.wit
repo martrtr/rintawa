@@ -393,7 +393,8 @@ interface artifact-store {
     }
 
     /// Host-only inventory, requiring composition-read. At most 32 results,
-    /// strictly after the optional opaque key. Not a pinned snapshot or integrity check.
+    /// newest local CAS publication first, strictly after the optional opaque
+    /// key (at most 96 bytes). Not a pinned snapshot or integrity check.
     list-rtw: func(after: option<string>, limit: u32) -> result<list<stored-artifact>, error>;
 
     /// Failure reading one exact local archive member.

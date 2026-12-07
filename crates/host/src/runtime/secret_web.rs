@@ -151,7 +151,6 @@ fn storage(e: SecretStorageError) -> String {
         SecretStorageError::RevisionConflict => "revision-conflict",
         SecretStorageError::QuotaExceeded => "quota-exceeded",
         SecretStorageError::DurabilityUnknown => "durability-unknown",
-        SecretStorageError::CleanupFailed => "cleanup-failed",
         _ => "unavailable",
     }
     .into()

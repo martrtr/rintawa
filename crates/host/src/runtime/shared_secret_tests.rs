@@ -146,7 +146,6 @@ fn two_extensions_share_rotation_restart_rebind_and_disconnect_without_foreign_a
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let home = HostHome::open(root.path().join("home"))?;
-    home.select_secret_backend(crate::SecretBackend::LocalFile)?;
     let world = home.create_world()?.id;
     let scope = world_runtime_scope_id(world);
     let observed = Observed::default();

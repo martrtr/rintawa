@@ -269,3 +269,38 @@ fn test_should_keep_invalid_inventory_rows_without_trusting_advisory_metadata() 
     assert!(store.digests_bounded(2).is_err()); // Existing strict readers stay strict.
     Ok(())
 }
+
+#[test]
+fn inventory_orders_distinct_builds_by_local_publication_time() -> Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = TempDir::new()?;
+    let store = ArtifactStore::open(root.path().join("store"), RtwLimits::default())?;
+    let mut builds = Vec::new();
+    for n in 0..3 {
+        let source = build_artifact(&root, &format!("build-{n}"))?;
+        let artifact = store.import(&source)?;
+        builds.push((source, artifact.digest().clone()));
+    }
+    // Fixed timestamps make order independent of filesystem clock granularity
+    // or digest ordering. Two tied rows must still have unique ordered keys.
+    for (index, (_, digest)) in builds.iter().enumerate() {
+        let time = UNIX_EPOCH + Duration::from_secs(1 + (index != 0) as u64);
+        fs::File::options()
+            .write(true)
+            .open(stored_path(&store, &digest.hex()))?
+            .set_times(fs::FileTimes::new().set_modified(time))?;
+    }
+    let before = store.inventory_entries_bounded(3)?;
+    assert_eq!(before[2].digest.as_ref(), Some(&builds[0].1));
+    assert!(before.windows(2).all(|rows| rows[0].key < rows[1].key));
+    assert!(before.iter().all(|row| row.key.len() <= 96));
+    store.import(&builds[0].0)?;
+    let after = store.inventory_entries_bounded(3)?;
+    assert_eq!(
+        before.iter().map(|row| &row.key).collect::<Vec<_>>(),
+        after.iter().map(|row| &row.key).collect::<Vec<_>>(),
+        "an identical reimport must not change inventory recency"
+    );
+    Ok(())
+}

@@ -66,7 +66,7 @@ pub struct ImportedArtifact {
 /// One advisory local archive row; integrity is verified separately on admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredArtifact {
-    /// Stable opaque inventory cursor key, including invalid entries.
+    /// Opaque newest-first inventory cursor key, including invalid entries.
     pub key: String,
     /// Canonical exact digest, absent for malformed filenames.
     pub digest: Option<String>,

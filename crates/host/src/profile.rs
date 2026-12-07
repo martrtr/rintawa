@@ -280,7 +280,7 @@ pub struct SecretReadGrant {
     pub component_id: ComponentId,
     /// One canonical secret path. Wildcards cannot be persisted here.
     pub path: SecretPath,
-    /// Optional managed entry, absent for legacy direct-path approvals.
+    /// Optional managed entry, absent for direct-path approvals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_id: Option<Uuid>,
 }

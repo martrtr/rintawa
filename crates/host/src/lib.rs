@@ -51,7 +51,7 @@ pub use profile::{
     RuntimePermissionGrant, SecretReadGrant,
 };
 pub use runtime::HostRuntime;
-pub use shared_secrets::{ManagedSecretEntry, SecretBackend, SecretStorageError};
+pub use shared_secrets::{ManagedSecretEntry, SecretStorageError};
 pub use templates::{CreatedTemplateWorld, PackageInstallResult, TemplateSummary};
 use world_metadata::WorldMetadata;
 pub use world_metadata::{MAX_WORLD_DESCRIPTION_BYTES, MAX_WORLD_TITLE_BYTES};

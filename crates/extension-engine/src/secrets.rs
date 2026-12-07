@@ -12,15 +12,10 @@ use std::{
     },
 };
 
-use keyring::Entry;
 use rintawa_sdk::{
     contracts::ComponentRef,
     secrets::{SecretAccessError, SecretPath, SecretPathPattern, SecretValue},
 };
-use tracing::warn;
-
-/// The credential-store service name reserved for Rintawa secrets.
-pub const KEYRING_SERVICE_NAME: &str = "rintawa";
 
 /// A trusted host interface for durable secret storage.
 ///
@@ -33,7 +28,7 @@ pub trait SecretVault: Send + Sync {
     /// Loads one secret, returning `None` when it has not been configured.
     fn load(&self, path: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError>;
 
-    /// Loads a binding's storage key, distinct from a legacy direct path.
+    /// Loads a binding's storage key, distinct from a direct path.
     /// Simple vaults may resolve both identically; managed vaults check local metadata.
     fn load_bound(&self, entry: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
         self.load(entry)
@@ -43,42 +38,17 @@ pub trait SecretVault: Send + Sync {
     fn delete(&self, path: &SecretPath) -> Result<bool, SecretAccessError>;
 }
 
-/// A platform credential-store implementation for production Rintawa hosts.
-#[derive(Debug, Default)]
-pub struct SystemSecretVault;
-
-impl SystemSecretVault {
-    fn entry(path: &SecretPath) -> Result<Entry, SecretAccessError> {
-        Entry::new(KEYRING_SERVICE_NAME, path.as_str()).map_err(|_| Self::unavailable("open"))
+/// Standalone engines have no persistent native vault unless the Host supplies one.
+struct UnavailableVault;
+impl SecretVault for UnavailableVault {
+    fn store(&self, _: &SecretPath, _: &SecretValue) -> Result<(), SecretAccessError> {
+        Err(SecretAccessError::Unavailable)
     }
-
-    fn unavailable(operation: &str) -> SecretAccessError {
-        warn!(operation, "OS credential store operation failed");
-        SecretAccessError::Unavailable
+    fn load(&self, _: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
+        Err(SecretAccessError::Unavailable)
     }
-}
-
-impl SecretVault for SystemSecretVault {
-    fn store(&self, path: &SecretPath, value: &SecretValue) -> Result<(), SecretAccessError> {
-        Self::entry(path)?
-            .set_password(value.expose_secret())
-            .map_err(|_| Self::unavailable("store"))
-    }
-
-    fn load(&self, path: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
-        match Self::entry(path)?.get_password() {
-            Ok(value) => Ok(Some(SecretValue::new(value))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(Self::unavailable("load")),
-        }
-    }
-
-    fn delete(&self, path: &SecretPath) -> Result<bool, SecretAccessError> {
-        match Self::entry(path)?.delete_credential() {
-            Ok(()) => Ok(true),
-            Err(keyring::Error::NoEntry) => Ok(false),
-            Err(_) => Err(Self::unavailable("delete")),
-        }
+    fn delete(&self, _: &SecretPath) -> Result<bool, SecretAccessError> {
+        Err(SecretAccessError::Unavailable)
     }
 }
 
@@ -130,7 +100,7 @@ pub(crate) struct SecretGrants {
     pub(crate) revision: u64,
 }
 
-/// Shared system vault and owner-scoped live read policy.
+/// Shared Host vault and owner-scoped live read policy.
 #[derive(Clone)]
 pub struct SecretManager {
     vault: Arc<dyn SecretVault>,
@@ -140,16 +110,11 @@ pub struct SecretManager {
 
 impl Default for SecretManager {
     fn default() -> Self {
-        Self::system()
+        Self::with_vault(Arc::new(UnavailableVault))
     }
 }
 
 impl SecretManager {
-    /// Creates a manager backed by the user's platform credential store.
-    pub fn system() -> Self {
-        Self::with_vault(Arc::new(SystemSecretVault))
-    }
-
     /// Creates a manager with a host-supplied durable or test vault.
     pub fn with_vault(vault: Arc<dyn SecretVault>) -> Self {
         Self {

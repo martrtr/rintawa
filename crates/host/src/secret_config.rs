@@ -43,7 +43,7 @@ impl HostHome {
         Ok(grants)
     }
 
-    /// Stores a legacy direct path in the explicitly selected backend.
+    /// Stores a home-local direct path in the credential database.
     /// This is a native administrator API, unavailable to guests and browser channels.
     pub fn store_secret(&self, path: &SecretPath, value: &SecretValue) -> HostResult<()> {
         self.secret_manager()?.store(path, value)?;

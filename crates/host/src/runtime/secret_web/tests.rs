@@ -1,6 +1,6 @@
 //! Worker admission, write-only results, prompt ownership and revocation.
 use super::*;
-use crate::{HOST_SCOPE, HostRuntime, SecretBackend};
+use crate::{HOST_SCOPE, HostRuntime};
 use rintawa_extension_engine::{LivePolicyChange, LivePolicyDelta};
 use rintawa_sdk::{
     contracts::ComponentRef, runtime_permissions::RuntimePermission, types::RuntimeScopeId,
@@ -17,7 +17,6 @@ struct Fixture {
 fn fixture() -> anyhow::Result<Fixture> {
     let root = tempfile::tempdir()?;
     let home = crate::HostHome::open(root.path().join("home"))?;
-    home.select_secret_backend(SecretBackend::LocalFile)?;
     let source = root.path().join("source");
     std::fs::create_dir(&source)?;
     std::fs::write(
@@ -258,42 +257,25 @@ fn retained_limits_and_strict_envelopes_are_checked_before_side_effects() -> any
 
 #[test]
 fn release_during_blocked_admitted_io_is_nonblocking_and_stays_charged() -> anyhow::Result<()> {
-    use rintawa_extension_engine::SecretVault;
-    use rintawa_sdk::secrets::SecretAccessError;
     use std::sync::mpsc;
-    struct Held {
-        entered: mpsc::SyncSender<()>,
-        resume: Mutex<mpsc::Receiver<()>>,
-    }
-    impl SecretVault for Held {
-        fn store(&self, _: &SecretPath, _: &SecretValue) -> Result<(), SecretAccessError> {
-            self.entered.send(()).unwrap();
-            self.resume
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(10))
-                .unwrap();
-            Ok(())
-        }
-        fn load(&self, _: &SecretPath) -> Result<Option<SecretValue>, SecretAccessError> {
-            Ok(None)
-        }
-        fn delete(&self, _: &SecretPath) -> Result<bool, SecretAccessError> {
-            Ok(true)
-        }
-    }
     let f = fixture()?;
     let current = access(&f);
     let (entered, arrived) = mpsc::sync_channel(1);
     let (resume, blocked) = mpsc::channel();
     let native = Arc::new(LocalHostAccess {
-        secrets: Some(crate::shared_secrets::ManagedSecrets::test_system(
-            f.home.root().to_owned(),
-            Arc::new(Held {
-                entered,
-                resume: Mutex::new(blocked),
+        secrets: Some(
+            crate::shared_secrets::ManagedSecrets::selected(&f.home)?.hold_create({
+                let blocked = Mutex::new(blocked);
+                move || {
+                    entered.send(()).unwrap();
+                    blocked
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
             }),
-        )),
+        ),
         live_policy: Mutex::new(Some(current.policy_control().unwrap())),
         ..LocalHostAccess::new(
             f.home.root(),

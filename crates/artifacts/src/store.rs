@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use sha2::{Digest, Sha256};
@@ -45,7 +46,7 @@ impl ArtifactImport {
 /// One advisory directory entry, not proof of artifact integrity.
 #[derive(Debug, Clone)]
 pub struct ArtifactInventoryEntry {
-    /// Stable opaque paging key, including for malformed filenames.
+    /// Opaque newest-first paging key, including for malformed filenames.
     pub key: String,
     /// Canonical digest when the filename identifies an artifact.
     pub digest: Option<ArtifactDigest>,
@@ -301,6 +302,18 @@ impl ArtifactStore {
             } else {
                 Some("noncanonical artifact filename")
             };
+            // CAS publishes new immutable bytes with a new file mtime. An
+            // identical reimport leaves that file (and its time) untouched.
+            // Unknown times sort last; the original key breaks ties.
+            let nanos = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| {
+                    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+                });
+            let key = format!("{:016x}:{key}", u64::MAX - nanos);
             rows.push(ArtifactInventoryEntry { key, digest, error });
         }
         rows.sort_by(|a, b| a.key.cmp(&b.key));

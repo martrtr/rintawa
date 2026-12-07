@@ -96,7 +96,7 @@ impl ArtifactStoreHost for WasmHostState {
                 RuntimePermissionCheck::Denied => ArtifactStoreError::PermissionDenied,
                 RuntimePermissionCheck::Unavailable => ArtifactStoreError::Unavailable,
             })?;
-        if !(1..=32).contains(&limit) || after.as_ref().is_some_and(|s| s.len() > 80) {
+        if !(1..=32).contains(&limit) || after.as_ref().is_some_and(|s| s.len() > 96) {
             return Err(ArtifactStoreError::Rejected);
         }
         let rows = self

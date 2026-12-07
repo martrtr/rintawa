@@ -3408,7 +3408,7 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
                 Err(ArtifactStoreError::Rejected)
             ));
             assert!(matches!(
-                ArtifactStoreHost::list_rtw(&mut state, Some("x".repeat(81)), 1),
+                ArtifactStoreHost::list_rtw(&mut state, Some("x".repeat(97)), 1),
                 Err(ArtifactStoreError::Rejected)
             ));
         } else {

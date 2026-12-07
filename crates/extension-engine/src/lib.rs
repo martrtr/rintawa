@@ -63,7 +63,7 @@ pub use runtime::{WasmComponent, WasmExecutionBudget, WasmRuntimeEngine, WasmWor
 pub fn canonical_http_loopback_origin(origin: &str) -> Option<String> {
     runtime_permissions::parse_exact_local_http_origin(origin).ok()
 }
-pub use secrets::{SecretManager, SecretVault, SystemSecretVault};
+pub use secrets::{SecretManager, SecretVault};
 pub use state::{ExtensionStateRecord, ExtensionsStateConfig, STATE_FILE_NAME};
 pub use transport::{TransportError, validate_transport_point};
 

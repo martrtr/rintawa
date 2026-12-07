@@ -52,11 +52,9 @@ mod activation_cleanup_tests;
 mod command_ticket_tests;
 #[cfg(test)]
 mod resource_transfer_tests;
-#[cfg(target_os = "linux")]
 mod secret_bindings;
-#[cfg(target_os = "linux")]
 mod secret_web;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod shared_secret_tests;
 
 /// Maximum one-shot user resources retained by one HostRuntime.
@@ -492,9 +490,7 @@ impl UserResourceRuntimeControl {
 }
 
 struct LocalHostAccess {
-    #[cfg(target_os = "linux")]
     secret_operations: secret_web::Operations,
-    #[cfg(target_os = "linux")]
     secrets: Option<crate::shared_secrets::ManagedSecrets>,
     live_policy: Mutex<Option<LivePolicyControl>>,
     registration_preflight: Mutex<Option<Arc<dyn Fn() -> ExtensionEngine + Send + Sync>>>,
@@ -521,9 +517,7 @@ impl LocalHostAccess {
         world_data: WorldDataRuntimeControl,
     ) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
             secret_operations: secret_web::Operations::default(),
-            #[cfg(target_os = "linux")]
             secrets: None,
             live_policy: Mutex::new(None),
             registration_preflight: Mutex::new(None),
@@ -812,7 +806,7 @@ impl ArtifactStoreAccess for LocalHostAccess {
         after: Option<&str>,
         limit: u32,
     ) -> HostAccessResult<Vec<rintawa_extension_engine::StoredArtifact>> {
-        if !(1..=32).contains(&limit) || after.is_some_and(|a| a.len() > 80) {
+        if !(1..=32).contains(&limit) || after.is_some_and(|a| a.len() > 96) {
             return Err(HostAccessError::InvalidRequest);
         }
         let home = self.home()?;
@@ -1859,7 +1853,6 @@ pub(crate) fn configure_local_wasm_cache(
 
 impl Drop for HostRuntime {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
         if let Some(access) = &self.host_access {
             access.secret_operations.shutdown();
         }
@@ -1910,7 +1903,6 @@ impl HostRuntime {
 
     /// Binds a shared entry and grants its exact slot, persisted and live together.
     /// The target must have been shown in a trusted native consent surface.
-    #[cfg(target_os = "linux")]
     pub fn bind_shared_secret(
         &self,
         target: &rintawa_extension_engine::LivePolicyTarget,
@@ -1963,7 +1955,6 @@ impl HostRuntime {
             world_sessions,
             world_data.clone(),
         );
-        #[cfg(target_os = "linux")]
         let access = LocalHostAccess {
             secrets: Some(secrets.clone()),
             ..access
@@ -2001,7 +1992,6 @@ impl HostRuntime {
             Some(engine.registration_preflight_factory());
         let runtime_context_access: Arc<dyn RuntimeContextAccess> = access.clone();
         engine.attach_runtime_context_access(runtime_context_access);
-        #[cfg(target_os = "linux")]
         engine.attach_secret_access(access.clone());
         engine.attach_user_resource_access(user_resource_access);
         engine.attach_world_data_access(Arc::new(world_data.clone()));
@@ -2506,7 +2496,6 @@ impl HostRuntime {
     /// Waits at most five seconds for World work; incomplete state remains owned
     /// by this Host for retry. Arbitrary native callbacks/OS I/O are not terminated.
     pub fn shutdown(&mut self) -> HostResult<()> {
-        #[cfg(target_os = "linux")]
         if let Some(access) = &self.host_access {
             access.secret_operations.shutdown();
         }

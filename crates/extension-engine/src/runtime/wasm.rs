@@ -365,7 +365,7 @@ impl WasmHostState {
     fn new(component_id: ComponentId) -> Self {
         Self::with_host_services_and_budget(
             component_id,
-            WasmHostServices::standalone(SecretManager::system()),
+            WasmHostServices::standalone(SecretManager::default()),
             false,
             &WasmExecutionBudget::default(),
         )
@@ -2307,7 +2307,7 @@ impl WasmRuntimeEngine {
     /// configured Component Model engine.
     pub fn new() -> EngineResult<Self> {
         Self::with_secret_manager_and_budget(
-            SecretManager::system(),
+            SecretManager::default(),
             WasmExecutionBudget::default(),
         )
     }
@@ -2329,7 +2329,7 @@ impl WasmRuntimeEngine {
     /// Returns [`EngineError::WasmRuntime`] when Wasmtime cannot create the
     /// configured Component Model engine.
     pub fn with_execution_budget(budget: WasmExecutionBudget) -> EngineResult<Self> {
-        Self::with_secret_manager_and_budget(SecretManager::system(), budget)
+        Self::with_secret_manager_and_budget(SecretManager::default(), budget)
     }
 
     /// Creates a runtime with host-owned secret and resource policies.
