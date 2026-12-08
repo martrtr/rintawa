@@ -603,3 +603,49 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     fixture.host.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn live_baseline_retries_busy_teardown_without_another_profile_write() -> anyhow::Result<()> {
+    let mut fixture = Harness::new(false)?;
+    for activation in fixture
+        .home
+        .load_world_composition(fixture.world)?
+        .activations
+    {
+        fixture
+            .home
+            .select_stored_rtw(&activation.artifact, Some(true))?;
+    }
+    fixture.host.poll_baseline();
+    let id = ExtensionInstanceId::new("r1.overlay");
+    assert!(fixture.host.active_baseline_artifact(&id).is_some());
+
+    fixture
+        .host
+        .host_access
+        .as_ref()
+        .unwrap()
+        .set_enabled("r1.overlay", false)
+        .unwrap();
+    fixture.host.poll_baseline();
+    assert_eq!(
+        fixture.host.engine.extension_instance_state(&id),
+        Some(ExtensionState::Stopping)
+    );
+    assert!(fixture.host.baseline_status().is_some());
+
+    fixture.probe.release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while fixture.host.engine.extension_instance_state(&id).is_some() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "teardown was never retried"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.host.poll_baseline();
+    }
+    assert!(fixture.host.baseline_status().is_none());
+    assert_eq!(fixture.probe.stops("busy"), 1);
+    fixture.host.shutdown()?;
+    Ok(())
+}

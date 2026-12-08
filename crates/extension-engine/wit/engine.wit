@@ -683,6 +683,20 @@ interface composition {
     /// Lists exact baseline selections. Requires composition-read.
     list-activations: func() -> result<list<activation>, error>;
 
+    record baseline-change {
+        message: string,
+        restart-token: option<string>,
+    }
+
+    /// Current Host baseline application state. None means the saved selection is settled.
+    /// A token permits one explicit stop and restart of affected dependent services.
+    /// Requires composition-read.
+    baseline-status: func() -> result<option<baseline-change>, error>;
+
+    /// Confirms the exact pending baseline change. Stale tokens are rejected.
+    /// Requires composition-write.
+    confirm-baseline-restart: func(token: string) -> result<_, error>;
+
     /// Selects one already-imported exact artifact in the baseline profile.
     /// An absent enabled override preserves existing state and enables new selections.
     select-artifact: func(
@@ -690,7 +704,7 @@ interface composition {
         enabled: option<bool>,
     ) -> result<activation, error>;
 
-    /// Changes persisted enabled state. Changes take effect on a later bootstrap.
+    /// Changes persisted enabled state and schedules live Host application.
     set-enabled: func(subject: string, enabled: bool) -> result<_, error>;
 
     /// Compatibility helper that adds or removes this exact baseline selection from
@@ -698,7 +712,7 @@ interface composition {
     set-world-default: func(subject: string, world-default: bool) -> result<_, error>;
 
     /// Removes a persisted baseline selection and related policy references.
-    /// Running instances are not torn down implicitly.
+    /// Running Host instances are reconciled after the current guest callback.
     remove-activation: func(subject: string) -> result<_, error>;
 
 

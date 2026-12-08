@@ -101,10 +101,19 @@ pub struct CompositionActivation {
     pub instance_id: String,
     /// Runtime composition scope.
     pub scope_id: String,
-    /// Whether the activation is selected to start on next bootstrap.
+    /// Whether the profile selects this activation to run.
     pub enabled: bool,
     /// Whether a baseline activation is materialized into newly created worlds.
     pub world_default: bool,
+}
+
+/// Pending or failed Host baseline application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineChange {
+    /// Human-readable application state or affected-service explanation.
+    pub message: String,
+    /// Opaque confirmation for this exact proposed restart, if one is available.
+    pub restart_token: Option<String>,
 }
 
 /// Generic failure returned by host artifact/asset/composition/preference access.
@@ -587,7 +596,17 @@ pub trait CompositionAccess: Send + Sync {
     /// Lists current baseline selections.
     fn list_activations(&self) -> HostAccessResult<Vec<CompositionActivation>>;
 
-    /// Selects one already-imported exact artifact for the next host bootstrap.
+    /// Describes application of the saved Host baseline. None means settled.
+    fn baseline_status(&self) -> HostAccessResult<Option<BaselineChange>> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    /// Confirms an exact pending stop and restart of dependent Host services.
+    fn confirm_baseline_restart(&self, _token: &str) -> HostAccessResult<()> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    /// Selects one already-imported exact artifact for the Host baseline.
     fn select_artifact(
         &self,
         digest: &str,

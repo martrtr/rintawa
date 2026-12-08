@@ -145,7 +145,8 @@ use bindings::rintawa::engine::{
     },
     asset_store::{AssetRef as WitAssetRef, Error as AssetStoreError, Host as AssetStoreHost},
     composition::{
-        Activation as WitCompositionActivation, Error as CompositionError, Host as CompositionHost,
+        Activation as WitCompositionActivation, BaselineChange as WitBaselineChange,
+        Error as CompositionError, Host as CompositionHost,
     },
     execution_targets::{
         ArtifactError as TargetArtifactError, Host as ExecutionTargetsHost, HostArtifactSource,

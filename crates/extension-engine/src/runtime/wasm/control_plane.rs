@@ -14,7 +14,7 @@ use crate::{
         CompositionHost, PreferenceError, PreferencesHost, PublishedPreferenceError,
         PublishedPreferenceWriteError, RuntimePermissionCheck, RuntimePolicyError,
         RuntimePolicyHost, ScopedCompositionHost, ScopedRuntimePolicyHost, UserResourceError,
-        UserResourcesHost, WasmHostState, WitAssetRef, WitCompositionActivation,
+        UserResourcesHost, WasmHostState, WitAssetRef, WitBaselineChange, WitCompositionActivation,
         WitImportedArtifact, WitRuntimeArtifactPolicy, WitRuntimeHttpOriginGrant,
         WitRuntimePolicyComponent, WitRuntimePolicyRequest, WitUserResourceRef, WitWorldSummary,
         WorldSessionError, WorldSessionsHost,
@@ -1569,6 +1569,39 @@ impl CompositionHost for WasmHostState {
             .list_activations()
             .map_err(map_composition_access_error)?;
         self.bound_composition_activations(activations)
+    }
+
+    fn baseline_status(&mut self) -> Result<Option<WitBaselineChange>, CompositionError> {
+        self.require_composition_read()?;
+        let status = self
+            .host_access
+            .composition
+            .baseline_status()
+            .map_err(map_composition_access_error)?;
+        if status.as_ref().is_some_and(|change| {
+            change.message.len() > self.max_host_message_bytes
+                || change
+                    .restart_token
+                    .as_ref()
+                    .is_some_and(|token| token.len() > 256)
+        }) {
+            return Err(CompositionError::Rejected);
+        }
+        Ok(status.map(|change| WitBaselineChange {
+            message: change.message,
+            restart_token: change.restart_token,
+        }))
+    }
+
+    fn confirm_baseline_restart(&mut self, token: String) -> Result<(), CompositionError> {
+        self.require_composition_write()?;
+        if token.len() > 256 {
+            return Err(CompositionError::Rejected);
+        }
+        self.host_access
+            .composition
+            .confirm_baseline_restart(&token)
+            .map_err(map_composition_access_error)
     }
 
     fn select_artifact(

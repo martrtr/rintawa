@@ -48,6 +48,7 @@ use crate::{
 
 #[cfg(test)]
 mod activation_cleanup_tests;
+mod baseline;
 #[cfg(test)]
 mod command_ticket_tests;
 #[cfg(test)]
@@ -69,8 +70,8 @@ const MAX_USER_RESOURCE_MEDIA_TYPE_BYTES: usize = 128;
 const MAX_USER_RESOURCE_NAME_BYTES: usize = 512;
 /// Maximum distinct world lifecycle requests accepted before a host pump drains them.
 const MAX_PENDING_WORLD_SESSION_REQUESTS: usize = 64;
-/// Maximum diagnostic bytes retained for one failed deferred world lifecycle request.
-const MAX_WORLD_SESSION_DIAGNOSTIC_BYTES: usize = 2 * 1024;
+/// Maximum diagnostic bytes exposed for a deferred lifecycle request.
+const MAX_LIFECYCLE_DIAGNOSTIC_BYTES: usize = 2 * 1024;
 
 #[derive(Default)]
 struct WorldSessionRuntimeState {
@@ -267,7 +268,7 @@ impl WorldSessionRuntimeControl {
         if let Some(diagnostic) = diagnostic {
             state
                 .last_errors
-                .insert(world_id, bounded_world_session_diagnostic(diagnostic));
+                .insert(world_id, bounded_lifecycle_diagnostic(diagnostic));
         } else {
             state.last_errors.remove(&world_id);
         }
@@ -490,6 +491,7 @@ impl UserResourceRuntimeControl {
 }
 
 struct LocalHostAccess {
+    baseline: baseline::BaselineControl,
     secret_operations: secret_web::Operations,
     secrets: Option<crate::shared_secrets::ManagedSecrets>,
     live_policy: Mutex<Option<LivePolicyControl>>,
@@ -517,6 +519,7 @@ impl LocalHostAccess {
         world_data: WorldDataRuntimeControl,
     ) -> Self {
         Self {
+            baseline: Default::default(),
             secret_operations: secret_web::Operations::default(),
             secrets: None,
             live_policy: Mutex::new(None),
@@ -1499,6 +1502,16 @@ fn to_runtime_policy_components(
 }
 
 impl CompositionAccess for LocalHostAccess {
+    fn baseline_status(
+        &self,
+    ) -> HostAccessResult<Option<rintawa_extension_engine::BaselineChange>> {
+        Ok(self.baseline.status())
+    }
+
+    fn confirm_baseline_restart(&self, token: &str) -> HostAccessResult<()> {
+        self.baseline.confirm(&self.home()?, token)
+    }
+
     fn list_activations(&self) -> HostAccessResult<Vec<CompositionActivation>> {
         self.home()?
             .list_activations()
@@ -1516,17 +1529,11 @@ impl CompositionAccess for LocalHostAccess {
         digest: &str,
         enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
-        let digest: ArtifactDigest = digest.parse().map_err(|_| HostAccessError::InvalidDigest)?;
-        self.home()?
-            .select_stored_rtw(&digest, enabled)
-            .map(to_composition_activation)
-            .map_err(map_host_access_error)
+        self.select_artifact_in_scope(HOST_SCOPE, digest, None, enabled)
     }
 
     fn set_enabled(&self, subject: &str, enabled: bool) -> HostAccessResult<()> {
-        self.home()?
-            .set_enabled(subject, enabled)
-            .map_err(map_host_access_error)
+        self.set_enabled_in_scope(HOST_SCOPE, subject, None, enabled)
     }
 
     fn set_world_default(&self, subject: &str, world_default: bool) -> HostAccessResult<()> {
@@ -1536,9 +1543,7 @@ impl CompositionAccess for LocalHostAccess {
     }
 
     fn remove_activation(&self, subject: &str) -> HostAccessResult<()> {
-        self.home()?
-            .remove_activation(subject)
-            .map_err(map_host_access_error)
+        self.remove_activation_in_scope(HOST_SCOPE, subject, None)
     }
 
     fn list_activations_in_scope(
@@ -1582,6 +1587,7 @@ impl CompositionAccess for LocalHostAccess {
         } else {
             return Err(HostAccessError::Rejected);
         };
+        self.baseline.notify_if_saved(scope_id, result.is_ok());
         result
             .map(to_composition_activation)
             .map_err(map_host_access_error)
@@ -1606,6 +1612,7 @@ impl CompositionAccess for LocalHostAccess {
         } else {
             return Err(HostAccessError::Rejected);
         };
+        self.baseline.notify_if_saved(scope_id, result.is_ok());
         result.map_err(map_host_access_error)
     }
 
@@ -1625,13 +1632,13 @@ impl CompositionAccess for LocalHostAccess {
         {
             return Err(HostAccessError::Rejected);
         }
-        self.home()?
-            .set_preferred_provider(
-                RuntimeScopeId::new(scope_id),
-                ContractKey::new(contract_id, ContractVersion::new(contract_version)),
-                ComponentRef::new(provider_instance_id, provider_component_id),
-            )
-            .map_err(map_host_access_error)
+        let result = self.home()?.set_preferred_provider(
+            RuntimeScopeId::new(scope_id),
+            ContractKey::new(contract_id, ContractVersion::new(contract_version)),
+            ComponentRef::new(provider_instance_id, provider_component_id),
+        );
+        self.baseline.notify_if_saved(scope_id, result.is_ok());
+        result.map_err(map_host_access_error)
     }
 
     fn clear_preferred_provider_in_scope(
@@ -1643,12 +1650,12 @@ impl CompositionAccess for LocalHostAccess {
         if scope_id.is_empty() || contract_id.is_empty() || contract_version == 0 {
             return Err(HostAccessError::Rejected);
         }
-        self.home()?
-            .clear_preferred_provider(
-                &RuntimeScopeId::new(scope_id),
-                &ContractKey::new(contract_id, ContractVersion::new(contract_version)),
-            )
-            .map_err(map_host_access_error)
+        let result = self.home()?.clear_preferred_provider(
+            &RuntimeScopeId::new(scope_id),
+            &ContractKey::new(contract_id, ContractVersion::new(contract_version)),
+        );
+        self.baseline.notify_if_saved(scope_id, result.is_ok());
+        result.map_err(map_host_access_error)
     }
 
     fn remove_activation_in_scope(
@@ -1669,6 +1676,7 @@ impl CompositionAccess for LocalHostAccess {
         } else {
             return Err(HostAccessError::Rejected);
         };
+        self.baseline.notify_if_saved(scope_id, result.is_ok());
         result.map_err(map_host_access_error)
     }
 }
@@ -1774,6 +1782,7 @@ impl WorldSystem for WasmWorldSystem {
 }
 
 struct ActiveWorld {
+    host_requirements: Vec<crate::HostExecutionRequirement>,
     runtime: WorldRuntime,
     registered_instances: Vec<ExtensionInstanceId>,
     started_instances: Vec<ExtensionInstanceId>,
@@ -1790,6 +1799,7 @@ struct WorldActivationPreparation {
 
 /// Running host composition containing baseline extensions and active worlds.
 pub struct HostRuntime {
+    baseline_watch: Option<baseline::BaselineWatch>,
     baseline_artifacts: BTreeMap<String, ArtifactDigest>,
     // Active worlds are declared before the Engine so implicit field drop also
     // tears down command execution before provider component state disappears.
@@ -2069,9 +2079,11 @@ impl HostRuntime {
         }
 
         Ok(Self {
+            baseline_watch: Some(baseline::BaselineWatch::new(home, &profile)),
             baseline_artifacts: profile
                 .activations
                 .iter()
+                .filter(|activation| activation.enabled)
                 .map(|activation| {
                     (
                         activation.instance_id.to_string(),
@@ -2233,6 +2245,7 @@ impl HostRuntime {
         self.active_worlds.insert(
             world_id,
             ActiveWorld {
+                host_requirements: profile.execution_requirements,
                 _lifecycle: overlay._lifecycle.take(),
                 runtime: runtime_parts.runtime,
                 registered_instances: overlay.registered_instances,
@@ -2310,6 +2323,7 @@ impl HostRuntime {
             })));
         }
         self.active_worlds.remove(&world_id);
+        self.retry_blocked_baseline();
         clear_world_scope_topology(&mut self.engine, &world_runtime_scope_id(world_id));
         Ok(())
     }
@@ -2431,6 +2445,7 @@ impl HostRuntime {
                 self.record_world_session_result(job.world_id, &result)?;
                 handled += 1;
             }
+            self.retry_blocked_baseline();
             // Superseded request: drop lease and prepared profile, no activation.
         }
         for (world_id, desired_active) in access.world_sessions.pending_snapshot()? {
@@ -2505,17 +2520,27 @@ impl HostRuntime {
 
     /// Executes one cooperative runtime pump for active baseline and world components.
     ///
-    /// The returned duration is the earliest requested next wake-up. `None` means
-    /// no active component currently owns scheduled cooperative work.
+    /// Returns the earliest component wake-up or baseline check. `None` means
+    /// no runtime work is scheduled.
     pub fn poll_runtime(&mut self) -> HostResult<Option<Duration>> {
         if self.shutting_down {
             return Ok(None);
         }
         self.pump_world_session_requests()?;
+        self.poll_baseline();
         let engine_delay = self.engine.poll_runtime()?;
         let observed = std::time::Instant::now();
         self.pump_world_session_requests()?;
-        Ok(engine_delay.map(|delay| delay.saturating_sub(observed.elapsed())))
+        self.poll_baseline();
+        let engine_delay = engine_delay.map(|delay| delay.saturating_sub(observed.elapsed()));
+        Ok(match &self.baseline_watch {
+            Some(watch) => Some(
+                engine_delay
+                    .unwrap_or(Duration::MAX)
+                    .min(watch.next_delay()),
+            ),
+            None => engine_delay,
+        })
     }
 
     /// Closes admission, then gracefully drains Worlds and stops baseline instances.
@@ -2563,6 +2588,9 @@ impl HostRuntime {
         }
         // Baseline providers remain available while any World still drains.
         if self.active_worlds.is_empty() && self.pending_world_cleanup.is_empty() {
+            if let Some(watch) = &mut self.baseline_watch {
+                cleanup_failures.extend(watch.cleanup.cleanup(&mut self.engine));
+            }
             cleanup_failures.extend(cleanup_instances(
                 &mut self.engine,
                 &self.started_instances,
@@ -2802,11 +2830,11 @@ fn prepare_world_runtime(
     })
 }
 
-fn bounded_world_session_diagnostic(value: &str) -> String {
-    if value.len() <= MAX_WORLD_SESSION_DIAGNOSTIC_BYTES {
+fn bounded_lifecycle_diagnostic(value: &str) -> String {
+    if value.len() <= MAX_LIFECYCLE_DIAGNOSTIC_BYTES {
         return value.to_string();
     }
-    let mut end = MAX_WORLD_SESSION_DIAGNOSTIC_BYTES;
+    let mut end = MAX_LIFECYCLE_DIAGNOSTIC_BYTES;
     while !value.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
@@ -2841,19 +2869,46 @@ fn activate_composition(
 ) -> HostResult<()> {
     profile.validate_scope(scope_id)?;
     engine.clear_preferred_contract_provider_policies_in_scope(scope_id);
-    engine.clear_authoritative_transport_providers_in_scope(scope_id);
+    let choices = profile
+        .authoritative_providers
+        .iter()
+        .map(|s| (s.point.clone(), s.provider()))
+        .collect::<Vec<_>>();
+    engine.replace_authoritative_transport_providers_in_scope(scope_id, &choices)?;
+    for selection in &profile.preferred_providers {
+        engine.set_preferred_contract_provider_policy_in_scope(
+            selection.scope_id.clone(),
+            selection.contract(),
+            selection.provider(),
+        );
+    }
+
+    let enabled = profile
+        .activations
+        .iter()
+        .filter(|item| item.enabled)
+        .collect::<Vec<_>>();
+    let result = start_activations(engine, home, profile, &enabled, ownership);
+    if result.is_err() {
+        engine.clear_preferred_contract_provider_policies_in_scope(scope_id);
+        engine.clear_authoritative_transport_providers_in_scope(scope_id);
+    }
+    result
+}
+
+fn start_activations(
+    engine: &mut ExtensionEngine,
+    home: &HostHome,
+    profile: &CompositionProfile,
+    activations: &[&crate::ActivationRecord],
+    ownership: &mut ActivatedComposition,
+) -> HostResult<()> {
     let loader = RtwExtensionLoader::new();
     let registered = &mut ownership.registered_instances;
     let started = &mut ownership.started_instances;
 
     let result: HostResult<()> = (|| {
-        let activations: Vec<_> = profile
-            .activations
-            .iter()
-            .filter(|item| item.enabled)
-            .cloned()
-            .collect();
-        for activation in &activations {
+        for activation in activations {
             if activation.content.to_string() != "rintawa.extension@1" {
                 return Err(HostError::UnsupportedContent(
                     activation.content.to_string(),
@@ -2861,22 +2916,7 @@ fn activate_composition(
             }
         }
 
-        for selection in &profile.authoritative_providers {
-            engine.set_authoritative_transport_provider_in_scope(
-                &selection.scope_id,
-                &selection.point,
-                &selection.provider(),
-            )?;
-        }
-        for selection in &profile.preferred_providers {
-            engine.set_preferred_contract_provider_policy_in_scope(
-                selection.scope_id.clone(),
-                selection.contract(),
-                selection.provider(),
-            );
-        }
-
-        let mut pending = activations.clone();
+        let mut pending = activations.to_vec();
         let mut registered_set = HashSet::new();
         let mut started_set = HashSet::new();
         let mut bootstrap_instances = HashSet::new();
@@ -2921,9 +2961,7 @@ fn activate_composition(
                             )?;
                         }
                         crate::secret_config::apply_secret_read_grants(
-                            engine,
-                            profile,
-                            &activation,
+                            engine, profile, activation,
                         )?;
                         made_progress = true;
                     }
@@ -2952,7 +2990,7 @@ fn activate_composition(
                 blocked.clear();
                 let mut started_one = false;
                 let mut expanded_dependencies = false;
-                for activation in &activations {
+                for activation in activations {
                     if !bootstrap_instances.contains(&activation.instance_id)
                         || !registered_set.contains(&activation.instance_id)
                         || started_set.contains(&activation.instance_id)
@@ -3030,8 +3068,6 @@ fn activate_composition(
 
     if let Err(error) = result {
         let cleanup_failures = ownership.cleanup(engine);
-        engine.clear_preferred_contract_provider_policies_in_scope(scope_id);
-        engine.clear_authoritative_transport_providers_in_scope(scope_id);
         if cleanup_failures.is_empty() {
             return Err(error);
         }
@@ -3518,6 +3554,7 @@ mod tests {
         )?;
 
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -3607,6 +3644,7 @@ mod tests {
         engine.start_extension_instance(&foreign_instance)?;
 
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -3964,6 +4002,7 @@ mod tests {
             engine.start_extension_instance(instance)?;
         }
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -4108,6 +4147,7 @@ mod tests {
         }
 
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -4183,6 +4223,7 @@ mod tests {
         }
 
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -4235,6 +4276,7 @@ mod tests {
         )?;
 
         let mut host = HostRuntime {
+            baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
             shutting_down: false,
@@ -4941,6 +4983,7 @@ mod tests {
         host.active_worlds.insert(
             world.id,
             ActiveWorld {
+                host_requirements: Vec::new(),
                 _lifecycle: None,
                 runtime,
                 registered_instances: Vec::new(),

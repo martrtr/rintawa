@@ -285,6 +285,37 @@ impl Transport {
         Ok(())
     }
 
+    pub(crate) fn replace_authoritative(
+        &self,
+        scope: &RuntimeScopeId,
+        choices: &[(String, ComponentRef)],
+    ) -> Result<(), TransportError> {
+        if choices.len() > MAX_AUTHORITATIVE_POINTS_PER_SCOPE {
+            return Err(TransportError::LimitExceeded);
+        }
+        let mut state = self.state.lock().map_err(|_| TransportError::Unavailable)?;
+        for (point, owner) in choices {
+            let key = scoped_key(scope, point)?;
+            if state
+                .queryables
+                .iter()
+                .any(|entry| entry.key == key && entry.owner.principal.component() != *owner)
+                || state.polled.conflicting(&key, owner)
+            {
+                return Err(TransportError::ActiveConflict);
+            }
+        }
+        state
+            .authoritative
+            .retain(|(existing, _), _| existing != scope);
+        state.authoritative.extend(
+            choices
+                .iter()
+                .map(|(point, owner)| ((scope.clone(), point.clone()), owner.clone())),
+        );
+        Ok(())
+    }
+
     pub(crate) fn clear_authoritative_in_scope(&self, scope: &RuntimeScopeId) {
         let mut state = match self.state.lock() {
             Ok(state) => state,

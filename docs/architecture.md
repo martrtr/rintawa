@@ -69,7 +69,11 @@ capabilities. Named slots allow multiple copies of one package. Templates remap
 explicit instance references and retain portable data; local secret/network grants
 are configured separately.
 
-Supported runtime-policy changes apply live. Artifact composition changes follow
-the activation lifecycle; shared-artifact group updates require a stopped World.
+The running Host applies baseline selections saved by the CLI or Package Manager.
+It unloads disabled or removed instances and starts the selected exact builds.
+A provider upgrade that also needs to restart active Host consumers asks for
+confirmation in Package Manager. Stop dependent Worlds before changing their
+Host providers. Package Manager reports changes that could not be applied.
+Shared-artifact group updates within a World require a stopped World.
 Stop closes admission and retires owned resources. An external effect already
 accepted or a transaction already committed remains effective.

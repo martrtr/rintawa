@@ -449,6 +449,37 @@ impl ExtensionEngine {
         dependents
     }
 
+    /// Lists surviving consumers that would lose an execution target or a
+    /// currently satisfied required contract if these instances were unloaded.
+    pub fn surviving_dependents(
+        &self,
+        scope: &RuntimeScopeId,
+        removing: &HashSet<ExtensionInstanceId>,
+        preferred: &HashMap<ContractKey, ComponentRef>,
+    ) -> Vec<ExtensionInstanceId> {
+        let mut dependents: Vec<_> = removing
+            .iter()
+            .flat_map(|id| self.execution_target_dependents_of(id))
+            .filter(|id| !removing.contains(id))
+            .collect();
+        let before = self.composition_snapshot_for_scope(scope);
+        let after = self.resolve_with_preferences(
+            scope,
+            |ext| ext.state == ExtensionState::Active && !removing.contains(&ext.instance_id),
+            preferred,
+        );
+        for missing in after.unresolved.iter().filter(|binding| binding.required) {
+            if before.bindings.iter().any(|binding| {
+                binding.consumer == missing.consumer && binding.contract == missing.contract
+            }) {
+                dependents.push(missing.consumer.instance_id.clone());
+            }
+        }
+        dependents.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        dependents.dedup();
+        dependents
+    }
+
     fn ensure_execution_target_provider_not_in_use(
         &self,
         provider_instance_id: &ExtensionInstanceId,
@@ -569,6 +600,16 @@ impl ExtensionEngine {
         provider: &ComponentRef,
     ) -> Result<(), TransportError> {
         self.transport.select_authoritative(scope, point, provider)
+    }
+
+    /// Replaces scoped point ownership atomically, preserving the previous
+    /// restrictions if any new owner conflicts with a live declaration.
+    pub fn replace_authoritative_transport_providers_in_scope(
+        &self,
+        scope: &RuntimeScopeId,
+        choices: &[(String, ComponentRef)],
+    ) -> Result<(), TransportError> {
+        self.transport.replace_authoritative(scope, choices)
     }
 
     /// Clears Host-selected transport providers when a composition is removed.
@@ -2112,6 +2153,20 @@ impl ExtensionEngine {
         scope_id: &RuntimeScopeId,
         include: impl Fn(&ManagedExtension) -> bool,
     ) -> CompositionSnapshot {
+        let empty = HashMap::new();
+        let preferred = self
+            .preferred_contract_providers
+            .get(scope_id)
+            .unwrap_or(&empty);
+        self.resolve_with_preferences(scope_id, include, preferred)
+    }
+
+    fn resolve_with_preferences(
+        &self,
+        scope_id: &RuntimeScopeId,
+        include: impl Fn(&ManagedExtension) -> bool,
+        preferred: &HashMap<ContractKey, ComponentRef>,
+    ) -> CompositionSnapshot {
         let mut definitions: Vec<_> = self
             .platform_contract_definitions
             .get(scope_id)
@@ -2136,11 +2191,6 @@ impl ExtensionEngine {
             consumers.extend(extension.contract_consumers.iter().cloned());
         }
 
-        let empty_preferences = HashMap::new();
-        let preferred = self
-            .preferred_contract_providers
-            .get(scope_id)
-            .unwrap_or(&empty_preferences);
         resolve_contracts(
             &definitions,
             &providers,

@@ -381,7 +381,11 @@ impl CompositionProfile {
             return Ok(Self::default());
         }
         let source = std::fs::read_to_string(path)?;
-        let profile: Self = toml::from_str(&source)?;
+        Self::from_source(&source)
+    }
+
+    pub(crate) fn from_source(source: &str) -> HostResult<Self> {
+        let profile: Self = toml::from_str(source)?;
         if profile.schema != PROFILE_SCHEMA {
             return Err(HostError::UnsupportedProfileSchema(profile.schema));
         }
