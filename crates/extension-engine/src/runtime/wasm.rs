@@ -140,7 +140,8 @@ mod world_system_bindings {
 use bindings::Plugin;
 use bindings::rintawa::engine::{
     artifact_store::{
-        Error as ArtifactStoreError, FileError as ArtifactFileError, Host as ArtifactStoreHost,
+        DeleteError as ArtifactDeleteError, Error as ArtifactStoreError,
+        FileError as ArtifactFileError, Host as ArtifactStoreHost,
         ImportedArtifact as WitImportedArtifact, StoredArtifact as WitStoredArtifact,
     },
     asset_store::{AssetRef as WitAssetRef, Error as AssetStoreError, Host as AssetStoreHost},

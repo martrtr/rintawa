@@ -257,6 +257,9 @@ impl std::error::Error for HostShutdownFailures {
 /// Errors returned by local host composition operations.
 #[derive(Debug, Error)]
 pub enum HostError {
+    /// Exact artifact is referenced or busy.
+    #[error("artifact in use: {0}")]
+    ArtifactInUse(String),
     /// Live consumers must be stopped before the selected Host provider can be removed.
     #[error("Host composition change blocked: {0}")]
     BaselineInUse(String),

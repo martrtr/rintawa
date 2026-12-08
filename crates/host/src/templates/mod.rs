@@ -110,6 +110,88 @@ fn descriptor(archive: &mut RtwArchive) -> HostResult<Descriptor> {
     Ok(data)
 }
 impl HostHome {
+    pub(crate) fn verify_composition_artifacts(
+        &self,
+        profile: &CompositionProfile,
+    ) -> HostResult<()> {
+        for digest in profile
+            .activations
+            .iter()
+            .map(|a| &a.artifact)
+            .chain(profile.execution_requirements.iter().map(|r| &r.artifact))
+        {
+            self.store.open_artifact(digest)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one verified RTW if no durable or registered runtime consumer uses it.
+    pub fn delete_artifact(&self, digest: &ArtifactDigest) -> HostResult<()> {
+        let _publication = publication::coordination(self)?;
+        let staging = self.root.join("world-staging");
+        if staging.exists() {
+            for entry in std::fs::read_dir(staging)? {
+                let entry = entry?;
+                let _stage =
+                    CompositionProfile::try_lock(&entry.path().join(crate::WORLD_COMPOSITION_FILE))
+                        .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?;
+            }
+        }
+        let mut scopes = vec![
+            (
+                RuntimeScopeId::new(crate::HOST_SCOPE),
+                self.profile_path.clone(),
+            ),
+            (
+                RuntimeScopeId::new(crate::DEFAULT_WORLD_SCOPE),
+                self.default_world_profile_path.clone(),
+            ),
+        ];
+        // Lock stable profile paths before reading authoritative selections.
+        for world in self.list_worlds()? {
+            scopes.push((
+                crate::world_runtime_scope_id(world.id),
+                self.world_composition_path(world.id)?,
+            ));
+        }
+        let _locks = scopes
+            .iter()
+            .map(|(_, path)| CompositionProfile::try_lock(path))
+            .collect::<HostResult<Vec<_>>>()
+            .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?;
+        for (scope, _) in &scopes {
+            let profile = self.load_composition_for_scope_locked(scope)?;
+            if profile.activations.iter().any(|a| &a.artifact == digest)
+                || profile
+                    .execution_requirements
+                    .iter()
+                    .any(|r| &r.artifact == digest)
+            {
+                return Err(HostError::ArtifactInUse(digest.to_string()));
+            }
+        }
+        let _archives = self.store.lock_publication()?;
+        for other in self.store.digests_bounded(10_000)? {
+            if &other == digest {
+                continue;
+            }
+            let archive = self.store.open_inventory_artifact(&other)?;
+            if archive.manifest().content.to_string() == CONTENT {
+                let data = descriptor(&mut self.store.open_artifact(&other)?)?;
+                if data.components.iter().any(|s| &s.artifact == digest)
+                    || data.host_requirements.iter().any(|r| &r.artifact == digest)
+                    || data.artifacts.iter().any(|a| &a.digest == digest)
+                {
+                    return Err(HostError::ArtifactInUse(digest.to_string()));
+                }
+            }
+        }
+        if !self.store.remove_unleased(digest)? {
+            return Err(HostError::ArtifactInUse(digest.to_string()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn package_transfer_staging(&self) -> HostResult<(tempfile::TempDir, File)> {
         let stage = Stage::new(self)?;
         Ok((stage.directory, stage._ownership))

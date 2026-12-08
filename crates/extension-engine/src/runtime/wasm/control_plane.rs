@@ -24,6 +24,36 @@ use crate::{
 const MAX_PUBLISHED_PREFERENCE_BYTES: usize = 64 * 1024;
 
 impl ArtifactStoreHost for WasmHostState {
+    fn delete_artifact(&mut self, digest: String) -> Result<(), super::ArtifactDeleteError> {
+        use super::ArtifactDeleteError as E;
+        if !self.host_access_active {
+            return Err(E::AccessNotActive);
+        }
+        if self
+            .execution_context
+            .as_ref()
+            .is_none_or(|c| c.scope.as_str() != "host")
+        {
+            return Err(E::PermissionDenied);
+        }
+        self.runtime_permission_owner(RuntimePermission::CompositionWrite)
+            .map_err(|error| match error {
+                RuntimePermissionCheck::Denied => E::PermissionDenied,
+                RuntimePermissionCheck::Unavailable => E::Unavailable,
+            })?;
+        self.consume_world_session_mutation_budget()
+            .map_err(|_| E::Rejected)?;
+        rintawa_artifacts::ArtifactDigest::parse(&digest).map_err(|_| E::InvalidDigest)?;
+        match self.host_access.artifact_store.delete_artifact(&digest) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(E::InUse),
+            Err(HostAccessError::NotFound) => Err(E::NotFound),
+            Err(HostAccessError::InvalidDigest) => Err(E::InvalidDigest),
+            Err(HostAccessError::Unavailable) => Err(E::Unavailable),
+            Err(_) => Err(E::Rejected),
+        }
+    }
+
     fn read_rtw_file(
         &mut self,
         digest: String,

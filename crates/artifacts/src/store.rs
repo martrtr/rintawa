@@ -147,6 +147,7 @@ impl ArtifactStore {
         drop(validated);
 
         let destination = self.path_for(&digest);
+        let _publication = self.lock_publication()?;
         let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
@@ -176,6 +177,7 @@ impl ArtifactStore {
         drop(validated);
 
         let destination = self.path_for(&digest);
+        let _publication = self.lock_publication()?;
         let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
@@ -254,6 +256,61 @@ impl ArtifactStore {
         }
         file.seek(SeekFrom::Start(0))?;
         RtwArchive::from_file(file, self.limits)
+    }
+
+    /// Holds a shared exact-digest lease for the lifetime of a registered consumer.
+    pub fn lease(&self, digest: &ArtifactDigest) -> RtwResult<File> {
+        let file = self.lease_file(digest)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    /// Serializes archive publication with a Host reference scan and deletion.
+    pub fn lock_publication(&self) -> RtwResult<File> {
+        let file = self.open_lock(&self.root.join("publication.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn open_lock(&self, path: &Path) -> RtwResult<File> {
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && (!metadata.is_file() || metadata.file_type().is_symlink())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe artifact lock",
+            )
+            .into());
+        }
+        Ok(fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
+    }
+
+    fn lease_file(&self, digest: &ArtifactDigest) -> RtwResult<File> {
+        let directory = self.root.join("leases");
+        ensure_store_directory(&directory)?;
+        let path = directory.join(digest.hex());
+        self.open_lock(&path)
+    }
+
+    /// Removes exact verified bytes if no registered consumer holds a lease.
+    /// The caller must serialize and check all durable references.
+    /// Returns false when the digest is leased.
+    pub fn remove_unleased(&self, digest: &ArtifactDigest) -> RtwResult<bool> {
+        let lock = self.lease_file(digest)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        self.open_artifact(digest)?;
+        fs::remove_file(self.path_for(digest))?;
+        sync_directory(&self.sha256_directory)?;
+        Ok(true)
     }
 
     /// Opens only archive metadata for advisory inventory, without hashing payloads.

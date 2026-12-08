@@ -397,6 +397,14 @@ interface artifact-store {
     /// key (at most 96 bytes). Not a pinned snapshot or integrity check.
     list-rtw: func(after: option<string>, limit: u32) -> result<list<stored-artifact>, error>;
 
+    /// Failure deleting one exact stored RTW.
+    enum delete-error {
+        access-not-active, permission-denied, invalid-digest, not-found,
+        in-use, rejected, unavailable,
+    }
+    /// Delete an exact unreferenced archive. Host-only, requiring composition-write.
+    delete-artifact: func(digest: string) -> result<_, delete-error>;
+
     /// Failure reading one exact local archive member.
     enum file-error {
         access-not-active, permission-denied, invalid-request, not-found,

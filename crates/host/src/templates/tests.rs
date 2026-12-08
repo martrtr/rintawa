@@ -278,6 +278,32 @@ fn fixture(directory: &Path) -> anyhow::Result<Fixture> {
         reference,
     })
 }
+#[test]
+fn artifact_deletion_preserves_template_dependencies_and_busy_stages() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = fixture(root.path())?;
+    let path = root.path().join("template.rtw");
+    std::fs::write(&path, source.bytes)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let installed = home.install_package(&path)?;
+    let data = descriptor(&mut home.store.open_artifact(&installed.digest)?)?;
+    let dependency = &data.components[0].artifact;
+    assert!(matches!(
+        home.delete_artifact(dependency),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    let stage = Stage::new(&home)?;
+    assert!(matches!(
+        home.delete_artifact(&installed.digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    drop(stage);
+    home.delete_artifact(&installed.digest)?;
+    home.delete_artifact(dependency)?;
+    assert!(home.store.digests()?.is_empty());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn has_file(path: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(path)? {

@@ -772,6 +772,18 @@ impl WorldDataAccess for WorldDataRuntimeControl {
 }
 
 impl ArtifactStoreAccess for LocalHostAccess {
+    fn delete_artifact(&self, digest: &str) -> HostAccessResult<bool> {
+        let digest = ArtifactDigest::parse(digest).map_err(|_| HostAccessError::InvalidDigest)?;
+        match self.home()?.delete_artifact(&digest) {
+            Ok(()) => Ok(true),
+            Err(HostError::ArtifactInUse(_)) => Ok(false),
+            Err(HostError::Artifact(rintawa_artifacts::RtwError::StoredArtifactNotFound(_))) => {
+                Err(HostAccessError::NotFound)
+            }
+            Err(error) => Err(map_host_access_error(error)),
+        }
+    }
+
     fn read_rtw_file(
         &self,
         digest: &str,
@@ -1980,7 +1992,10 @@ impl HostRuntime {
     /// deterministic full-topology activation plan.
     pub fn start(home: &HostHome) -> HostResult<Self> {
         home.recover_world_staging()?;
+        let profile_lock = home.lock_composition_scope(&RuntimeScopeId::new(HOST_SCOPE))?;
         let profile = home.load_profile()?;
+        let _admission_leases = lease_enabled_activations(home, &profile)?;
+        drop(profile_lock);
         let user_resources = UserResourceRuntimeControl::default();
         let world_sessions = WorldSessionRuntimeControl::default();
         let world_data = WorldDataRuntimeControl::default();
@@ -2858,6 +2873,24 @@ impl ActivatedComposition {
             .retain(|id| engine.extension_instance_state(id).is_some());
         failures
     }
+}
+
+// Protect the whole admitted composition, including activations deferred
+// until their execution targets are published. The Engine then owns each lease.
+fn lease_enabled_activations(
+    home: &HostHome,
+    profile: &CompositionProfile,
+) -> HostResult<Vec<std::fs::File>> {
+    profile
+        .activations
+        .iter()
+        .filter(|a| a.enabled)
+        .map(|a| {
+            home.artifact_store()
+                .lease(&a.artifact)
+                .map_err(HostError::from)
+        })
+        .collect()
 }
 
 fn activate_composition(

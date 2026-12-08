@@ -141,8 +141,15 @@ impl RtwExtensionLoader {
         instance_id: ExtensionInstanceId,
         scope_id: RuntimeScopeId,
     ) -> EngineResult<RtwExtensionLoadOutcome> {
+        let lease = store.lease(digest)?;
         let archive = store.open_artifact(digest)?;
-        self.try_load_archive(engine, archive, digest.clone(), instance_id, scope_id)
+        self.try_load_archive(
+            engine,
+            archive,
+            (digest.clone(), lease),
+            instance_id,
+            scope_id,
+        )
     }
 
     /// Reads and validates the extension manifest from one exact stored artifact.
@@ -212,7 +219,7 @@ impl RtwExtensionLoader {
         &self,
         engine: &mut ExtensionEngine,
         mut archive: RtwArchive,
-        digest: ArtifactDigest,
+        artifact: (ArtifactDigest, std::fs::File),
         instance_id: ExtensionInstanceId,
         scope_id: RuntimeScopeId,
     ) -> EngineResult<RtwExtensionLoadOutcome> {
@@ -302,7 +309,7 @@ impl RtwExtensionLoader {
             manifest,
             components,
             execution_target_dependencies,
-            Some(digest),
+            Some(artifact),
         )?;
         Ok(RtwExtensionLoadOutcome::Loaded(RegisteredExtensionLoad {
             extension_id,

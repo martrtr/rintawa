@@ -237,6 +237,10 @@ pub enum RtwFileError {
 
 /// Generic immutable RTW artifact-store operations.
 pub trait ArtifactStoreAccess: Send + Sync {
+    /// Deletes an exact unused archive. False means it is in use.
+    fn delete_artifact(&self, _digest: &str) -> HostAccessResult<bool> {
+        Err(HostAccessError::Unavailable)
+    }
     /// Reads a complete regular member from a verified exact-digest archive.
     /// Native implementations enforce archive limits; WASM admission additionally
     /// checks live Host composition-read authority and output budgets.

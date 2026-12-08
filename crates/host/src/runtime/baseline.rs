@@ -24,7 +24,7 @@ use crate::{
     CompositionProfile, HOST_SCOPE, HostError, HostHome, HostResult, HostShutdownFailures,
     runtime::{
         ActivatedComposition, HostRuntime, MAX_LIFECYCLE_DIAGNOSTIC_BYTES,
-        bounded_lifecycle_diagnostic, start_activations,
+        bounded_lifecycle_diagnostic, lease_enabled_activations, start_activations,
     },
 };
 
@@ -162,6 +162,21 @@ impl HostRuntime {
         if requested || Instant::now() >= watch.next {
             watch.next = Instant::now() + CHECK_INTERVAL;
             let result = (|| -> HostResult<()> {
+                // Retry unfinished teardown before acquiring any profile lock:
+                // guest stop callbacks may use host access themselves.
+                if !watch.cleanup.registered_instances.is_empty() {
+                    finish_cleanup(&mut watch.cleanup, &mut self.engine)?;
+                }
+                let profile_lock = match CompositionProfile::try_lock(&watch.path) {
+                    Ok(lock) => lock,
+                    Err(HostError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if requested {
+                            access.baseline.dirty.store(true, Ordering::Release);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
                 // Profile writes use atomic replacement, including writes by a
                 // separate CLI process. Compare exact bytes before parsing.
                 let source = match std::fs::read_to_string(&watch.path) {
@@ -173,11 +188,6 @@ impl HostRuntime {
                         return Err(error.into());
                     }
                 };
-                // Retry only unfinished teardown. A failed guest start must
-                // never be replayed just because the timer fired.
-                if !watch.cleanup.registered_instances.is_empty() {
-                    finish_cleanup(&mut watch.cleanup, &mut self.engine)?;
-                }
                 let changed = watch.source.as_ref() != Some(&source);
                 if changed {
                     watch.restart = None;
@@ -193,6 +203,8 @@ impl HostRuntime {
                 let profile = profile?;
                 profile.validate_scope(&RuntimeScopeId::new(HOST_SCOPE))?;
                 let home = HostHome::open(&access.home_root)?;
+                let _admission_leases = lease_enabled_activations(&home, &profile)?;
+                drop(profile_lock);
                 let confirmed = access
                     .baseline
                     .confirmed

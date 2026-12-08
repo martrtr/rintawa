@@ -100,7 +100,6 @@ impl From<&OwnedWorldSchemaContribution> for RegisteredWorldSchema {
 }
 
 struct ManagedExtension {
-    verified_artifact: Option<rintawa_artifacts::ArtifactDigest>,
     instance_id: ExtensionInstanceId,
     scope_id: RuntimeScopeId,
     manifest: ExtensionManifest,
@@ -113,6 +112,7 @@ struct ManagedExtension {
     contract_providers: Vec<OwnedContractProvider>,
     contract_consumers: Vec<OwnedContractConsumer>,
     execution_target_dependencies: Vec<ExecutionTargetDependency>,
+    verified_artifact: Option<(rintawa_artifacts::ArtifactDigest, std::fs::File)>,
 }
 
 struct ManagedComponent {
@@ -743,7 +743,11 @@ impl ExtensionEngine {
         &self,
         instance_id: &ExtensionInstanceId,
     ) -> Option<&rintawa_artifacts::ArtifactDigest> {
-        self.extensions.get(instance_id)?.verified_artifact.as_ref()
+        self.extensions
+            .get(instance_id)?
+            .verified_artifact
+            .as_ref()
+            .map(|(digest, _)| digest)
     }
 
     fn transport_context(
@@ -948,7 +952,7 @@ impl ExtensionEngine {
         manifest: ExtensionManifest,
         mut components: Vec<Box<dyn Component>>,
         execution_target_dependencies: Vec<ExecutionTargetDependency>,
-        verified_artifact: Option<rintawa_artifacts::ArtifactDigest>,
+        verified_artifact: Option<(rintawa_artifacts::ArtifactDigest, std::fs::File)>,
     ) -> EngineResult<()> {
         manifest.validate()?;
 
@@ -1348,7 +1352,7 @@ impl ExtensionEngine {
             }
         }
         for component in &ext.components {
-            let verified = ext.verified_artifact.as_ref().and_then(|digest| {
+            let verified = ext.verified_artifact.as_ref().and_then(|(digest, _)| {
                 ext.manifest
                     .components
                     .iter()

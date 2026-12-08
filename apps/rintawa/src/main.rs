@@ -46,6 +46,8 @@ enum Commands {
     TemplateInfo { digest: ArtifactDigest },
     /// Export a stopped supported World, including committed data, as a template.
     WorldExport { id: WorldId, path: PathBuf },
+    /// Delete one unreferenced exact RTW archive.
+    DeleteArtifact { digest: ArtifactDigest },
     /// Show baseline extension activations.
     List,
     /// Enable one baseline activation by extension ID.
@@ -219,6 +221,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::DeleteArtifact { digest } => Ok(home.delete_artifact(&digest)?),
         Commands::List => list(&home),
         Commands::Enable { id } => set_enabled(&home, id, true),
         Commands::Disable { id } => set_enabled(&home, id, false),

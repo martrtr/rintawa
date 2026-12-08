@@ -17,7 +17,7 @@ pub(super) struct Stage {
     pub directory: TempDir,
     pub(super) _ownership: File,
 }
-fn coordination(home: &HostHome) -> HostResult<File> {
+pub(super) fn coordination(home: &HostHome) -> HostResult<File> {
     let path = home.root.join("world-staging.lock");
     if let Ok(metadata) = fs::symlink_metadata(&path)
         && (!metadata.is_file() || metadata.file_type().is_symlink())
@@ -169,6 +169,9 @@ impl HostHome {
             self.rewrite_portable_instances(&storage, &recipe.activations, &mapping)?;
         }
         configure(&mut profile);
+        // A recipe may have been read before staging began. Verify its exact
+        // references while deletion is excluded by this stage's ownership.
+        self.verify_composition_artifacts(&profile)?;
         #[cfg(test)]
         crate::BEFORE_INITIAL_COMPOSITION.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {

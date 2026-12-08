@@ -64,7 +64,10 @@ perform their own operation admission in addition to Host capability checks.
 
 ## Packages and lifecycle
 
-Installation stores an exact RTW digest. Activation applies composition and approved
+Installation stores an exact RTW digest. The CLI and authorized Host extensions
+can delete an exact archive only when no composition, installed template,
+registered runtime consumer or in-progress publication needs it. Older-build
+selection and automatic cleanup are Package Manager policy. Activation applies composition and approved
 capabilities. Named slots allow multiple copies of one package. Templates remap
 explicit instance references and retain portable data; local secret/network grants
 are configured separately.

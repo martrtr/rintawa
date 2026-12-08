@@ -221,6 +221,10 @@ impl RuntimeContextAccess for RecordingScopedHostAccess {
 }
 
 impl ArtifactStoreAccess for RecordingScopedHostAccess {
+    fn delete_artifact(&self, digest: &str) -> HostAccessResult<bool> {
+        Ok(digest != format!("sha256:{}", "a".repeat(64)))
+    }
+
     fn read_rtw_file(
         &self,
         _: &str,
@@ -3409,7 +3413,15 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
             ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
             Err(ArtifactFileError::AccessNotActive)
         ));
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::AccessNotActive)
+        ));
         state.begin_guest_execution();
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::PermissionDenied)
+        ));
         assert!(matches!(
             ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
             Err(ArtifactFileError::PermissionDenied)
@@ -3420,9 +3432,27 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
         ));
         state
             .runtime_permissions
-            .grant(owner, RuntimePermission::CompositionRead)
+            .grant(owner.clone(), RuntimePermission::CompositionRead)
+            .unwrap();
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner, RuntimePermission::CompositionWrite)
             .unwrap();
         if scope.as_str() == "host" {
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+                Err(ArtifactDeleteError::InUse)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, "bad".into()),
+                Err(ArtifactDeleteError::InvalidDigest)
+            ));
+            ArtifactStoreHost::delete_artifact(&mut state, format!("sha256:{}", "b".repeat(64)))
+                .unwrap();
             assert_eq!(
                 ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16)
                     .unwrap(),
@@ -3490,6 +3520,10 @@ fn test_should_gate_artifact_inventory_to_granted_host_components() {
                 Err(ArtifactStoreError::Rejected)
             ));
         } else {
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+                Err(ArtifactDeleteError::PermissionDenied)
+            ));
             assert!(matches!(
                 ArtifactStoreHost::read_rtw_file(&mut state, digest, "rtw.toml".into(), 16),
                 Err(ArtifactFileError::PermissionDenied)

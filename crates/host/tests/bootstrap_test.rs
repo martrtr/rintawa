@@ -335,6 +335,52 @@ fn baseline_changes_take_effect_in_running_host() -> anyhow::Result<()> {
 }
 
 #[test]
+fn delete_artifact_respects_disabled_and_live_references() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_target_provider(root.path())?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let activation = home.install_local_rtw(&artifact, Some(false))?.activation;
+    let digest = &activation.digest;
+    assert!(matches!(
+        home.delete_artifact(digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    home.set_enabled(&activation.subject, true)?;
+    let mut runtime = HostRuntime::start(&home)?;
+    home.remove_activation(&activation.subject)?;
+    // CLI can observe the saved removal before the live runtime releases its lease.
+    assert!(matches!(
+        home.delete_artifact(digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    wait_for_live_baseline(&mut runtime, &activation.instance_id, None)?;
+    home.delete_artifact(digest)?;
+    assert!(home.artifact_store().open_artifact(digest).is_err());
+    assert!(home.list_activations()?.is_empty());
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn delete_artifact_respects_stopped_world_and_default_recipe() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_extension(root.path(), "0.1.0", "Fixture")?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let activation = home.install_local_rtw(&artifact, Some(false))?.activation;
+    home.set_world_default(&activation.subject, true)?;
+    let world = home.create_world()?.id;
+    home.set_world_default(&activation.subject, false)?;
+    home.remove_activation(&activation.subject)?;
+    assert!(matches!(
+        home.delete_artifact(&activation.digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    home.delete_world(world)?;
+    home.delete_artifact(&activation.digest)?;
+    Ok(())
+}
+
+#[test]
 fn live_execution_target_dependent_blocks_provider_removal() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let provider = build_target_provider(root.path())?;
