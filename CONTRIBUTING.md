@@ -13,6 +13,8 @@ With Nix installed, enter the development shell on x86_64 or ARM64:
 
 ```sh
 nix develop
+```
+``` sh
 rustc --version
 ```
 
@@ -60,6 +62,19 @@ Use these versions for comparison when troubleshooting a native build.
 | Git | 2.56.1 |
 | pkg-config / CMake | 3.0.11 / 4.5.1 |
 | SQLite CLI | 3.54.1 |
+
+Run from the repository root to compare installed versions:
+
+```sh
+rustc -vV   # Includes the host target and LLVM version.
+cargo --version
+git --version
+gcc --version
+clang --version
+pkg-config --version
+cmake --version
+sqlite3 --version
+```
 
 </details>
 
