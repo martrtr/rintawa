@@ -30,7 +30,7 @@
         in
         {
           default = pkgs.mkShell {
-            packages = [ rustToolchain pkgs.lld ];
+            packages = [ rustToolchain pkgs.lld pkgs.git pkgs.python3 pkgs.curl pkgs.bash ];
           };
         });
     };
