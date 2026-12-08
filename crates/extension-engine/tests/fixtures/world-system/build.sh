@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Rebuild the World System WebAssembly component used by the engine tests.
+# First run `cargo build --locked -p rintawa-dev` from the repository root.
+# After changing the fixture, run `bash build.sh` from this directory.
 set -euo pipefail
 fixture_root="$(cd "$(dirname "$0")" && pwd)"
 core_root="$(cd "$fixture_root/../../../../.." && pwd)"

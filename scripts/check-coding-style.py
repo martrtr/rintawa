@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Check Rust module comments and imports for style rules that rustfmt misses.
+# From the repository root, run `python3 scripts/check-coding-style.py`.
 """Enforce mechanically checkable Rust rules from docs/engineering/coding-style.md."""
 
 from __future__ import annotations

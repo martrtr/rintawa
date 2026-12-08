@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Test the CLI offline to check that template permissions need approval and Worlds stay independent.
+# Point RINTAWA_TEMPLATE_ARTIFACTS at a directory containing web-runtime.rtw and TextRoleplay.rtw.
+# From the repository root, run
+#   RINTAWA_BINARY=target/release/rintawa RINTAWA_TEMPLATE_ARTIFACTS=/path/to/rtws python3 scripts/template-cli-smoke.py
 """Offline CLI: explicit template selection, no grants on install, and independent forks."""
 import json
 import os

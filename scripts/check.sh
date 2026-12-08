@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Run the same workspace checks as CI before submitting a change.
+# From the repository root, run `bash scripts/check.sh` in the development shell.
 
 set -euo pipefail
 

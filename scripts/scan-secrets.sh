@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Scan Git history and local changes for accidentally committed or staged secrets.
+# From the root of a full Git clone, run `bash scripts/scan-secrets.sh`.
 
 set -euo pipefail
 

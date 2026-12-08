@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build a local, offline-installable Linux x86_64 pre-alpha archive from Core and rtwKit.
+# Build and test an archive of Core and rtwKit for offline installation on Linux x86_64.
+# From the Core repository root on Linux x86_64, run
+#   bash scripts/build-pre-alpha-linux-x86_64.sh /path/to/rtwKit /path/to/output
 set -euo pipefail
 
 core_root="$(git rev-parse --show-toplevel)"
