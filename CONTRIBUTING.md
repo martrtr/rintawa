@@ -14,6 +14,9 @@ With Nix installed, enter the development shell on x86_64 or ARM64:
 ```sh
 nix develop
 ```
+
+Check which Rust compiler the shell provides.
+
 ``` sh
 rustc --version
 ```
@@ -39,7 +42,9 @@ If you already have rustup, skip the installation block. Otherwise use the
 [official rustup installer](https://rustup.rs/):
 
 ```sh
+# Let the repository select the toolchain on first use.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain none
+# Make the Rust commands available in this terminal.
 . "$HOME/.cargo/env"
 ```
 
@@ -84,10 +89,22 @@ Both setups should report **rustc 1.99.1**. The [workspace manifest](Cargo.toml)
 declares package version **0.0.1**, Rust edition **2024**, and minimum Rust
 version **1.98**.
 
+Build the Core CLI in release mode using the dependencies in Cargo.lock, then
+print its help to confirm the binary starts.
+
 ```sh
 cargo build --locked --release -p rintawa
-./target/release/rintawa --help
 ```
+```sh
+./target/release/rintawa --help # runs executable 
+```
+
+For local development, use either a workspace shortcut or its direct Cargo command.
+
+| Action | Shortcut | Direct command |
+|---|---|---|
+| Build the debug CLI | `cargo dev-build` | `cargo build --locked -p rintawa` |
+| Build the debug CLI if needed and start the runtime | `cargo dev-run` | `cargo run --locked -p rintawa -- run` |
 
 Before opening a pull request, run `bash scripts/check.sh`. This is the CI entry
 point for the secret scanner self-test and scan, Rust style and formatting checks,

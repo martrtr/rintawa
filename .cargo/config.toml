@@ -1,0 +1,5 @@
+[alias]
+# Build the Core CLI with the development profile.
+dev-build = "build --locked -p rintawa"
+# Build the CLI if needed, then start the Rintawa runtime.
+dev-run = "run --locked -p rintawa -- run"
