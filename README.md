@@ -7,7 +7,7 @@
 **[Architecture](docs/architecture.md)** · **[API guide](docs/engineering/public-api-guide.md)** · **[Contributing](CONTRIBUTING.md)** · **[rtwKit](https://github.com/martrtr/rtwKit)** · **[Discord](https://discord.gg/gAdfJZySPD)** · **[Fluxer](https://fluxer.gg/DK0198jA)**
 
 [![Status](https://img.shields.io/badge/status-early%20development-F59E0B)](docs/architecture.md)
-[![Rust](https://img.shields.io/badge/Rust-1.98.1-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.99.1-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-2563eb)](LICENSE)
 
 </div>
