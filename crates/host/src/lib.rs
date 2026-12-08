@@ -78,7 +78,7 @@ const EXTENSION_CONTENT_V1: &str = "rintawa.extension@1";
 const WORLD_DATABASE_FILE: &str = "world.sqlite";
 const WORLD_COMPOSITION_FILE: &str = "composition.toml";
 /// Maximum single raw asset size accepted by the local host asset store.
-pub const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
+pub use rintawa_artifacts::MAX_ASSET_BYTES;
 
 /// One composition activation deferred because required execution targets are unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]

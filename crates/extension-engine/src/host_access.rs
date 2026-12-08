@@ -259,6 +259,16 @@ pub trait AssetStoreAccess: Send + Sync {
     /// Imports exact bytes and returns their immutable digest/size/media reference.
     fn import_asset(&self, bytes: &[u8], media_type: &str) -> HostAccessResult<ImportedAsset>;
 
+    /// Creates a host-owned staged file on the asset filesystem.
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile>;
+
+    /// Imports a host-owned staged file without loading it into memory.
+    fn import_staged_asset(
+        &self,
+        file: tempfile::NamedTempFile,
+        media_type: &str,
+    ) -> HostAccessResult<ImportedAsset>;
+
     /// Reads one exact verified immutable asset under an explicit caller-owned byte bound.
     fn read_asset(
         &self,
@@ -678,6 +688,17 @@ impl AssetStoreAccess for UnavailableAssetStoreAccess {
         Err(HostAccessError::Unavailable)
     }
     fn import_asset(&self, _bytes: &[u8], _media_type: &str) -> HostAccessResult<ImportedAsset> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        Err(HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        _: tempfile::NamedTempFile,
+        _: &str,
+    ) -> HostAccessResult<ImportedAsset> {
         Err(HostAccessError::Unavailable)
     }
 

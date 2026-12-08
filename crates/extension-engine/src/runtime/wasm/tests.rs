@@ -271,6 +271,18 @@ impl AssetStoreAccess for RecordingScopedHostAccess {
         })
     }
 
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        tempfile::NamedTempFile::new().map_err(|_| HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        file: tempfile::NamedTempFile,
+        media_type: &str,
+    ) -> HostAccessResult<ImportedAsset> {
+        let bytes = std::fs::read(file.path()).map_err(|_| HostAccessError::Unavailable)?;
+        self.import_asset(&bytes, media_type)
+    }
+
     fn read_asset(
         &self,
         digest: &str,
@@ -1033,6 +1045,7 @@ fn test_should_gate_and_bound_generic_asset_import() {
     );
     let budget = WasmExecutionBudget {
         max_asset_import_bytes: 4,
+        max_asset_upload_bytes: 4,
         ..WasmExecutionBudget::default()
     };
     let mut state = WasmHostState::with_host_services_and_budget(
@@ -1103,6 +1116,59 @@ fn test_should_gate_and_bound_generic_asset_import() {
     let replacement =
         AssetStoreHost::begin_upload(&mut state, String::from("image/png"), 4).unwrap();
     AssetStoreHost::cancel_upload(&mut state, replacement).unwrap();
+    state.max_asset_upload_bytes = rintawa_artifacts::MAX_ASSET_BYTES;
+    let boundary = AssetStoreHost::begin_upload(
+        &mut state,
+        "application/octet-stream".into(),
+        rintawa_artifacts::MAX_ASSET_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        state.asset_uploads[&boundary]
+            .file
+            .as_file()
+            .metadata()
+            .unwrap()
+            .len(),
+        0
+    );
+    let path = state.asset_uploads[&boundary].file.path().to_owned();
+    assert!(matches!(
+        AssetStoreHost::begin_upload(
+            &mut state,
+            "application/octet-stream".into(),
+            rintawa_artifacts::MAX_ASSET_BYTES + 1
+        ),
+        Err(AssetStoreError::MessageTooLarge)
+    ));
+    AssetStoreHost::cancel_upload(&mut state, boundary).unwrap();
+    assert!(!path.exists());
+    // Exercise real staged I/O beyond the previous 32 MiB boundary.
+    let size = 33 * 1024 * 1024;
+    let large =
+        AssetStoreHost::begin_upload(&mut state, "application/octet-stream".into(), size as u64)
+            .unwrap();
+    let chunk = vec![7; 32 * 1024];
+    for _ in 0..size / chunk.len() {
+        AssetStoreHost::append_upload(&mut state, large, chunk.clone()).unwrap();
+    }
+    assert_eq!(
+        state.asset_uploads[&large]
+            .file
+            .as_file()
+            .metadata()
+            .unwrap()
+            .len(),
+        size as u64
+    );
+    let path = state.asset_uploads[&large].file.path().to_owned();
+    assert_eq!(
+        AssetStoreHost::finish_upload(&mut state, large)
+            .unwrap()
+            .size,
+        size as u64
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -2525,6 +2591,16 @@ struct FileAssetAccess {
 }
 impl AssetStoreAccess for FileAssetAccess {
     fn import_asset(&self, _: &[u8], _: &str) -> HostAccessResult<ImportedAsset> {
+        Err(HostAccessError::Unavailable)
+    }
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        Err(HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        _: tempfile::NamedTempFile,
+        _: &str,
+    ) -> HostAccessResult<ImportedAsset> {
         Err(HostAccessError::Unavailable)
     }
     fn read_asset(&self, _: &str, _: u64, _: &str, _: usize) -> HostAccessResult<Vec<u8>> {

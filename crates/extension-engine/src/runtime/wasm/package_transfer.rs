@@ -480,9 +480,19 @@ mod tests {
             Err(WorldSessionError::MessageTooLarge)
         ));
         assert!(matches!(
-            WorldSessionsHost::begin_package_upload(&mut s, 1024 * 1024 * 1024 + 1),
+            WorldSessionsHost::begin_package_upload(
+                &mut s,
+                rintawa_artifacts::MAX_RTW_ARCHIVE_BYTES + 1
+            ),
             Err(WorldSessionError::MessageTooLarge)
         ));
+        // Admission and cancellation at the new limit consume metadata only.
+        let boundary = WorldSessionsHost::begin_package_upload(
+            &mut s,
+            rintawa_artifacts::MAX_RTW_ARCHIVE_BYTES,
+        )
+        .unwrap();
+        WorldSessionsHost::close_package_transfer(&mut s, boundary).unwrap();
         let size = 17 * 1024 * 1024;
         let h = WorldSessionsHost::begin_package_upload(&mut s, size).unwrap();
         assert!(matches!(

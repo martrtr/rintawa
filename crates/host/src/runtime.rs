@@ -947,6 +947,31 @@ impl AssetStoreAccess for LocalHostAccess {
         })
     }
 
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        self.home()?
+            .asset_store()
+            .stage_upload()
+            .map_err(map_asset_import_error)
+    }
+
+    fn import_staged_asset(
+        &self,
+        file: tempfile::NamedTempFile,
+        media_type: &str,
+    ) -> HostAccessResult<ImportedAsset> {
+        let home = self.home()?;
+        let imported = home
+            .asset_store()
+            .import_staged(file, media_type.to_string())
+            .map_err(map_asset_import_error)?;
+        let reference = imported.asset_ref();
+        Ok(ImportedAsset {
+            digest: reference.digest.to_string(),
+            size: reference.size,
+            media_type: reference.media_type.to_string(),
+        })
+    }
+
     fn read_asset(
         &self,
         digest: &str,
@@ -4513,6 +4538,19 @@ mod tests {
             imported.media_type,
         )?;
         home.asset_store().verify(&reference)?;
+        let staged = home.asset_store().stage_upload()?;
+        staged.as_file().set_len(33 * 1024 * 1024)?;
+        let large =
+            AssetStoreAccess::import_staged_asset(&access, staged, "application/octet-stream")
+                .map_err(|error| anyhow::anyhow!("staged import failed: {error:?}"))?;
+        assert_eq!(large.size, 33 * 1024 * 1024);
+        let large_ref = AssetRef::new(
+            AssetDigest::parse(&large.digest)?,
+            large.size,
+            large.media_type,
+        )?;
+        home.asset_store().verify(&large_ref)?;
+
         assert_eq!(
             AssetStoreAccess::read_asset(&access, &imported.digest, imported.size, "image/png", 64,),
             Ok(b"portrait".to_vec())

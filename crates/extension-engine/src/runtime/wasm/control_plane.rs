@@ -184,10 +184,8 @@ impl AssetStoreHost for WasmHostState {
         expected_size: u64,
     ) -> Result<u64, AssetStoreError> {
         self.require_asset_import_access()?;
-        let expected_size =
-            usize::try_from(expected_size).map_err(|_| AssetStoreError::MessageTooLarge)?;
         if expected_size == 0
-            || expected_size > self.max_asset_import_bytes
+            || expected_size > self.max_asset_upload_bytes
             || media_type.is_empty()
             || media_type.len() > self.max_host_message_bytes
         {
@@ -196,11 +194,11 @@ impl AssetStoreHost for WasmHostState {
         let reserved = self
             .asset_uploads
             .values()
-            .try_fold(0_usize, |total, upload| {
+            .try_fold(0_u64, |total, upload| {
                 total.checked_add(upload.expected_size)
             })
             .ok_or(AssetStoreError::Rejected)?;
-        if reserved.saturating_add(expected_size) > self.max_asset_import_bytes {
+        if reserved.saturating_add(expected_size) > self.max_asset_upload_bytes {
             return Err(AssetStoreError::Rejected);
         }
         let handle = self
@@ -219,7 +217,12 @@ impl AssetStoreHost for WasmHostState {
                     .clone(),
                 expected_size,
                 media_type,
-                bytes: Vec::new(),
+                file: self
+                    .host_access
+                    .asset_store
+                    .stage_asset()
+                    .map_err(map_asset_store_access_error)?,
+                written: 0,
             },
         );
         Ok(handle)
@@ -247,14 +250,17 @@ impl AssetStoreHost for WasmHostState {
             .get_mut(&handle)
             .ok_or(AssetStoreError::Rejected)?;
         let next_len = upload
-            .bytes
-            .len()
-            .checked_add(bytes.len())
+            .written
+            .checked_add(bytes.len() as u64)
             .ok_or(AssetStoreError::MessageTooLarge)?;
         if next_len > upload.expected_size {
             return Err(AssetStoreError::MessageTooLarge);
         }
-        upload.bytes.extend_from_slice(&bytes);
+        if std::io::Write::write_all(upload.file.as_file_mut(), &bytes).is_err() {
+            self.asset_uploads.remove(&handle);
+            return Err(AssetStoreError::Unavailable);
+        }
+        upload.written = next_len;
         Ok(())
     }
 
@@ -275,7 +281,7 @@ impl AssetStoreHost for WasmHostState {
         let complete = self
             .asset_uploads
             .get(&handle)
-            .is_some_and(|upload| upload.bytes.len() == upload.expected_size);
+            .is_some_and(|upload| upload.written == upload.expected_size);
         if !complete {
             return Err(AssetStoreError::Rejected);
         }
@@ -283,7 +289,16 @@ impl AssetStoreHost for WasmHostState {
             .asset_uploads
             .remove(&handle)
             .ok_or(AssetStoreError::Rejected)?;
-        self.publish_asset(&upload.bytes, &upload.media_type)
+        let imported = self
+            .host_access
+            .asset_store
+            .import_staged_asset(upload.file, &upload.media_type)
+            .map_err(map_asset_store_access_error)?;
+        Ok(WitAssetRef {
+            digest: imported.digest,
+            size: imported.size,
+            media_type: imported.media_type,
+        })
     }
 
     fn cancel_upload(&mut self, handle: u64) -> Result<(), AssetStoreError> {

@@ -72,6 +72,51 @@ fn test_should_pack_deterministically_with_stable_zip_metadata() -> Result<()> {
 }
 
 #[test]
+fn test_default_storage_policy_is_independent_from_buffered_reads() {
+    let limits = RtwLimits::default();
+    assert_eq!(rintawa_artifacts::MAX_ASSET_BYTES, 1_u64 << 40);
+    assert_eq!(limits.max_archive_bytes, 4_u64 << 40);
+    assert_eq!(limits.max_entry_bytes, limits.max_archive_bytes);
+    assert_eq!(limits.max_uncompressed_bytes, 8_u64 << 40);
+    assert_eq!(
+        rintawa_artifacts::MAX_BUFFERED_ENTRY_BYTES,
+        512 * 1024 * 1024
+    );
+}
+
+#[test]
+#[ignore = "explicit ZIP64 streaming acceptance check"]
+fn test_should_pack_and_stream_zip64_entry_larger_than_four_gib() -> Result<()> {
+    let root = TempDir::new()?;
+    let source = write_source(&root)?;
+    let size = 4_u64 * 1024 * 1024 * 1024 + 1;
+    // Sparse source file and compressed output: no multi-GiB RAM or disk allocation.
+    fs::File::create(source.join("assets/large.bin"))?.set_len(size)?;
+    let output = root.path().join("large.rtw");
+    pack_directory(&source, &output, RtwLimits::default())?;
+    let path = ArtifactPath::parse("assets/large.bin")?;
+    let mut archive = RtwArchive::open(&output, RtwLimits::default())?;
+    assert_eq!(
+        archive
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .uncompressed_size,
+        size
+    );
+    assert!(matches!(
+        archive.read(&path),
+        Err(RtwError::EntryTooLarge { .. })
+    ));
+    assert!(matches!(
+        archive.read_with_limit(&path, size),
+        Err(RtwError::EntryTooLarge { .. })
+    ));
+    assert_eq!(archive.copy_to(&path, &mut std::io::sink(), size)?, size);
+    Ok(())
+}
+
+#[test]
 fn test_should_pack_memory_entries_identically_to_directory_source() -> Result<()> {
     let root = TempDir::new()?;
     let source = write_source(&root)?;

@@ -13,9 +13,13 @@ mod pack;
 mod path;
 mod store;
 
-pub use archive::{ArtifactEntry, RtwArchive, RtwLimits};
+pub use archive::{
+    ArtifactEntry, MAX_BUFFERED_ENTRY_BYTES, MAX_RTW_ARCHIVE_BYTES, MAX_RTW_EXPANDED_BYTES,
+    RtwArchive, RtwLimits,
+};
 pub use asset::{
     AssetDigest, AssetError, AssetImport, AssetMediaType, AssetRef, AssetResult, AssetStore,
+    MAX_ASSET_BYTES,
 };
 pub use digest::ArtifactDigest;
 pub use error::{RtwError, RtwResult};

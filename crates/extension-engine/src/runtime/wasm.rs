@@ -212,9 +212,10 @@ use world_system_bindings::exports::rintawa::engine::world_system::Error as Worl
 #[derive(Debug)]
 struct PendingAssetUpload {
     owner: ComponentPrincipal,
-    expected_size: usize,
+    expected_size: u64,
     media_type: String,
-    bytes: Vec<u8>,
+    file: tempfile::NamedTempFile,
+    written: u64,
 }
 
 #[derive(Debug)]
@@ -285,6 +286,7 @@ pub struct WasmHostState {
     max_artifact_read_bytes: usize,
     max_artifact_import_bytes: usize,
     max_asset_import_bytes: usize,
+    max_asset_upload_bytes: u64,
     next_asset_upload_handle: u64,
     asset_uploads: HashMap<u64, PendingAssetUpload>,
     next_user_resource_upload_handle: u64,
@@ -463,6 +465,7 @@ impl WasmHostState {
             max_artifact_read_bytes: budget.max_artifact_read_bytes,
             max_artifact_import_bytes: budget.max_artifact_import_bytes,
             max_asset_import_bytes: budget.max_asset_import_bytes,
+            max_asset_upload_bytes: budget.max_asset_upload_bytes,
             next_asset_upload_handle: 0,
             asset_uploads: HashMap::new(),
             next_user_resource_upload_handle: 0,

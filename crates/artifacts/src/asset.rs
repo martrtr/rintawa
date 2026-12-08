@@ -15,6 +15,9 @@ use thiserror::Error;
 
 use crate::{ArtifactDigest, ImportDisposition};
 
+/// Largest single persisted raw asset in the default local host policy.
+pub const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
 const SHA256_DIRECTORY: &str = "sha256";
 const TEMPORARY_DIRECTORY: &str = "tmp";
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
@@ -274,15 +277,47 @@ impl AssetStore {
         self.import_reader(&mut source, media_type)
     }
 
+    /// Creates an owned temporary upload on the same filesystem as the CAS.
+    /// Dropping the file cancels the incomplete upload.
+    pub fn stage_upload(&self) -> AssetResult<NamedTempFile> {
+        Ok(NamedTempFile::new_in(&self.temporary_directory)?)
+    }
+
+    /// Finalizes an upload created by this store without copying it a second time.
+    pub fn import_staged(
+        &self,
+        mut staged: NamedTempFile,
+        media_type: impl Into<String>,
+    ) -> AssetResult<AssetImport> {
+        if staged.path().parent() != Some(self.temporary_directory.as_path()) {
+            return Err(AssetError::UnsupportedSource(
+                staged.path().display().to_string(),
+            ));
+        }
+        let media_type = AssetMediaType::parse(media_type)?;
+        let (digest, size) = hash_open_file(staged.as_file_mut(), self.maximum_asset_bytes)?;
+        self.publish_staged(staged, digest, size, media_type)
+    }
+
     fn import_reader(
         &self,
         source: &mut impl Read,
         media_type: AssetMediaType,
     ) -> AssetResult<AssetImport> {
-        let mut temporary = NamedTempFile::new_in(&self.temporary_directory)?;
+        let mut temporary = self.stage_upload()?;
         let (digest, size) =
             copy_and_hash(source, temporary.as_file_mut(), self.maximum_asset_bytes)?;
-        temporary.as_file_mut().sync_all()?;
+        self.publish_staged(temporary, digest, size, media_type)
+    }
+
+    fn publish_staged(
+        &self,
+        temporary: NamedTempFile,
+        digest: AssetDigest,
+        size: u64,
+        media_type: AssetMediaType,
+    ) -> AssetResult<AssetImport> {
+        temporary.as_file().sync_all()?;
         let reference = AssetRef {
             digest,
             size,
@@ -611,6 +646,30 @@ mod tests {
             store.verify(imported.asset_ref()),
             Err(AssetError::StoreCorruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit large-file acceptance check"]
+    fn test_should_finalize_staged_asset_at_512_mib_boundary() -> AssetResult<()> {
+        let root = TempDir::new()?;
+        let maximum = 512 * 1024 * 1024;
+        let store = AssetStore::open(root.path().join("assets"), maximum)?;
+        let staged = store.stage_upload()?;
+        staged.as_file().set_len(maximum)?;
+        let path = staged.path().to_owned();
+        let imported = store.import_staged(staged, "application/octet-stream")?;
+        assert_eq!(imported.asset_ref().size, maximum);
+        assert!(!path.exists());
+        store.verify(imported.asset_ref())?;
+        let excessive = store.stage_upload()?;
+        excessive.as_file().set_len(maximum + 1)?;
+        let path = excessive.path().to_owned();
+        assert!(matches!(
+            store.import_staged(excessive, "application/octet-stream"),
+            Err(AssetError::AssetTooLarge { .. })
+        ));
+        assert!(!path.exists());
         Ok(())
     }
 

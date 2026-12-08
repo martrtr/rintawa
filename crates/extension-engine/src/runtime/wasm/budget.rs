@@ -44,6 +44,8 @@ pub struct WasmExecutionBudget {
     pub max_artifact_import_bytes: usize,
     /// Maximum raw asset bytes accepted by one generic asset import call.
     pub max_asset_import_bytes: usize,
+    /// Total reserved bytes for streamed asset uploads per component.
+    pub max_asset_upload_bytes: u64,
     /// Maximum world-session mutations accepted during one guest callback.
     pub max_world_session_mutations_per_execution: usize,
     /// Maximum cooperative background tasks owned by one WASM component.
@@ -92,6 +94,7 @@ impl Default for WasmExecutionBudget {
             max_artifact_read_bytes: 8 * 1024 * 1024,
             max_artifact_import_bytes: 32 * 1024 * 1024,
             max_asset_import_bytes: 32 * 1024 * 1024,
+            max_asset_upload_bytes: rintawa_artifacts::MAX_ASSET_BYTES,
             max_world_session_mutations_per_execution: 8,
             max_background_tasks: 8,
             min_background_task_interval_ms: 10,

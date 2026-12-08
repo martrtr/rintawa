@@ -14,6 +14,12 @@ use crate::{
     path::{parent_paths, validate_archive_name},
 };
 
+/// Default physical and expanded storage policies, not ZIP format limits.
+pub const MAX_RTW_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024 * 1024;
+pub const MAX_RTW_EXPANDED_BYTES: u64 = 8 * 1024 * 1024 * 1024 * 1024;
+/// Preserve the former bound for APIs returning a complete in-memory entry.
+pub const MAX_BUFFERED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Host policy limits applied while opening an RTW artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtwLimits {
@@ -32,10 +38,10 @@ pub struct RtwLimits {
 impl Default for RtwLimits {
     fn default() -> Self {
         Self {
-            max_archive_bytes: 1024 * 1024 * 1024,
+            max_archive_bytes: MAX_RTW_ARCHIVE_BYTES,
             max_entries: 100_000,
-            max_entry_bytes: 256 * 1024 * 1024,
-            max_uncompressed_bytes: 2 * 1024 * 1024 * 1024,
+            max_entry_bytes: MAX_RTW_ARCHIVE_BYTES,
+            max_uncompressed_bytes: MAX_RTW_EXPANDED_BYTES,
             max_manifest_bytes: 64 * 1024,
         }
     }
@@ -123,20 +129,20 @@ impl RtwArchive {
         self.entries.contains_key(path)
     }
 
-    /// Reads one regular file while enforcing the configured per-entry limit.
+    /// Reads one regular file within the buffered-read and configured entry limits.
     ///
     /// # Errors
     ///
     /// Returns [`RtwError::EntryNotFound`] for an unknown path, or another RTW
     /// error if decompression or bounded reading fails.
     pub fn read(&mut self, path: &ArtifactPath) -> RtwResult<Vec<u8>> {
-        self.read_with_limit(path, self.limits.max_entry_bytes)
+        self.read_with_limit(path, MAX_BUFFERED_ENTRY_BYTES)
     }
 
     /// Reads one regular file with an additional caller-provided byte limit.
     ///
-    /// The effective limit never exceeds the archive policy configured at open
-    /// time. Declared uncompressed size is checked before allocating or
+    /// The effective limit never exceeds the archive policy or the buffered-read
+    /// ceiling. Use copy_to for larger entries. Declared size is checked before allocating or
     /// decompressing the entry.
     ///
     /// # Errors
@@ -163,7 +169,9 @@ impl RtwArchive {
             index,
             path.as_str(),
             entry.uncompressed_size,
-            maximum_bytes.min(self.limits.max_entry_bytes),
+            maximum_bytes
+                .min(self.limits.max_entry_bytes)
+                .min(MAX_BUFFERED_ENTRY_BYTES),
         )
     }
 
@@ -429,11 +437,11 @@ fn copy_zip_entry<R: Read + Seek>(
             break;
         }
         total = total.saturating_add(read as u64);
-        if total > maximum {
+        if total > maximum.min(declared_size) {
             return Err(RtwError::EntryTooLarge {
                 path: path.to_string(),
                 actual: total,
-                maximum,
+                maximum: maximum.min(declared_size),
             });
         }
         writer.write_all(&buffer[..read])?;
