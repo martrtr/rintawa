@@ -19,3 +19,15 @@ docs/specs/TEMPLATE.md
 
 # Local private architecture backup
 /.vscode.zip
+
+
+# Custom Directories
+/NOTE
+/TEST
+
+# Environment
+/.direnv
+
+# AI agents
+/.codex
+AGENTS.md

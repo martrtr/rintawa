@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Rebuild the transport provider and consumer WebAssembly components used by the engine tests.
+# After changing the fixture, run `bash build.sh` from this directory.
 set -euo pipefail
 fixture_root="$(cd "$(dirname "$0")" && pwd)"
 core_root="$(cd "$fixture_root/../../../../.." && pwd)"

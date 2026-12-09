@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Bootstrap and run the self-contained Rintawa Linux pre-alpha bundle.
+# Install the bundled packages on first use and start Rintawa with its pre-alpha data.
+# From the extracted archive, run `./start.sh` or `./start.sh --once` to check startup.
 set -euo pipefail
 
 bundle_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
