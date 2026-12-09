@@ -602,6 +602,45 @@ impl LocalHostAccess {
                 .map_err(map_host_access_error)
         })
     }
+    fn apply_reusable_policy(&self, change: &LivePolicyChange) -> HostAccessResult<()> {
+        let home = self.home()?;
+        let target = &change.target;
+        let scope = RuntimeScopeId::new(&target.scope_id);
+        let _scope_lock = home
+            .lock_composition_scope(&scope)
+            .map_err(map_host_access_error)?;
+        let _rule_lock = home
+            .try_lock_reusable_policy()
+            .map_err(map_host_access_error)?;
+        let profile = home
+            .load_composition_for_scope_locked(&scope)
+            .map_err(map_host_access_error)?;
+        let artifact: ArtifactDigest = target
+            .artifact
+            .parse()
+            .map_err(|_| HostAccessError::Rejected)?;
+        let component = rintawa_sdk::types::ComponentId::new(&target.component_id);
+        if !profile.activations.iter().any(|a| {
+            a.enabled
+                && a.scope_id == scope
+                && a.instance_id.as_str() == target.instance_id
+                && a.artifact == artifact
+        }) {
+            return Err(HostAccessError::Rejected);
+        }
+        let mut policy = home.load_reusable_policy().map_err(map_host_access_error)?;
+        let rights = crate::reusable_policy::change_rights(
+            policy.rights(&artifact, &component),
+            &change.delta,
+        )
+        .map_err(|_| HostAccessError::Rejected)?;
+        policy.set(artifact, component, rights.clone());
+        self.policy_control()?
+            .apply_reusable_runtime(target, &rights, || {
+                home.save_reusable_policy(&policy)
+                    .map_err(map_host_access_error)
+            })
+    }
     fn apply_current_policy(
         &self,
         scope: &str,
@@ -1341,6 +1380,9 @@ impl RuntimePolicyAccess for LocalHostAccess {
         let _lock = home
             .lock_composition_scope(&scope_id)
             .map_err(map_host_access_error)?;
+        let _rule_lock = home
+            .try_lock_reusable_policy()
+            .map_err(map_host_access_error)?;
         let profile = home
             .load_composition_for_scope_locked(&scope_id)
             .map_err(map_host_access_error)?;
@@ -1362,15 +1404,44 @@ impl RuntimePolicyAccess for LocalHostAccess {
             "httpOrigins":profile.http_loopback_origins.iter().filter(|g|g.scope_id==scope_id && g.instance_id.as_str()==instance && g.component_id.as_str()==component).map(|g|g.origin.clone()).collect::<Vec<_>>(),
             "secretRead":profile.secret_read_grants.iter().filter(|g|g.scope_id==scope_id && g.instance_id.as_str()==instance && g.component_id.as_str()==component).map(|g|g.path.to_string()).collect::<Vec<_>>()
         });
+        let artifact = snapshot
+            .target
+            .artifact
+            .parse()
+            .map_err(|_| HostAccessError::Rejected)?;
+        let reusable = home
+            .load_reusable_policy()
+            .map_err(map_host_access_error)?
+            .rights(&artifact, &rintawa_sdk::types::ComponentId::new(component));
+        value["reusable"] = serde_json::json!({
+            "granted": reusable.granted,
+            "httpOrigins": reusable.http_origins,
+            "secretRead": []
+        });
         serde_json::to_string(&value).map_err(|_| HostAccessError::Unavailable)
     }
     fn apply_live_change(&self, raw: &str) -> HostAccessResult<()> {
         if raw.len() > 64 * 1024 {
             return Err(HostAccessError::Rejected);
         }
-        let change: LivePolicyChange =
-            serde_json::from_str(raw).map_err(|_| HostAccessError::Rejected)?;
-        self.apply_policy(&change)
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Request {
+            target: rintawa_extension_engine::LivePolicyTarget,
+            delta: LivePolicyDelta,
+            #[serde(default)]
+            reuse_across_scopes: bool,
+        }
+        let request: Request = serde_json::from_str(raw).map_err(|_| HostAccessError::Rejected)?;
+        let change = LivePolicyChange {
+            target: request.target,
+            delta: request.delta,
+        };
+        if request.reuse_across_scopes {
+            self.apply_reusable_policy(&change)
+        } else {
+            self.apply_policy(&change)
+        }
     }
 
     fn list_http_origins(&self, scope_id: &str) -> HostAccessResult<Vec<RuntimeHttpOriginGrant>> {
@@ -1824,6 +1895,7 @@ pub struct HostRuntime {
     host_shell_provider: Option<ComponentRef>,
     host_access: Option<Arc<LocalHostAccess>>,
     world_data: WorldDataRuntimeControl,
+    _runtime_lease: Option<std::fs::File>,
 }
 
 impl HostHome {
@@ -1991,6 +2063,7 @@ impl HostRuntime {
     /// every artifact is registered, the remaining instances use the ordinary
     /// deterministic full-topology activation plan.
     pub fn start(home: &HostHome) -> HostResult<Self> {
+        let runtime_lease = home.try_lock_home_runtime()?;
         home.recover_world_staging()?;
         let profile_lock = home.lock_composition_scope(&RuntimeScopeId::new(HOST_SCOPE))?;
         let profile = home.load_profile()?;
@@ -2115,6 +2188,7 @@ impl HostRuntime {
             host_shell_provider,
             host_access: Some(access),
             world_data,
+            _runtime_lease: Some(runtime_lease),
         })
     }
 
@@ -2130,6 +2204,17 @@ impl HostRuntime {
         self.active_worlds.contains_key(&world_id)
     }
 
+    fn ensure_home(&self, home: &HostHome) -> HostResult<()> {
+        if self
+            .host_access
+            .as_ref()
+            .is_some_and(|access| access.home_root != home.root())
+        {
+            return Err(HostError::ForeignHome);
+        }
+        Ok(())
+    }
+
     /// Opens one persistent world and starts its authoritative command worker.
     ///
     /// Property definitions come from the exact artifacts installed in this world's
@@ -2137,9 +2222,10 @@ impl HostRuntime {
     ///
     /// # Errors
     ///
-    /// Returns WorldAlreadyActive for duplicate activation, world/storage errors,
-    /// or World Runtime startup errors.
+    /// Returns ForeignHome for a different Home, WorldAlreadyActive for duplicate
+    /// activation, world/storage errors, or World Runtime startup errors.
     pub fn activate_world(&mut self, home: &HostHome, world_id: WorldId) -> HostResult<()> {
+        self.ensure_home(home)?;
         let result = self.activate_world_inner(home, world_id);
         let status_result = self.record_world_session_result(world_id, &result);
         match result {
@@ -2351,6 +2437,7 @@ impl HostRuntime {
         world_id: WorldId,
         edits: &[crate::WorldActivationEdit],
     ) -> HostResult<Vec<crate::ActivationRecord>> {
+        self.ensure_home(home)?;
         if self.active_worlds.contains_key(&world_id)
             || self.pending_world_cleanup.contains_key(&world_id)
         {
@@ -2615,6 +2702,7 @@ impl HostRuntime {
                 .retain(|id| self.engine.extension_instance_state(id).is_some());
         }
         if world_failures.is_empty() && cleanup_failures.is_empty() {
+            self._runtime_lease.take();
             Ok(())
         } else {
             Err(HostError::ShutdownFailed(Box::new(HostShutdownFailures {
@@ -2936,6 +3024,8 @@ fn start_activations(
     activations: &[&crate::ActivationRecord],
     ownership: &mut ActivatedComposition,
 ) -> HostResult<()> {
+    let _reusable_lock = home.lock_reusable_policy()?;
+    let reusable = home.load_reusable_policy()?;
     let loader = RtwExtensionLoader::new();
     let registered = &mut ownership.registered_instances;
     let started = &mut ownership.started_instances;
@@ -2991,6 +3081,17 @@ fn start_activations(
                                 &activation.instance_id,
                                 &grant.component_id,
                                 &grant.origin,
+                            )?;
+                        }
+                        for rule in reusable
+                            .rules
+                            .iter()
+                            .filter(|r| r.artifact == activation.artifact)
+                        {
+                            engine.restore_reusable_runtime_rights(
+                                &activation.instance_id,
+                                &rule.component,
+                                &rule.rights,
                             )?;
                         }
                         crate::secret_config::apply_secret_read_grants(
@@ -3348,6 +3449,236 @@ fn bootstrap_batch_error(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reusable_policy_matches_existing_and_future_worlds_without_copying_local_approvals()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let source = root.path().join("source");
+        std::fs::create_dir(&source)?;
+        std::fs::write(
+            source.join("rtw.toml"),
+            "format = 1\ncontent = \"rintawa.extension@1\"\nentry = \"manifest.toml\"\n",
+        )?;
+        std::fs::write(
+            source.join("component.wasm"),
+            include_str!("../../extension-engine/tests/fixtures/stateful_component.wat"),
+        )?;
+        std::fs::write(
+            source.join("manifest.toml"),
+            r#"id = "fixture.reusable"
+name = "Reusable permission fixture"
+version = "0.0.1"
+sdk = "^0.0"
+[[components]]
+id = "backend"
+kind = "runtime"
+target = "rintawa.runtime.wasm-component@1"
+entry = "component.wasm"
+[components.permissions]
+runtime = ["http-request", "background-task"]
+"#,
+        )?;
+        let package = root.path().join("fixture.rtw");
+        rintawa_artifacts::pack_directory(
+            &source,
+            &package,
+            rintawa_artifacts::RtwLimits::default(),
+        )?;
+        let installed = home.install_local_rtw(&package, None)?.activation;
+        home.set_world_default(&installed.subject, true)?;
+        let first = home.create_world()?.id;
+        let second = home.create_world()?.id;
+        let first_scope = world_runtime_scope_id(first);
+        let second_scope = world_runtime_scope_id(second);
+        let home_owner = ComponentRef::new(installed.instance_id.clone(), "backend");
+        home.grant_runtime_permission(
+            RuntimeScopeId::new(HOST_SCOPE),
+            home_owner.clone(),
+            RuntimePermission::HttpRequest,
+        )?;
+        let mut host = HostRuntime::start(&home)?;
+        assert!(matches!(
+            HostRuntime::start(&home),
+            Err(HostError::HomeRuntimeBusy)
+        ));
+        let independent = HostHome::open(root.path().join("independent"))?;
+        HostRuntime::start(&independent)?.shutdown()?;
+        let independent_world = independent.create_world()?.id;
+        assert!(matches!(
+            host.activate_world(&independent, independent_world),
+            Err(HostError::ForeignHome)
+        ));
+        assert!(matches!(
+            host.configure_world_activation_group(&independent, independent_world, &[]),
+            Err(HostError::ForeignHome)
+        ));
+
+        assert!(matches!(
+            home.revoke_reusable_permissions(&installed.digest, &"backend".into()),
+            Err(HostError::HomeRuntimeBusy)
+        ));
+        #[cfg(unix)]
+        let alias = {
+            let path = root.path().join("alias");
+            std::os::unix::fs::symlink(home.root(), &path)?;
+            HostHome::open(path)?
+        };
+        #[cfg(not(unix))]
+        let alias = HostHome::open(home.root().join("."))?;
+        assert_eq!(home.root(), alias.root());
+        host.activate_world(&alias, first)?;
+        let first_owner = ComponentRef::new(
+            home.load_world_composition(first)?.activations[0]
+                .instance_id
+                .clone(),
+            "backend",
+        );
+        let second_owner = ComponentRef::new(
+            home.load_world_composition(second)?.activations[0]
+                .instance_id
+                .clone(),
+            "backend",
+        );
+        let access = host.host_access.clone().unwrap();
+        let target = host
+            .secret_consumer_target(&first_scope, &first_owner)
+            .unwrap();
+        let request = serde_json::json!({"target":target,"delta":{"grantRuntime":["http-request"],"allowHttpOrigins":["http://localhost:12345"]},"reuseAcrossScopes":true});
+        access.apply_live_change(&request.to_string()).unwrap();
+        let inspect = |a: &LocalHostAccess,
+                       scope: &RuntimeScopeId,
+                       owner: &ComponentRef|
+         -> serde_json::Value {
+            serde_json::from_str(
+                &a.live_component_policy(
+                    scope.as_str(),
+                    owner.instance_id.as_str(),
+                    owner.component_id.as_str(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let baseline = inspect(&access, &RuntimeScopeId::new(HOST_SCOPE), &home_owner);
+        assert_eq!(
+            baseline["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        assert_eq!(baseline["persisted"]["httpOrigins"], serde_json::json!([]));
+        assert_eq!(
+            baseline["reusable"]["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        assert!(
+            home.load_world_composition(first)?
+                .runtime_permissions
+                .is_empty()
+        );
+        host.activate_world(&home, second)?;
+        assert_eq!(
+            inspect(&access, &second_scope, &second_owner)["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        let third = home.create_world()?.id;
+        let third_scope = world_runtime_scope_id(third);
+        let third_owner = ComponentRef::new(
+            home.load_world_composition(third)?.activations[0]
+                .instance_id
+                .clone(),
+            "backend",
+        );
+        assert!(
+            home.load_world_composition(third)?
+                .runtime_permissions
+                .is_empty()
+        );
+        host.activate_world(&home, third)?;
+        assert_eq!(
+            inspect(&access, &third_scope, &third_owner)["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        // Reusable approvals are not exported as ordinary template requests.
+        host.deactivate_world(second)?;
+        let template_path = root.path().join("template.rtw");
+        home.export_world_template(second, &template_path)?;
+        let reusable_only_template = home.install_package(&template_path)?.digest;
+        let copied = home
+            .create_world_from_template(&reusable_only_template, None, false)?
+            .world
+            .id;
+        assert!(
+            home.load_world_composition(copied)?
+                .runtime_permissions
+                .is_empty()
+        );
+
+        // An independently requested template approval and creation-origin
+        // approval stay local and must survive reusable-rule revocation.
+        home.grant_runtime_permission(
+            second_scope.clone(),
+            second_owner.clone(),
+            RuntimePermission::HttpRequest,
+        )?;
+        let local_template_path = root.path().join("local-template.rtw");
+        home.export_world_template(second, &local_template_path)?;
+        let local_template = home.install_package(&local_template_path)?.digest;
+        assert!(matches!(
+            home.create_world_from_template(&local_template, None, false),
+            Err(HostError::TemplateApprovalRequired(_))
+        ));
+        let local_copy = WorldId::new();
+        home.create_world_from_template_with_permissions(
+            &serde_json::json!({
+                "worldId":local_copy.to_string(),"digest":local_template,"title":"Local",
+                "approveRuntimePermissions":true,"permissions":[{
+                    "slot":"instance-0","componentId":"backend","artifact":installed.digest,
+                    "httpOrigins":["http://localhost:12345"],"secretRead":[]
+                }]
+            })
+            .to_string(),
+        )?;
+        let local_scope = world_runtime_scope_id(local_copy);
+        let local_owner = ComponentRef::new(
+            home.load_world_composition(local_copy)?.activations[0]
+                .instance_id
+                .clone(),
+            "backend",
+        );
+        host.shutdown()?;
+        let mut restarted = HostRuntime::start(&home)?;
+        restarted.activate_world(&home, first)?;
+        restarted.activate_world(&home, local_copy)?;
+        let access = restarted.host_access.clone().unwrap();
+        assert_eq!(
+            inspect(&access, &first_scope, &first_owner)["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        let target = restarted
+            .secret_consumer_target(&first_scope, &first_owner)
+            .unwrap();
+        access.apply_live_change(&serde_json::json!({"target":target,"delta":{"revokeRuntime":["http-request"]},"reuseAcrossScopes":true}).to_string()).unwrap();
+        assert_eq!(
+            inspect(&access, &first_scope, &first_owner)["granted"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            inspect(&access, &RuntimeScopeId::new(HOST_SCOPE), &home_owner)["granted"],
+            serde_json::json!(["http-request"])
+        );
+        assert_eq!(
+            inspect(&access, &local_scope, &local_owner)["httpOrigins"],
+            serde_json::json!(["http://localhost:12345"])
+        );
+        assert_eq!(
+            inspect(&access, &local_scope, &local_owner)["reusable"]["httpOrigins"],
+            serde_json::json!([])
+        );
+        assert!(home.list_reusable_permissions()?.is_empty());
+        restarted.shutdown()?;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn compilation_cache_requires_a_private_owned_directory() -> HostResult<()> {
@@ -3587,6 +3918,7 @@ mod tests {
         )?;
 
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -3677,6 +4009,7 @@ mod tests {
         engine.start_extension_instance(&foreign_instance)?;
 
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -4035,6 +4368,7 @@ mod tests {
             engine.start_extension_instance(instance)?;
         }
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -4180,6 +4514,7 @@ mod tests {
         }
 
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -4256,6 +4591,7 @@ mod tests {
         }
 
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -4309,6 +4645,7 @@ mod tests {
         )?;
 
         let mut host = HostRuntime {
+            _runtime_lease: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),

@@ -526,7 +526,9 @@ pub trait RuntimePolicyAccess: Send + Sync {
     ) -> HostAccessResult<String> {
         Err(HostAccessError::Rejected)
     }
-    /// Persist and publish one strict, bounded JSON LivePolicyChange for that target.
+    /// Persist and publish one strict, bounded JSON decision for that target.
+    /// The optional `reuseAcrossScopes` boolean explicitly selects reusable
+    /// artifact/component runtime and loopback-origin consent instead of local policy.
     fn apply_live_change(&self, _change: &str) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
     }

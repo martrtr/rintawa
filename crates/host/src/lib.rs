@@ -14,6 +14,7 @@
 mod profile;
 #[cfg(test)]
 mod published_preference_tests;
+mod reusable_policy;
 mod runtime;
 mod secret_config;
 mod shared_secrets;
@@ -50,6 +51,7 @@ pub use profile::{
     HostExecutionRequirement, HttpLoopbackOriginGrant, PROFILE_SCHEMA, PreferredProviderSelection,
     RuntimePermissionGrant, SecretReadGrant,
 };
+pub use reusable_policy::ReusablePermissionRule;
 pub use runtime::HostRuntime;
 pub use shared_secrets::{ManagedSecretEntry, SecretStorageError};
 pub use templates::{CreatedTemplateWorld, PackageInstallResult, TemplateSummary};
@@ -263,6 +265,15 @@ pub enum HostError {
     /// Live consumers must be stopped before the selected Host provider can be removed.
     #[error("Host composition change blocked: {0}")]
     BaselineInUse(String),
+    /// Another live Host owns this Home, or offline reusable policy maintenance is running.
+    #[error("Home runtime is busy")]
+    HomeRuntimeBusy,
+    /// The supplied Home does not own this live runtime.
+    #[error("runtime belongs to another Home")]
+    ForeignHome,
+    /// A reusable runtime-consent rule is invalid.
+    #[error("invalid reusable runtime consent")]
+    InvalidReusablePermissionPolicy,
     /// Native shared credential storage failure with sanitized diagnostics.
     #[error(transparent)]
     SecretStorage(#[from] SecretStorageError),

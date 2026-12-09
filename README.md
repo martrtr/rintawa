@@ -67,6 +67,10 @@ configured composition:
 ./target/release/rintawa run
 ```
 
+You can approve an extension’s access just for this World or remember it in Home
+and all Worlds that use the same build. See [managing permissions](docs/engineering/public-api-guide.md#live-runtime-permission-administration)
+to review or revoke saved approvals.
+
 A fresh build does not include a preconfigured graphical experience. The compatible
 web runtime, UI and application packages are maintained separately in rtwKit. See
 [the architecture](docs/architecture.md) for lifecycle and capability boundaries,

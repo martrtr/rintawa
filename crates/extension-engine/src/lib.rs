@@ -31,6 +31,7 @@ pub use live_policy::{
     LivePolicyChange, LivePolicyControl, LivePolicyDelta, LivePolicySnapshot, LivePolicyTarget,
     SecretSlotAuthority,
 };
+pub use runtime_permissions::ReusableRuntimeRights;
 
 pub use activation::{ActivationPlan, ActivationPlanError};
 pub use artifact_host::{

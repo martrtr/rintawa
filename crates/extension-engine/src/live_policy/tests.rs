@@ -523,3 +523,74 @@ fn runtime_revoke_cancels_only_affected_capability_for_exact_owner() {
     .unwrap();
     assert!(task.revoked.load(Ordering::Acquire));
 }
+
+#[test]
+fn reusable_permissions_preserve_local_sources_and_cancel_only_lost_effective_rights() {
+    let p = control();
+    let a = bind(&p.contexts, "a", b"v1");
+    let b = bind(&p.contexts, "b", b"v1");
+    let other = bind(&p.contexts, "other", b"v2");
+    let snapshot = |t: &LivePolicyTarget| {
+        p.snapshot(&t.scope_id, &t.instance_id, &t.component_id)
+            .unwrap()
+    };
+    let origin = "http://127.0.0.1:11434".to_string();
+    let approve = LivePolicyDelta {
+        grant_runtime: vec![RuntimePermission::HttpRequest],
+        allow_http_origins: vec![origin.clone()],
+        ..Default::default()
+    };
+    p.apply(&change(&a, approve.clone()), || Ok(())).unwrap();
+    let rule = ReusableRuntimeRights {
+        granted: vec![RuntimePermission::HttpRequest],
+        http_origins: vec![origin.clone()],
+    };
+    assert!(
+        p.apply_reusable_runtime(&a, &rule, || Err(HostAccessError::Unavailable))
+            .is_err()
+    );
+    assert!(snapshot(&b).granted.is_empty());
+    p.apply_reusable_runtime(&a, &rule, || Ok(())).unwrap();
+    assert_eq!(snapshot(&b).http_origins, vec![origin.clone()]);
+    assert!(snapshot(&other).http_origins.is_empty());
+    let http_token = |target: &LivePolicyTarget| {
+        p.runtime
+            .register_http(
+                &ComponentRef::new(target.instance_id.as_str(), target.component_id.as_str()),
+                target.activation.parse().unwrap(),
+                &url::Url::parse(&origin).unwrap(),
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .unwrap()
+    };
+    let a_token = http_token(&a);
+    let b_token = http_token(&b);
+    p.apply(&change(&b, approve), || Ok(())).unwrap();
+    p.apply(
+        &change(
+            &b,
+            LivePolicyDelta {
+                revoke_runtime: vec![RuntimePermission::HttpRequest],
+                ..Default::default()
+            },
+        ),
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(snapshot(&b).http_origins, vec![origin.clone()]);
+    assert!(!a_token.revoked.load(Ordering::Acquire));
+    assert!(!b_token.revoked.load(Ordering::Acquire));
+    p.apply_reusable_runtime(&b, &ReusableRuntimeRights::default(), || Ok(()))
+        .unwrap();
+    assert_eq!(snapshot(&a).http_origins, vec![origin]);
+    assert!(snapshot(&b).granted.is_empty());
+    assert!(!a_token.revoked.load(Ordering::Acquire));
+    assert!(b_token.revoked.load(Ordering::Acquire));
+    let mut stale = b.clone();
+    stale.activation = "0".into();
+    assert!(
+        p.apply_reusable_runtime(&stale, &rule, || panic!("stale rule persisted"))
+            .is_err()
+    );
+}

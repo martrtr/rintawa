@@ -67,6 +67,21 @@ small documents and binary files; consumers interpret their contents. It does no
 activate a package or access files outside the RTW. Package bytes are not secret
 storage. World-scoped components cannot use this administrative interface.
 
+## Live runtime permission administration
+
+Browser extensions request access through `ui.request-permissions`. The trusted
+shell inspects the target with `live-component-policy` and sends the approved
+`target` and `delta` to `apply-live-change`.
+
+Approval applies to the current instance by default. With explicit consent,
+`reuseAcrossScopes: true` shares runtime permissions and exact loopback origins
+with the same component and build in Home and all Worlds. Credential bindings
+and direct secret access stay local. Revoking a shared approval preserves any
+independent local approval.
+
+List saved approvals with `rintawa list-reusable-permissions`. To revoke one,
+stop the Host and run `rintawa revoke-reusable-permissions sha256:<digest> <component>`.
+
 ## Scoped credentials
 
 `secret-prompt` requests the trusted Host picker. `credentials` provides direct,

@@ -86,6 +86,13 @@ enum Commands {
         #[arg(long, default_value = HOST_SCOPE)]
         scope: String,
     },
+    /// List explicitly reusable runtime policies across Home and Worlds.
+    ListReusablePermissions,
+    /// Remove an exact reusable policy while the Host is stopped.
+    RevokeReusablePermissions {
+        artifact: ArtifactDigest,
+        component: String,
+    },
     /// List explicitly approved local HTTP origins for one composition scope.
     ListHttpOrigins {
         /// Baseline, default-world recipe or exact World runtime scope.
@@ -238,6 +245,31 @@ fn main() -> Result<()> {
             permission,
             scope,
         } => revoke_runtime_permission(&home, instance, component, permission, scope),
+        Commands::ListReusablePermissions => {
+            for rule in home.list_reusable_permissions()? {
+                println!("{} {}:", rule.artifact, rule.component);
+                for permission in rule.rights.granted {
+                    println!("  {}", permission);
+                }
+                for origin in rule.rights.http_origins {
+                    println!("  {}", origin);
+                }
+            }
+            Ok(())
+        }
+        Commands::RevokeReusablePermissions {
+            artifact,
+            component,
+        } => {
+            home.revoke_reusable_permissions(
+                &artifact,
+                &rintawa_sdk::types::ComponentId::new(component),
+            )?;
+            println!(
+                "Reusable policy removed; independent local approvals are unchanged. Restart any running Host."
+            );
+            Ok(())
+        }
         Commands::ListHttpOrigins { scope } => list_http_origins(&home, scope),
         Commands::GrantHttpOrigin {
             instance,

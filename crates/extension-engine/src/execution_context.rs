@@ -251,6 +251,25 @@ impl ExecutionContexts {
         ))
     }
 
+    pub(crate) fn matching_policy_owners(
+        &self,
+        digest: &str,
+        component: &str,
+    ) -> Result<Vec<ComponentRef>, TransportError> {
+        let view = self.0.try_read().map_err(|_| TransportError::Unavailable)?;
+        Ok(view
+            .bindings
+            .iter()
+            .filter(|(owner, b)| {
+                owner.component_id.as_str() == component
+                    && b.verified
+                        .as_ref()
+                        .is_some_and(|v| v.digest.to_string() == digest)
+            })
+            .map(|(owner, _)| owner.clone())
+            .collect())
+    }
+
     /// Resolve only Host-attested live artifacts. Preference I/O holds no view lock.
     pub(crate) fn published_preference_source(
         &self,

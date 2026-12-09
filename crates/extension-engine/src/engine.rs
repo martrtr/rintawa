@@ -1202,6 +1202,51 @@ impl ExtensionEngine {
             .map_err(|()| EngineError::RuntimePermissionUnavailable)
     }
 
+    /// Restores exact reusable rights for a registered, not yet started component.
+    /// The Host must hold its reusable policy lock through registration and start.
+    pub fn restore_reusable_runtime_rights(
+        &self,
+        instance_id: &ExtensionInstanceId,
+        component_id: &ComponentId,
+        rights: &crate::ReusableRuntimeRights,
+    ) -> EngineResult<()> {
+        let extension = self
+            .extensions
+            .get(instance_id)
+            .ok_or_else(|| EngineError::ExtensionInstanceNotFound(instance_id.to_string()))?;
+        let component = extension
+            .manifest
+            .components
+            .iter()
+            .find(|c| &c.id == component_id)
+            .ok_or_else(|| EngineError::RuntimePermissionComponentNotFound {
+                extension_id: extension.manifest.id.to_string(),
+                component_id: component_id.to_string(),
+            })?;
+        if rights
+            .granted
+            .iter()
+            .any(|g| !component.permissions.runtime.contains(g))
+            || (!rights.http_origins.is_empty()
+                && !rights.granted.contains(&RuntimePermission::HttpRequest))
+        {
+            return Err(EngineError::RuntimePermissionUnavailable);
+        }
+        if rights
+            .http_origins
+            .iter()
+            .any(|o| crate::canonical_http_loopback_origin(o).as_deref() != Some(o.as_str()))
+        {
+            return Err(EngineError::InvalidHttpLoopbackOrigin);
+        }
+        self.runtime_permissions
+            .install_reusable(
+                ComponentRef::new(instance_id.clone(), component_id.clone()),
+                rights,
+            )
+            .map_err(|()| EngineError::RuntimePermissionUnavailable)
+    }
+
     /// Grants one exact local HTTP origin to a manifest-authorized component.
     ///
     /// This Host-controlled capability is distinct from enabling generic HTTPS.

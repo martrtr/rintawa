@@ -572,7 +572,8 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     let mut fixture = Harness::new(false)?;
     fixture.host.activate_world(&fixture.home, fixture.world)?;
     fixture.probe.release();
-    let replacement = HostRuntime::start(&fixture.home)?;
+    let independent = HostHome::open(fixture._root.path().join("independent"))?;
+    let replacement = HostRuntime::start(&independent)?;
     let active = std::mem::replace(&mut fixture.host, replacement);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -583,6 +584,10 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     let worker = std::thread::spawn(move || drop(active));
     let dropped_component = ready_rx.recv_timeout(Duration::from_secs(5))?;
     assert!(!dropped_component.is_empty());
+    assert!(matches!(
+        HostRuntime::start(&fixture.home),
+        Err(HostError::HomeRuntimeBusy)
+    ));
     // HostRuntime::drop has already released WorldRuntime's writer before
     // entering the Engine component destructor barrier.
     drop(fixture.home.open_world_storage(fixture.world)?);
@@ -599,6 +604,7 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     fixture.home.load_world_state(fixture.world)?;
     release_tx.send(())?;
     worker.join().unwrap();
+    HostRuntime::start(&fixture.home)?.shutdown()?;
     drop(fixture.home.lock_world_lifecycle(fixture.world)?);
     fixture.host.shutdown()?;
     Ok(())

@@ -2,7 +2,9 @@
 use crate::{
     execution_context::ExecutionContexts,
     host_access::{HostAccessError, HostAccessResult},
-    runtime_permissions::RuntimePermissionManager,
+    runtime_permissions::{
+        ReusableRuntimeRights, RuntimePermissionManager, RuntimePolicySources, RuntimeRights,
+    },
     secrets::{SecretGrants, SecretManager},
 };
 use rintawa_sdk::{
@@ -343,6 +345,104 @@ impl LivePolicyControl {
         })
     }
 
+    /// Replaces a reusable policy for all matching verified live owners, after
+    /// validating the captured decision target and persistently saving the rule.
+    pub fn apply_reusable_runtime(
+        &self,
+        target: &LivePolicyTarget,
+        rights: &ReusableRuntimeRights,
+        persist: impl FnOnce() -> HostAccessResult<()>,
+    ) -> HostAccessResult<()> {
+        let _lifecycle = self
+            .contexts
+            .1
+            .try_lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let owner = ComponentRef::new(target.instance_id.as_str(), target.component_id.as_str());
+        let (context, verified) = self
+            .contexts
+            .policy_identity(&owner)
+            .map_err(|_| HostAccessError::Rejected)?;
+        if context.scope.as_str() != target.scope_id
+            || context.principal.activation.to_string() != target.activation
+            || verified.digest.to_string() != target.artifact
+            || rights
+                .granted
+                .iter()
+                .any(|p| !verified.permissions.runtime.contains(p))
+            || duplicate_or_conflict(&rights.granted, &[])
+            || duplicate_or_conflict(&rights.http_origins, &[])
+            || rights.http_origins.len() > 64
+            || (!rights.http_origins.is_empty()
+                && !rights.granted.contains(&RuntimePermission::HttpRequest))
+            || rights
+                .http_origins
+                .iter()
+                .any(|o| crate::canonical_http_loopback_origin(o).as_deref() != Some(o.as_str()))
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        let matching = self
+            .contexts
+            .matching_policy_owners(&target.artifact, &target.component_id)
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let mut grants = self
+            .runtime
+            .grants
+            .try_write()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let mut origins = self
+            .runtime
+            .http_loopback_origins
+            .try_write()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let mut sources = self
+            .runtime
+            .sources
+            .try_lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let reusable = RuntimeRights::from(rights);
+        persist()?;
+        for owner in matching {
+            let old = RuntimeRights {
+                grants: grants.get(&owner).cloned().unwrap_or_default(),
+                origins: origins.get(&owner).cloned().unwrap_or_default(),
+            };
+            let local = sources
+                .get(&owner)
+                .map(|s| s.local.clone())
+                .unwrap_or_else(|| old.clone());
+            let effective = local.union(&reusable);
+            sources.insert(
+                owner.clone(),
+                RuntimePolicySources {
+                    local,
+                    reusable: reusable.clone(),
+                },
+            );
+            grants.insert(owner.clone(), effective.grants.clone());
+            origins.insert(owner.clone(), effective.origins.clone());
+            self.cancel_lost_rights(&owner, &old, &effective);
+        }
+        Ok(())
+    }
+
+    fn cancel_lost_rights(&self, owner: &ComponentRef, old: &RuntimeRights, new: &RuntimeRights) {
+        for permission in old.grants.difference(&new.grants) {
+            self.runtime
+                .cancel_resources(owner, Some(*permission), None);
+        }
+        for origin in old.origins.difference(&new.origins) {
+            self.runtime.cancel_http(owner, Some(origin));
+        }
+        if old.grants.contains(&RuntimePermission::UserResourceRead)
+            && !new.grants.contains(&RuntimePermission::UserResourceRead)
+            && let Some(cleanup) = self.contexts.detach_resource_access(owner)
+        {
+            cleanup.dispose();
+        }
+    }
+
     /// Validates, durably saves, then publishes under a lifecycle fence.
     ///
     /// The Host holds its existing scope file lock around this call. No live state
@@ -417,14 +517,27 @@ impl LivePolicyControl {
             .read_grants
             .try_write()
             .map_err(|_| HostAccessError::Unavailable)?;
-        let mut next_grants = grants.get(&owner).cloned().unwrap_or_default();
+        let mut sources = self
+            .runtime
+            .sources
+            .try_lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let old = RuntimeRights {
+            grants: grants.get(&owner).cloned().unwrap_or_default(),
+            origins: origins.get(&owner).cloned().unwrap_or_default(),
+        };
+        let local = sources
+            .get(&owner)
+            .map(|s| s.local.clone())
+            .unwrap_or_else(|| old.clone());
+        let mut next_grants = local.grants;
         for g in &d.grant_runtime {
             next_grants.insert(*g);
         }
         for g in &d.revoke_runtime {
             next_grants.remove(g);
         }
-        let mut next_origins = origins.get(&owner).cloned().unwrap_or_default();
+        let mut next_origins = local.origins;
         if !d.allow_http_origins.is_empty()
             && !next_grants.contains(&RuntimePermission::HttpRequest)
         {
@@ -464,8 +577,18 @@ impl LivePolicyControl {
             return Err(HostAccessError::Rejected);
         }
         persist()?;
-        grants.insert(owner.clone(), next_grants);
-        origins.insert(owner.clone(), next_origins);
+        let local = RuntimeRights {
+            grants: next_grants,
+            origins: next_origins,
+        };
+        let effective = if let Some(source) = sources.get_mut(&owner) {
+            source.local = local.clone();
+            local.union(&source.reusable)
+        } else {
+            local
+        };
+        grants.insert(owner.clone(), effective.grants.clone());
+        origins.insert(owner.clone(), effective.origins.clone());
         if secrets
             .get(&owner)
             .map(|g| g.patterns.as_slice())
@@ -484,19 +607,7 @@ impl LivePolicyControl {
         }
         drop(secrets);
         drop(origins);
-        for permission in &d.revoke_runtime {
-            self.runtime
-                .cancel_resources(&owner, Some(*permission), None);
-        }
-        for origin in &d.deny_http_origins {
-            self.runtime.cancel_http(&owner, Some(origin));
-        }
-        if d.revoke_runtime
-            .contains(&RuntimePermission::UserResourceRead)
-            && let Some(cleanup) = self.contexts.detach_resource_access(&owner)
-        {
-            cleanup.dispose();
-        }
+        self.cancel_lost_rights(&owner, &old, &effective);
         drop(grants);
         Ok(())
     }
