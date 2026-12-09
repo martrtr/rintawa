@@ -2,7 +2,7 @@
 
 1. [Nix flake](#nix-flake) — one development shell for NixOS, Linux, and macOS.
 2. [Rustup without Nix](#rustup-without-nix) — native tools on Linux or macOS, or Ubuntu under WSL2 on Windows.
-3. [Build and check Core](#build-and-check-core) — the same commands for either setup.
+3. [Development workflow](docs/development.md) — Core, rtwKit, full GUI, extension installation, and tests.
 
 Run the commands from the root of a full Git clone. The CI secret scan reads the
 entire Git history. For an existing shallow clone, run `git fetch --unshallow`.
@@ -12,12 +12,14 @@ entire Git history. For an existing shallow clone, run `git fetch --unshallow`.
 With Nix installed, enter the development shell on x86_64 or ARM64:
 
 ```sh
+# Enter the reproducible Core development shell.
 nix develop
 ```
 
 Check which Rust compiler the shell provides.
 
 ``` sh
+# Confirm the pinned compiler is active.
 rustc --version
 ```
 
@@ -71,51 +73,20 @@ Use these versions for comparison when troubleshooting a native build.
 Run from the repository root to compare installed versions:
 
 ```sh
-rustc -vV   # Includes the host target and LLVM version.
-cargo --version
-git --version
-gcc --version
-clang --version
-pkg-config --version
-cmake --version
-sqlite3 --version
+rustc -vV           # Compiler, host target and LLVM version.
+cargo --version     # Cargo package manager.
+git --version       # Source control.
+gcc --version       # Native compiler (if installed).
+clang --version     # Alternative native compiler (if installed).
+pkg-config --version # Native library discovery (if installed).
+cmake --version     # Native build tooling (if installed).
+sqlite3 --version   # Optional SQLite command-line tool.
 ```
 
 </details>
 
-## Build and check Core
+## Next: build and develop
 
-Both setups should report **rustc 1.99.1**. The [workspace manifest](Cargo.toml)
-declares package version **0.0.1**, Rust edition **2024**, and minimum Rust
-version **1.98**.
-
-Build the Core CLI in release mode using the dependencies in Cargo.lock, then
-print its help to confirm the binary starts.
-
-```sh
-cargo build --locked --release -p rintawa
-```
-```sh
-./target/release/rintawa --help # runs executable 
-```
-
-For local development, use either a workspace shortcut or its direct Cargo command.
-
-| Action | Shortcut | Direct command |
-|---|---|---|
-| Build the debug CLI | `cargo dev-build` | `cargo build --locked -p rintawa` |
-| Build the debug CLI if needed and start the runtime | `cargo dev-run` | `cargo run --locked -p rintawa -- run` |
-
-Before opening a pull request, run `bash scripts/check.sh`. This is the CI entry
-point for the secret scanner self-test and scan, Rust style and formatting checks,
-WASM SDK check, Clippy, workspace tests, and documentation build. The first
-secret scan downloads the pinned Gitleaks binary and verifies its checksum.
-
-To run the checks before every commit, enable the repository hook once per clone:
-
-```sh
-git config core.hooksPath .githooks
-```
-
-The hook uses Nix when available and rustup otherwise. If you enable the hook on
-a Nix installation, enable `nix-command` and `flakes` in your Nix configuration.
+Once Rust is available, continue with the [development workflow](docs/development.md).
+It includes commands for building Core, installing rtwKit, running the full app,
+working on React UI with Vite, building individual RTWs and running checks.
