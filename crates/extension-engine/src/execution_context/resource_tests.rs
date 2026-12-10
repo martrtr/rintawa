@@ -7,6 +7,8 @@ type Gate = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
 #[derive(Default)]
 struct Resources {
     entries: Mutex<HashMap<String, ComponentPrincipal>>,
+    produced: Mutex<HashMap<String, ComponentPrincipal>>,
+    publishing: Mutex<Option<Gate>>,
     taking: Mutex<Option<Gate>>,
     cleaning: Mutex<Option<Gate>>,
     probe: Mutex<Option<(ExecutionContexts, ExecutionContext)>>,
@@ -27,6 +29,19 @@ impl UserResourceAccess for Resources {
         _: Option<&str>,
     ) -> HostAccessResult<UserResourceRef> {
         Err(HostAccessError::Unavailable)
+    }
+    fn import_transient_resource(
+        &self,
+        reference: &UserResourceRef,
+        _: &Arc<Vec<u8>>,
+        principal: &ComponentPrincipal,
+    ) -> HostAccessResult<UserResourceRef> {
+        Self::wait(&self.publishing);
+        self.produced
+            .lock()
+            .unwrap()
+            .insert(reference.id.clone(), principal.clone());
+        Ok(reference.clone())
     }
     fn read_resource(
         &self,
@@ -71,6 +86,12 @@ impl UserResourceAccess for Resources {
         }
         Self::wait(&self.cleaning);
         self.entries
+            .lock()
+            .unwrap()
+            .retain(|_, owner| owner != principal);
+    }
+    fn release_transient_resources(&self, principal: &ComponentPrincipal) {
+        self.produced
             .lock()
             .unwrap()
             .retain(|_, owner| owner != principal);
@@ -316,4 +337,113 @@ fn same_activation_regrant_waits_until_previous_cleanup_finishes() {
     contexts
         .revoke_instance_if(&context.principal.instance_id, None)
         .dispose();
+}
+
+fn publish(
+    contexts: &ExecutionContexts,
+    context: &ExecutionContext,
+    resources: &Arc<Resources>,
+    id: &str,
+) -> Result<HostAccessResult<UserResourceRef>, TransportError> {
+    contexts.import_transient_resource(
+        context,
+        resources.clone(),
+        &UserResourceRef {
+            id: id.into(),
+            size: 1,
+            media_type: "application/octet-stream".into(),
+            name: None,
+        },
+        &Arc::new(vec![42]),
+    )
+}
+
+#[test]
+fn transient_producer_replacement_reclaims_only_exact_old_activation() {
+    let contexts = ExecutionContexts::default();
+    let resources = Arc::new(Resources::default());
+    let old = bind(&contexts, "same");
+    publish(&contexts, &old, &resources, "old")
+        .unwrap()
+        .unwrap();
+    let fresh = bind(&contexts, "same");
+    assert!(resources.produced.lock().unwrap().is_empty());
+    assert!(matches!(
+        publish(&contexts, &old, &resources, "stale"),
+        Err(TransportError::Inactive)
+    ));
+    publish(&contexts, &fresh, &resources, "fresh")
+        .unwrap()
+        .unwrap();
+    contexts
+        .revoke_instance_if(&old.principal.instance_id, Some(&old))
+        .dispose();
+    assert!(resources.produced.lock().unwrap().contains_key("fresh"));
+    contexts
+        .revoke_instance_if(&fresh.principal.instance_id, Some(&fresh))
+        .dispose();
+    assert!(resources.produced.lock().unwrap().is_empty());
+}
+
+#[test]
+fn racing_transient_publication_cannot_survive_effective_permission_revocation() {
+    let contexts = ExecutionContexts::default();
+    let resources = Arc::new(Resources::default());
+    let context = bind(&contexts, "producer");
+    let permissions = RuntimePermissionManager::default();
+    permissions
+        .grant(
+            context.principal.component(),
+            RuntimePermission::UserResourceImport,
+        )
+        .unwrap();
+    let (blocked, entered, resume) = gate();
+    *resources.publishing.lock().unwrap() = Some(blocked);
+    let creating = {
+        let contexts = contexts.clone();
+        let resources = resources.clone();
+        let permissions = permissions.clone();
+        let context = context.clone();
+        thread::spawn(move || {
+            permissions
+                .while_granted(
+                    &context.principal.component(),
+                    RuntimePermission::UserResourceImport,
+                    || {
+                        publish(&contexts, &context, &resources, "transient")
+                            .unwrap()
+                            .unwrap();
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        })
+    };
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (done, retired) = mpsc::sync_channel(1);
+    let revoking = {
+        let contexts = contexts.clone();
+        let permissions = permissions.clone();
+        let owner = context.principal.component();
+        thread::spawn(move || {
+            permissions.revoke_component(&owner, &contexts);
+            done.send(()).unwrap();
+        })
+    };
+    assert!(matches!(
+        retired.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    resume.send(()).unwrap();
+    creating.join().unwrap();
+    revoking.join().unwrap();
+    retired.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(resources.produced.lock().unwrap().is_empty());
+    assert_eq!(
+        permissions.has_grant(
+            &context.principal.component(),
+            RuntimePermission::UserResourceImport
+        ),
+        Ok(false)
+    );
 }

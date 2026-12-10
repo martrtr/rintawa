@@ -494,6 +494,15 @@ interface user-resources {
         name: option<string>,
     ) -> result<resource-ref, error>;
 
+    /// Creates a transferable resource reclaimed on exact producer activation
+    /// retirement or import-permission revocation until a successful take.
+    /// Requires user-resource-import; ordinary imports are unchanged.
+    import-transient-resource: func(
+        bytes: list<u8>,
+        media-type: string,
+        name: option<string>,
+    ) -> result<resource-ref, error>;
+
     /// Starts one bounded HostRuntime-local streaming resource upload.
     begin-upload: func(
         media-type: string,

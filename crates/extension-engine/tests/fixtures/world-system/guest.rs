@@ -15,6 +15,10 @@ fn dummy_resource() -> rintawa::engine::user_resources::ResourceRef {
 #[derive(Default)]
 struct ResourceProbe {
     pending: Vec<usize>,
+    pending_transient: Vec<usize>,
+    pending_take: Option<rintawa::engine::user_resources::ResourceRef>,
+    taken_transient: Option<rintawa::engine::user_resources::ResourceRef>,
+    transients: Vec<rintawa::engine::user_resources::ResourceRef>,
     owned: Vec<rintawa::engine::user_resources::ResourceRef>,
     originals: Vec<rintawa::engine::user_resources::ResourceRef>,
     trap: bool,
@@ -351,6 +355,18 @@ impl exports::rintawa::engine::task_handler::Guest for Fixture {
         if probe.trap {
             panic!("intentional resource task trap");
         }
+        if let Some(reference) = probe.pending_take.take() {
+            probe.taken_transient = Some(resources::take_resource(&reference).unwrap());
+            return;
+        }
+        if let Some(size) = probe.pending_transient.pop() {
+            let bytes = vec![42; size];
+            let reference =
+                resources::import_transient_resource(&bytes, "application/octet-stream", None)
+                    .unwrap();
+            probe.transients.push(reference);
+            return;
+        }
         let Some(size) = probe.pending.pop() else {
             return;
         };
@@ -392,6 +408,49 @@ impl exports::rintawa::engine::transport_handler::Guest for Fixture {
                 assert!(count <= 2 && probe.pending.len() + probe.owned.len() + count <= 2);
                 probe.pending.extend(std::iter::repeat_n(size, count));
                 serde_json::json!({"queued":count})
+            }
+            "transient-fill" => {
+                let size = request["bytes"].as_u64().unwrap() as usize;
+                let count = request["count"].as_u64().unwrap() as usize;
+                let mut guard = RESOURCE_PROBE.lock().unwrap();
+                let probe = guard.as_mut().unwrap();
+                assert!(
+                    count <= 2
+                        && probe.pending_transient.len() + probe.transients.len() + count <= 2
+                );
+                probe
+                    .pending_transient
+                    .extend(std::iter::repeat_n(size, count));
+                serde_json::json!({"queued":count})
+            }
+            "transient-state" => {
+                let guard = RESOURCE_PROBE.lock().unwrap();
+                let probe = guard.as_ref().unwrap();
+                let summarize = |v: &rintawa::engine::user_resources::ResourceRef| serde_json::json!({"id":v.id,"size":v.size,"mediaType":v.media_type,"name":v.name});
+                serde_json::json!({"count":probe.transients.len(),"references":probe.transients.iter().map(summarize).collect::<Vec<_>>()})
+            }
+            "transient-take" => {
+                use rintawa::engine::user_resources as resources;
+                let reference = &request["reference"];
+                let original = resources::ResourceRef {
+                    id: reference["id"].as_str().unwrap().into(),
+                    size: reference["size"].as_u64().unwrap(),
+                    media_type: reference["mediaType"].as_str().unwrap().into(),
+                    name: reference["name"].as_str().map(str::to_string),
+                };
+                RESOURCE_PROBE
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .pending_take = Some(original);
+                serde_json::json!({"queued":1})
+            }
+            "transient-take-state" => {
+                let guard = RESOURCE_PROBE.lock().unwrap();
+                let probe = guard.as_ref().unwrap();
+                let owned = probe.taken_transient.as_ref().map(|v| serde_json::json!({"id":v.id,"size":v.size,"mediaType":v.media_type,"name":v.name}));
+                serde_json::json!({"count":usize::from(owned.is_some()),"reference":owned})
             }
             "resource-state" => {
                 let guard = RESOURCE_PROBE.lock().unwrap();

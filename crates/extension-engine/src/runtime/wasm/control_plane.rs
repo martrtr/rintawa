@@ -412,6 +412,64 @@ impl UserResourcesHost for WasmHostState {
         self.publish_user_resource(&bytes, &media_type, name.as_deref())
     }
 
+    fn import_transient_resource(
+        &mut self,
+        bytes: Vec<u8>,
+        media_type: String,
+        name: Option<String>,
+    ) -> Result<WitUserResourceRef, UserResourceError> {
+        self.require_user_resource_import_access()?;
+        if bytes.is_empty()
+            || bytes.len() > self.max_artifact_import_bytes
+            || media_type.len() > self.max_host_message_bytes
+            || name
+                .as_ref()
+                .is_some_and(|value| value.len() > self.max_host_message_bytes)
+        {
+            return Err(UserResourceError::MessageTooLarge);
+        }
+        let context = self
+            .active_execution_context()
+            .map_err(|error| match error {
+                crate::runtime::wasm::RuntimeContextError::Unavailable => {
+                    UserResourceError::Unavailable
+                }
+                _ => UserResourceError::AccessNotActive,
+            })?
+            .clone();
+        // Prepare entropy and move the already allocated payload before any lock.
+        let mut entropy = [0u8; 32];
+        getrandom::fill(&mut entropy).map_err(|_| UserResourceError::Unavailable)?;
+        let reference = UserResourceRef {
+            id: entropy.iter().map(|byte| format!("{byte:02x}")).collect(),
+            size: bytes.len() as u64,
+            media_type,
+            name,
+        };
+        let bytes = std::sync::Arc::new(bytes);
+        let access = self.host_access.user_resources.clone();
+        let transition = self.runtime_permissions.while_granted(
+            &context.principal.component(),
+            RuntimePermission::UserResourceImport,
+            || {
+                self.transport
+                    .contexts
+                    .import_transient_resource(&context, access, &reference, &bytes)
+            },
+        );
+        match transition {
+            Err(()) => Err(UserResourceError::Unavailable),
+            Ok(None) => Err(UserResourceError::PermissionDenied),
+            Ok(Some(Err(crate::transport::TransportError::Unavailable))) => {
+                Err(UserResourceError::Unavailable)
+            }
+            Ok(Some(Err(_))) => Err(UserResourceError::AccessNotActive),
+            Ok(Some(Ok(result))) => result
+                .map(to_wit_user_resource_ref)
+                .map_err(map_user_resource_access_error),
+        }
+    }
+
     fn begin_upload(
         &mut self,
         media_type: String,

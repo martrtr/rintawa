@@ -33,40 +33,47 @@ use crate::{
 
 const HTTP_WORKER_CHANNEL_CAPACITY: usize = 4;
 const MAX_GLOBAL_HTTP_WORKERS: usize = 64;
+const MAX_GLOBAL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+static GLOBAL_UPLOAD_BYTES: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_HTTP_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-/// A process-wide worker slot bounds total OS threads across all World instances.
-struct HttpWorkerPermit {
+/// A process-wide reservation bounds workers and in-flight upload bytes across Worlds.
+struct HttpCapacityPermit {
+    amount: usize,
     counter: &'static AtomicUsize,
 }
 
-impl HttpWorkerPermit {
+impl HttpCapacityPermit {
     fn acquire() -> Result<Self, HttpRequestError> {
-        Self::acquire_from(&GLOBAL_HTTP_WORKERS, MAX_GLOBAL_HTTP_WORKERS)
+        Self::acquire_from(&GLOBAL_HTTP_WORKERS, MAX_GLOBAL_HTTP_WORKERS, 1)
     }
 
-    fn acquire_from(counter: &'static AtomicUsize, limit: usize) -> Result<Self, HttpRequestError> {
+    fn acquire_from(
+        counter: &'static AtomicUsize,
+        limit: usize,
+        amount: usize,
+    ) -> Result<Self, HttpRequestError> {
         let mut observed = counter.load(Ordering::Acquire);
         loop {
-            if observed >= limit {
+            if amount > limit.saturating_sub(observed) {
                 return Err(HttpRequestError::LimitExceeded);
             }
             match counter.compare_exchange_weak(
                 observed,
-                observed + 1,
+                observed + amount,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Self { counter }),
+                Ok(_) => return Ok(Self { counter, amount }),
                 Err(actual) => observed = actual,
             }
         }
     }
 }
 
-impl Drop for HttpWorkerPermit {
+impl Drop for HttpCapacityPermit {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(self.amount, Ordering::AcqRel);
     }
 }
 
@@ -275,11 +282,17 @@ impl WasmHostState {
                 )
                 .map_err(|_| HttpRequestError::PermissionDenied)?;
             self.http_requests.get_mut(&handle).unwrap().policy = Some(policy);
-            let permit = HttpWorkerPermit::acquire()?;
+            let permit = HttpCapacityPermit::acquire()?;
+            let upload = HttpCapacityPermit::acquire_from(
+                &GLOBAL_UPLOAD_BYTES,
+                MAX_GLOBAL_UPLOAD_BYTES,
+                validated.body.len(),
+            )?;
             let worker = thread::Builder::new()
                 .name("rintawa-http-request".into())
                 .spawn(move || {
                     let _permit = permit;
+                    let _upload = upload;
                     run_http_worker(
                         validated,
                         deadline,
@@ -548,7 +561,7 @@ fn is_forbidden_header(name: &HeaderName) -> bool {
 }
 
 fn run_http_worker(
-    request: ValidatedRequest,
+    mut request: ValidatedRequest,
     deadline: Instant,
     sender: SyncSender<WorkerEvent>,
     cancelled: Arc<AtomicBool>,
@@ -566,7 +579,7 @@ fn run_http_worker(
             tokio::select! {
                 biased;
                 _ = wake_cancelled.notified() => Err(HttpRequestError::Unavailable),
-                result = perform_http_request(&request, timeout, deadline, &sender, &cancelled) => result,
+                result = perform_http_request(&mut request, timeout, deadline, &sender, &cancelled) => result,
             }
         }),
         Err(_) => Err(HttpRequestError::Unavailable),
@@ -581,7 +594,7 @@ fn run_http_worker(
 }
 
 async fn perform_http_request(
-    request: &ValidatedRequest,
+    request: &mut ValidatedRequest,
     timeout: Duration,
     deadline: Instant,
     sender: &SyncSender<WorkerEvent>,
@@ -612,7 +625,7 @@ async fn perform_http_request(
     let mut response = client
         .request(request.method.clone(), request.url.clone())
         .headers(request.headers.clone())
-        .body(request.body.clone())
+        .body(std::mem::take(&mut request.body))
         .timeout(remaining)
         .send()
         .await
@@ -1266,20 +1279,32 @@ mod permit_tests {
     use super::*;
 
     #[test]
+    fn upload_reservations_share_capacity_and_release_exact_bytes() {
+        static BYTES: AtomicUsize = AtomicUsize::new(0);
+        let first = HttpCapacityPermit::acquire_from(&BYTES, 8, 5).unwrap();
+        let second = HttpCapacityPermit::acquire_from(&BYTES, 8, 3).unwrap();
+        assert!(HttpCapacityPermit::acquire_from(&BYTES, 8, 1).is_err());
+        drop(first);
+        assert_eq!(BYTES.load(Ordering::Acquire), 3);
+        drop(second);
+        assert_eq!(BYTES.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn test_should_release_http_worker_slot_on_drop_and_enforce_global_limit() {
         // Isolate the count: other network tests may run HTTP workers in parallel.
         static TEST_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-        let first = HttpWorkerPermit::acquire_from(&TEST_WORKERS, 1)
+        let first = HttpCapacityPermit::acquire_from(&TEST_WORKERS, 1, 1)
             .expect("first permit should be issued");
         assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 1);
         assert!(matches!(
-            HttpWorkerPermit::acquire_from(&TEST_WORKERS, 1),
+            HttpCapacityPermit::acquire_from(&TEST_WORKERS, 1, 1),
             Err(HttpRequestError::LimitExceeded)
         ));
         drop(first);
         assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 0);
-        let second = HttpWorkerPermit::acquire_from(&TEST_WORKERS, 1)
+        let second = HttpCapacityPermit::acquire_from(&TEST_WORKERS, 1, 1)
             .expect("released slot must be available again");
         drop(second);
         assert_eq!(TEST_WORKERS.load(Ordering::Acquire), 0);

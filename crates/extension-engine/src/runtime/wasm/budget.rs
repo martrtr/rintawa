@@ -105,7 +105,7 @@ impl Default for WasmExecutionBudget {
             http_fetch_timeout_ms: 15_000,
             max_http_redirects: 5,
             max_http_request_handles: 8,
-            max_http_request_body_bytes: 1024 * 1024,
+            max_http_request_body_bytes: 8 * 1024 * 1024,
             max_http_request_headers: 32,
             max_http_request_header_bytes: 8 * 1024,
             max_http_request_chunk_bytes: 16 * 1024,

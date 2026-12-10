@@ -318,6 +318,20 @@ pub trait UserResourceAccess: Send + Sync {
         name: Option<&str>,
     ) -> HostAccessResult<UserResourceRef>;
 
+    /// Publishes a transferable resource owned until take by this exact producer.
+    /// Reference identity and payload allocation are prepared by the Engine
+    /// before admission locks; only bounded metadata work is allowed here.
+    /// Implementors supporting this method must also reclaim untaken resources
+    /// in `release_transient_resources`.
+    fn import_transient_resource(
+        &self,
+        _reference: &UserResourceRef,
+        _bytes: &Arc<Vec<u8>>,
+        _producer: &ComponentPrincipal,
+    ) -> HostAccessResult<UserResourceRef> {
+        Err(HostAccessError::Unavailable)
+    }
+
     /// Reads one exact resource after verifying all reference metadata and the caller bound.
     fn read_resource(
         &self,
@@ -348,6 +362,11 @@ pub trait UserResourceAccess: Send + Sync {
     /// Implementations must recover poisoned metadata locks, finish bounded cleanup,
     /// and never call guests, perform I/O, or reenter execution/policy locks.
     fn release_owned_resources(&self, principal: &ComponentPrincipal);
+
+    /// Infallibly disposes of this exact producer activation's untaken transients.
+    /// The same cleanup/lock requirements as `release_owned_resources` apply.
+    /// A completed take has transferred cleanup away from the producer.
+    fn release_transient_resources(&self, _producer: &ComponentPrincipal) {}
 }
 
 /// Generic persistent-world catalog and lifecycle request operations.

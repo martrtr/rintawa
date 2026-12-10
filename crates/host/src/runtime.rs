@@ -64,6 +64,10 @@ const MAX_USER_RESOURCES: usize = 32;
 const MAX_USER_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum total bytes retained across all ephemeral user resources.
 const MAX_USER_RESOURCE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Separate transient pool; does not reduce ordinary user import capacity.
+const MAX_TRANSIENT_USER_RESOURCES: usize = 128;
+/// Maximum retained transient allocation across all producer/recipient activations.
+const MAX_TRANSIENT_USER_RESOURCE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum UTF-8 bytes retained for one resource media type.
 const MAX_USER_RESOURCE_MEDIA_TYPE_BYTES: usize = 128;
 /// Maximum UTF-8 bytes retained for one optional original file name.
@@ -279,14 +283,39 @@ impl WorldSessionRuntimeControl {
 #[derive(Clone)]
 struct StoredUserResource {
     reference: UserResourceRef,
-    bytes: Arc<[u8]>,
-    owner: Option<ComponentPrincipal>,
+    bytes: Arc<Vec<u8>>,
+    ownership: ResourceOwnership,
+    transient: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResourceOwnership {
+    Unowned,
+    Produced(ComponentPrincipal),
+    Acquired(ComponentPrincipal),
+}
+
+impl StoredUserResource {
+    fn quota_bytes(&self) -> usize {
+        if self.transient {
+            self.bytes.capacity()
+        } else {
+            self.bytes.len()
+        }
+    }
+    fn permits_bearer(&self, principal: Option<&ComponentPrincipal>) -> bool {
+        match &self.ownership {
+            ResourceOwnership::Acquired(owner) => Some(owner) == principal,
+            ResourceOwnership::Unowned | ResourceOwnership::Produced(_) => true,
+        }
+    }
 }
 
 #[derive(Default)]
 struct UserResourceRuntimeState {
     resources: BTreeMap<String, StoredUserResource>,
     total_bytes: usize,
+    transient_total_bytes: usize,
 }
 
 #[derive(Clone, Default)]
@@ -304,28 +333,15 @@ impl UserResourceRuntimeControl {
         if bytes.is_empty() || bytes.len() > MAX_USER_RESOURCE_BYTES {
             return Err(HostAccessError::Rejected);
         }
-        if media_type.is_empty()
-            || media_type.len() > MAX_USER_RESOURCE_MEDIA_TYPE_BYTES
-            || media_type != media_type.to_ascii_lowercase()
-            || !media_type.contains('/')
-        {
-            return Err(HostAccessError::Rejected);
-        }
-        if name.is_some_and(|value| {
-            value.trim().is_empty()
-                || value.len() > MAX_USER_RESOURCE_NAME_BYTES
-                || value.contains(['/', '\\'])
-        }) {
-            return Err(HostAccessError::Rejected);
-        }
+        Self::validate_metadata(media_type, name)?;
         {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| HostAccessError::Unavailable)?;
-            Self::check_capacity(&state, bytes.len())?;
+            Self::check_capacity(&state, bytes.len(), false)?;
         }
-        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let bytes = Arc::new(bytes.to_vec());
         let id = Uuid::now_v7().to_string();
         let size = u64::try_from(bytes.len()).map_err(|_| HostAccessError::Rejected)?;
         let reference = UserResourceRef {
@@ -338,7 +354,7 @@ impl UserResourceRuntimeControl {
             .state
             .lock()
             .map_err(|_| HostAccessError::Unavailable)?;
-        Self::check_capacity(&state, bytes.len())?;
+        Self::check_capacity(&state, bytes.len(), false)?;
         if state.resources.contains_key(&id) {
             return Err(HostAccessError::Rejected);
         }
@@ -348,15 +364,91 @@ impl UserResourceRuntimeControl {
             StoredUserResource {
                 reference: reference.clone(),
                 bytes,
-                owner: None,
+                ownership: ResourceOwnership::Unowned,
+                transient: false,
             },
         );
         Ok(reference)
     }
 
-    fn check_capacity(state: &UserResourceRuntimeState, size: usize) -> HostAccessResult<()> {
-        if state.resources.len() >= MAX_USER_RESOURCES
-            || state.total_bytes.saturating_add(size) > MAX_USER_RESOURCE_TOTAL_BYTES
+    fn import_transient(
+        &self,
+        reference: &UserResourceRef,
+        bytes: &Arc<Vec<u8>>,
+        producer: &ComponentPrincipal,
+    ) -> HostAccessResult<UserResourceRef> {
+        if bytes.is_empty()
+            || reference.id.is_empty()
+            || reference.size != bytes.len() as u64
+            || bytes.capacity() > MAX_TRANSIENT_USER_RESOURCE_TOTAL_BYTES
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        Self::validate_metadata(&reference.media_type, reference.name.as_deref())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        Self::check_capacity(&state, bytes.capacity(), true)?;
+        if state.resources.contains_key(&reference.id) {
+            return Err(HostAccessError::Rejected);
+        }
+        state.transient_total_bytes += bytes.capacity();
+        state.resources.insert(
+            reference.id.clone(),
+            StoredUserResource {
+                reference: reference.clone(),
+                bytes: bytes.clone(),
+                ownership: ResourceOwnership::Produced(producer.clone()),
+                transient: true,
+            },
+        );
+        Ok(reference.clone())
+    }
+
+    fn validate_metadata(media_type: &str, name: Option<&str>) -> HostAccessResult<()> {
+        if media_type.is_empty()
+            || media_type.len() > MAX_USER_RESOURCE_MEDIA_TYPE_BYTES
+            || media_type != media_type.to_ascii_lowercase()
+            || !media_type.contains('/')
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        if name.is_some_and(|value| {
+            value.len() > MAX_USER_RESOURCE_NAME_BYTES
+                || value.trim().is_empty()
+                || value.contains(['/', '\\'])
+        }) {
+            return Err(HostAccessError::Rejected);
+        }
+        Ok(())
+    }
+
+    fn check_capacity(
+        state: &UserResourceRuntimeState,
+        size: usize,
+        transient: bool,
+    ) -> HostAccessResult<()> {
+        let (count_limit, byte_limit, bytes) = if transient {
+            (
+                MAX_TRANSIENT_USER_RESOURCES,
+                MAX_TRANSIENT_USER_RESOURCE_TOTAL_BYTES,
+                state.transient_total_bytes,
+            )
+        } else {
+            (
+                MAX_USER_RESOURCES,
+                MAX_USER_RESOURCE_TOTAL_BYTES,
+                state.total_bytes,
+            )
+        };
+        if state
+            .resources
+            .values()
+            .filter(|resource| resource.transient == transient)
+            .count()
+            >= count_limit
+            || bytes.saturating_add(size) > byte_limit
         {
             return Err(HostAccessError::QueueFull);
         }
@@ -383,10 +475,7 @@ impl UserResourceRuntimeControl {
                 .get(&reference.id)
                 .ok_or(HostAccessError::NotFound)?;
             if resource.reference != *reference
-                || resource
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| Some(owner) != principal)
+                || !resource.permits_bearer(principal)
                 || resource.bytes.len() > maximum_bytes
             {
                 return Err(HostAccessError::Rejected);
@@ -413,19 +502,18 @@ impl UserResourceRuntimeControl {
                 .resources
                 .get(&reference.id)
                 .ok_or(HostAccessError::NotFound)?;
-            if resource.reference != *reference
-                || resource
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| Some(owner) != principal)
-            {
+            if resource.reference != *reference || !resource.permits_bearer(principal) {
                 return Err(HostAccessError::Rejected);
             }
             let removed = state
                 .resources
                 .remove(&reference.id)
                 .expect("verified resource");
-            state.total_bytes -= removed.bytes.len();
+            if removed.transient {
+                state.transient_total_bytes -= removed.quota_bytes();
+            } else {
+                state.total_bytes -= removed.quota_bytes();
+            }
             removed
         };
         drop(removed);
@@ -446,7 +534,7 @@ impl UserResourceRuntimeControl {
             .get(&reference.id)
             .ok_or(HostAccessError::NotFound)?;
         if resource.reference != *reference
-            || resource.owner.is_some()
+            || matches!(resource.ownership, ResourceOwnership::Acquired(_))
             || replacement_id.is_empty()
             || state.resources.contains_key(replacement_id)
         {
@@ -457,12 +545,18 @@ impl UserResourceRuntimeControl {
             .remove(&reference.id)
             .expect("verified resource");
         resource.reference.id = replacement_id.to_string();
-        resource.owner = Some(principal.clone());
+        resource.ownership = ResourceOwnership::Acquired(principal.clone());
         let result = resource.reference.clone();
         state.resources.insert(replacement_id.to_string(), resource);
         Ok(result)
     }
     fn release_owned(&self, principal: &ComponentPrincipal) {
+        self.release_matching(&ResourceOwnership::Acquired(principal.clone()));
+    }
+    fn release_transient(&self, principal: &ComponentPrincipal) {
+        self.release_matching(&ResourceOwnership::Produced(principal.clone()));
+    }
+    fn release_matching(&self, ownership: &ResourceOwnership) {
         let removed = {
             let mut state = self
                 .state
@@ -471,7 +565,7 @@ impl UserResourceRuntimeControl {
             let ids: Vec<_> = state
                 .resources
                 .iter()
-                .filter(|(_, resource)| resource.owner.as_ref() == Some(principal))
+                .filter(|(_, resource)| &resource.ownership == ownership)
                 .map(|(id, _)| id.clone())
                 .collect();
             let removed: Vec<_> = ids
@@ -481,7 +575,14 @@ impl UserResourceRuntimeControl {
             state.total_bytes = state
                 .resources
                 .values()
-                .map(|resource| resource.bytes.len())
+                .filter(|resource| !resource.transient)
+                .map(StoredUserResource::quota_bytes)
+                .sum();
+            state.transient_total_bytes = state
+                .resources
+                .values()
+                .filter(|resource| resource.transient)
+                .map(StoredUserResource::quota_bytes)
                 .sum();
             self.state.clear_poison();
             removed
@@ -1060,6 +1161,16 @@ impl UserResourceAccess for LocalHostAccess {
         self.user_resources.import(bytes, media_type, name)
     }
 
+    fn import_transient_resource(
+        &self,
+        reference: &UserResourceRef,
+        bytes: &Arc<Vec<u8>>,
+        producer: &ComponentPrincipal,
+    ) -> HostAccessResult<UserResourceRef> {
+        self.user_resources
+            .import_transient(reference, bytes, producer)
+    }
+
     fn read_resource(
         &self,
         reference: &UserResourceRef,
@@ -1087,6 +1198,9 @@ impl UserResourceAccess for LocalHostAccess {
     }
     fn release_owned_resources(&self, principal: &ComponentPrincipal) {
         self.user_resources.release_owned(principal);
+    }
+    fn release_transient_resources(&self, producer: &ComponentPrincipal) {
+        self.user_resources.release_transient(producer);
     }
 }
 
@@ -4673,6 +4787,120 @@ runtime = ["http-request", "background-task"]
             instance_id: ExtensionInstanceId::new(instance),
             component_id: ComponentId::new("backend"),
             activation,
+        }
+    }
+
+    fn transient_reference(id: &str, size: usize) -> UserResourceRef {
+        UserResourceRef {
+            id: id.into(),
+            size: size as u64,
+            media_type: "application/octet-stream".into(),
+            name: None,
+        }
+    }
+
+    #[test]
+    fn test_transient_resource_pool_is_independent_and_reclaims_precise_owners() {
+        let broker = UserResourceRuntimeControl::default();
+        let old = resource_owner("producer", 1);
+        let new = resource_owner("producer", 2);
+        let recipient = resource_owner("recipient", 1);
+        // Fill retained physical allocation quota, not merely logical payload size.
+        let chunk = MAX_TRANSIENT_USER_RESOURCE_TOTAL_BYTES / 4;
+        let import = |id: &str, owner: &ComponentPrincipal| {
+            let mut bytes = Vec::with_capacity(chunk);
+            bytes.push(42);
+            broker.import_transient(&transient_reference(id, 1), &Arc::new(bytes), owner)
+        };
+        let taken = import("taken", &old).unwrap();
+        let pending = import("pending", &old).unwrap();
+        let fresh = import("fresh", &new).unwrap();
+        let other = import("other", &recipient).unwrap();
+        assert_eq!(
+            broker.state.lock().unwrap().transient_total_bytes,
+            MAX_TRANSIENT_USER_RESOURCE_TOTAL_BYTES
+        );
+        assert_eq!(
+            broker.import_transient(&transient_reference("full", 1), &Arc::new(vec![1]), &old),
+            Err(HostAccessError::QueueFull)
+        );
+        // Legacy import capacity is entirely independent.
+        let legacy = broker.import(b"ordinary", "text/plain", None).unwrap();
+        let legacy_owned = broker.take(&legacy, &recipient, "legacy-owned").unwrap();
+        let original = Arc::clone(&broker.state.lock().unwrap().resources[&taken.id].bytes);
+        let private = broker.take(&taken, &recipient, "private").unwrap();
+        assert!(Arc::ptr_eq(
+            &original,
+            &broker.state.lock().unwrap().resources[&private.id].bytes
+        ));
+        drop(original);
+        broker.release_transient(&old);
+        assert_eq!(broker.read(&pending, 1), Err(HostAccessError::NotFound));
+        assert!(broker.read_for(&private, 1, Some(&recipient)).is_ok());
+        assert!(broker.read(&fresh, 1).is_ok());
+        assert!(broker.read(&other, 1).is_ok());
+        assert_eq!(
+            broker.state.lock().unwrap().transient_total_bytes,
+            3 * chunk
+        );
+        let replacement = import("replacement", &new).unwrap();
+        broker.release_transient(&old);
+        assert!(broker.read(&replacement, 1).is_ok());
+        broker.release_owned(&recipient);
+        assert_eq!(
+            broker.read_for(&private, 1, Some(&recipient)),
+            Err(HostAccessError::NotFound)
+        );
+        assert_eq!(
+            broker.read_for(&legacy_owned, 8, Some(&recipient)),
+            Err(HostAccessError::NotFound)
+        );
+        assert!(broker.read(&other, 1).is_ok());
+        broker.release_transient(&new);
+        broker.release_transient(&recipient);
+        assert_eq!(broker.state.lock().unwrap().transient_total_bytes, 0);
+    }
+
+    #[test]
+    fn test_transient_resource_take_and_producer_sweep_have_one_winner() {
+        use std::sync::Barrier;
+        let broker = UserResourceRuntimeControl::default();
+        let producer = resource_owner("producer", 1);
+        let recipient = resource_owner("recipient", 1);
+        for i in 0..16 {
+            let reference = broker
+                .import_transient(
+                    &transient_reference(&format!("original-{i}"), 1),
+                    &Arc::new(vec![42]),
+                    &producer,
+                )
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let taking = {
+                let broker = broker.clone();
+                let reference = reference.clone();
+                let recipient = recipient.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    broker.take(&reference, &recipient, &format!("private-{i}"))
+                })
+            };
+            barrier.wait();
+            broker.release_transient(&producer);
+            match taking.join().unwrap() {
+                Ok(private) => {
+                    assert_eq!(
+                        broker.read_for(&private, 1, Some(&recipient)).unwrap(),
+                        [42]
+                    );
+                    broker.release_owned(&recipient);
+                }
+                Err(HostAccessError::NotFound) => {}
+                Err(other) => panic!("unexpected take outcome: {other:?}"),
+            }
+            assert_eq!(broker.read(&reference, 1), Err(HostAccessError::NotFound));
+            assert_eq!(broker.state.lock().unwrap().transient_total_bytes, 0);
         }
     }
 

@@ -372,6 +372,9 @@ impl RuntimePermissionManager {
         if let Some(cleanup) = contexts.detach_resource_access(owner) {
             cleanup.dispose();
         }
+        if let Some(cleanup) = contexts.detach_transient_resource_access(owner) {
+            cleanup.dispose();
+        }
         // A same-activation regrant cannot race the previous sweep.
         drop(grants);
         let mut approvals = match self.http_loopback_origins.write() {

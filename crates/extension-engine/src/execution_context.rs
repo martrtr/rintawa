@@ -83,23 +83,37 @@ struct Binding {
     active: bool,
     provider: Option<ComponentRef>,
     resource_access: Option<Arc<dyn UserResourceAccess>>,
+    transient_resource_access: Option<Arc<dyn UserResourceAccess>>,
 }
 
 /// Detached cleanup runs after execution and transport locks have been released.
 pub(crate) struct ResourceCleanup {
     principal: ComponentPrincipal,
     access: Arc<dyn UserResourceAccess>,
+    transient: bool,
 }
 impl ResourceCleanup {
     pub(crate) fn dispose(self) {
-        self.access.release_owned_resources(&self.principal);
+        if self.transient {
+            self.access.release_transient_resources(&self.principal);
+        } else {
+            self.access.release_owned_resources(&self.principal);
+        }
     }
 }
 impl Binding {
-    fn into_cleanup(self) -> Option<ResourceCleanup> {
-        self.resource_access.map(|access| ResourceCleanup {
-            principal: self.context.principal,
-            access,
+    fn into_cleanup(self) -> impl Iterator<Item = ResourceCleanup> {
+        [
+            (self.resource_access, false),
+            (self.transient_resource_access, true),
+        ]
+        .into_iter()
+        .filter_map(move |(access, transient)| {
+            access.map(|access| ResourceCleanup {
+                principal: self.context.principal.clone(),
+                access,
+                transient,
+            })
         })
     }
 }
@@ -175,11 +189,14 @@ impl ExecutionContexts {
                     active: false,
                     provider: None,
                     resource_access: None,
+                    transient_resource_access: None,
                 },
             );
         drop(lifecycle);
-        if let Some(cleanup) = displaced.and_then(Binding::into_cleanup) {
-            cleanup.dispose();
+        if let Some(displaced) = displaced {
+            for cleanup in displaced.into_cleanup() {
+                cleanup.dispose();
+            }
         }
         Ok(())
     }
@@ -417,8 +434,8 @@ impl ExecutionContexts {
             resources: Vec::new(),
         };
         for owner in &retired.owners {
-            if let Some(cleanup) = view.bindings.remove(owner).and_then(Binding::into_cleanup) {
-                retired.resources.push(cleanup);
+            if let Some(binding) = view.bindings.remove(owner) {
+                retired.resources.extend(binding.into_cleanup());
             }
         }
         retired
@@ -456,6 +473,38 @@ impl ExecutionContexts {
         Ok(result)
     }
 
+    /// Publish a producer-owned unclaimed bearer and register its exact cleanup
+    /// under the same View and permission admission guards as a take.
+    pub(crate) fn import_transient_resource(
+        &self,
+        context: &ExecutionContext,
+        service: Arc<dyn UserResourceAccess>,
+        reference: &UserResourceRef,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<HostAccessResult<UserResourceRef>, TransportError> {
+        let mut view = self
+            .0
+            .try_write()
+            .map_err(|_| TransportError::Unavailable)?;
+        let binding = view
+            .bindings
+            .get_mut(&context.principal.component())
+            .filter(|binding| binding.active && binding.context == *context)
+            .ok_or(TransportError::Inactive)?;
+        if binding
+            .transient_resource_access
+            .as_ref()
+            .is_some_and(|current| !Arc::ptr_eq(current, &service))
+        {
+            return Ok(Err(HostAccessError::Rejected));
+        }
+        let result = service.import_transient_resource(reference, bytes, &context.principal);
+        if result.is_ok() {
+            binding.transient_resource_access = Some(service);
+        }
+        Ok(result)
+    }
+
     /// Effective permission revocation keeps its write guard through disposal.
     pub(crate) fn detach_resource_access(&self, owner: &ComponentRef) -> Option<ResourceCleanup> {
         let mut view = self.0.write().unwrap_or_else(|error| error.into_inner());
@@ -466,6 +515,24 @@ impl ExecutionContexts {
             .map(|access| ResourceCleanup {
                 principal: binding.context.principal.clone(),
                 access,
+                transient: false,
+            })
+    }
+
+    /// Import-permission revocation must not discard separately acquired refs.
+    pub(crate) fn detach_transient_resource_access(
+        &self,
+        owner: &ComponentRef,
+    ) -> Option<ResourceCleanup> {
+        let mut view = self.0.write().unwrap_or_else(|error| error.into_inner());
+        let binding = view.bindings.get_mut(owner)?;
+        binding
+            .transient_resource_access
+            .take()
+            .map(|access| ResourceCleanup {
+                principal: binding.context.principal.clone(),
+                access,
+                transient: true,
             })
     }
 

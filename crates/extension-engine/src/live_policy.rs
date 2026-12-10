@@ -441,6 +441,12 @@ impl LivePolicyControl {
         {
             cleanup.dispose();
         }
+        if old.grants.contains(&RuntimePermission::UserResourceImport)
+            && !new.grants.contains(&RuntimePermission::UserResourceImport)
+            && let Some(cleanup) = self.contexts.detach_transient_resource_access(owner)
+        {
+            cleanup.dispose();
+        }
     }
 
     /// Validates, durably saves, then publishes under a lifecycle fence.

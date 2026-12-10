@@ -82,6 +82,35 @@ independent local approval.
 List saved approvals with `rintawa list-reusable-permissions`. To revoke one,
 stop the Host and run `rintawa revoke-reusable-permissions sha256:<digest> <component>`.
 
+## Temporary resource transfer
+
+`user-resources.import-resource` and its streaming upload still create ordinary
+unclaimed HostRuntime-local resources. Use `import-transient-resource(bytes,
+mediaType, name)` when an extension creates temporary content for another
+component and its producer activation should own cleanup until handoff. The
+reference and permissions are the same: import needs `user-resource-import`;
+read, release and take need `user-resource-read`. Before take, the exact
+reference is a transferable bearer rather than a private or enumerable object.
+
+A successful `take-resource` atomically rekeys the ref and transfers cleanup
+to the acquiring activation, without copying bytes. The replacement is private
+to that activation and cannot be taken again. Retiring the producer (including
+traps), or revoking its effective import permission, sweeps only untaken
+transients. Retiring the recipient, or revoking its effective read permission,
+sweeps only its acquisitions. Concurrent take and producer cleanup are ordered
+by the broker: the old ref is invalid after either transition. No cleanup can
+release a replacement belonging to a different activation.
+
+The direct transient call is bounded by the Host's existing configurable WASM
+per-call artifact-import budget (32 MiB by default); reads use the same byte
+budget and guest memory limits. A separate HostRuntime transient pool bounds
+retained payload allocations to 128 MiB and 128 references, including acquired
+transients. It does not consume or change the ordinary user-resource pool.
+This is ephemeral content transfer, not unlimited bulk storage. For larger
+persistent immutable content, use the asset-store streaming upload interface
+and exchange its immutable asset reference. Neither temporary resource kind
+is persisted.
+
 ## Scoped credentials
 
 `secret-prompt` requests the trusted Host picker. `credentials` provides direct,
