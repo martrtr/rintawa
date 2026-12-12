@@ -1,168 +1,369 @@
 # Development workflow
 
-Start with the [toolchain setup](../CONTRIBUTING.md). Core and
-[rtwKit](https://github.com/martrtr/rtwKit) are separate Git repositories.
-Core owns the runtime; rtwKit owns the standard GUI and application extensions.
+Core runs the Host. [rtwKit](https://github.com/martrtr/rtwKit) supplies the GUI,
+extensions and stock World template. For a fresh checkout, complete the
+[one-time setup](#one-time-setup) first.
 
-## 1. Core commands
+## Everyday development
 
-Run from the root of the Core checkout. Rust and Cargo use the pinned toolchain
-(1.99.1). The workspace declares version 0.0.1, edition 2024 and minimum Rust
-version 1.98 in [Cargo.toml](../Cargo.toml).
+### 1. Start the full app
 
-```sh
-cargo dev-check                  # Fast workspace type checking; no executable linking.
-cargo dev-build                  # Incremental debug CLI build.
-cargo dev-run                    # Build and start the current installed composition.
-cargo dev-test -p rintawa         # Run CLI tests; choose another crate with -p.
-cargo app-build                  # Incremental interactive build with optimized dependencies.
-cargo app-run                    # Start the interactive build with the installed composition.
-cargo build --locked --release -p rintawa # Build the production executable.
-./target/release/rintawa --help  # See every native CLI command.
-```
-
-The development profile keeps debug artifacts small while allowing incremental
-compilation. The `app-dev` profile optimizes dependencies (including Wasmtime)
-for interactive guest execution; the first build takes time, later builds reuse
-Cargo's caches. Release and test profiles keep their existing settings.
-
-## 2. Install rtwKit
-
-Clone both repositories into one parent directory. From the Core checkout:
+Start in the Core checkout. If another Host is using the same home, stop it
+with Ctrl+C in its terminal before starting a new session.
 
 ```sh
-cd ..                                                        # Go to the common parent.
-git clone --branch dev https://github.com/martrtr/rtwKit.git   # Clone rtwKit once.
-cd rtwKit                                                    # Run Kit commands here.
+# Move from Core to the sibling Kit checkout.
+cd ../rtwKit
 ```
-
-With Nix, enter the rtwKit shell, which supplies Rust, Node, Python and Bash.
 
 ```sh
-nix develop     # Enter the Kit development environment.
+# Nix users only — enter the Kit shell once per new terminal.
+nix develop
 ```
-
-Without Nix, use the Core Rust setup plus Node.js 24 or later (CI uses Node 26),
-npm, Python 3.11+, Bash and Git. The full local launcher currently targets Linux
-and WSL2; Core and the Vite preview can also be developed on macOS.
 
 ```sh
-npm run setup   # Install exact browser dependencies from package-lock.json.
+# Build Core and changed packages, start Host and watch both checkouts.
+npm run dev:app
 ```
 
-Run setup again when dependency lockfiles change. Use compatible Core and Kit
-revisions; development branches may move independently. Set
-`RINTAWA_CORE_SOURCE=/absolute/path/to/rintawa` if Core is not next to rtwKit.
+This single command handles the full build and installation. The first run
+builds all stock RTWs. Later runs verify cached archives, rebuild packages
+affected by source or dependency changes, and regenerate the template when
+its inputs change. The launcher reads the [persistent home](#persistent-storage)
+from Core's `.env` on each start.
 
-## 3. Build and start the complete GUI application
+### 2. Open the GUI in a window
 
-From rtwKit:
+Keep Host running in the first terminal. Open the URL it prints in a browser,
+or run the following command in a **second terminal** with Chromium installed.
+Use the port printed by Host if it differs from the default.
 
 ```sh
-npm run build:kit    # Build Core, changed RTWs and the stock template; no installation.
-npm run install:kit  # Build if needed and install the stock kit in a stopped dev home.
-npm run dev:app      # Build, install/refresh the complete composition, and run Host.
+# Open the local GUI in a standalone Chromium window without tabs or an address bar.
+chromium --app="http://127.0.0.1:44719/"
 ```
 
-Only the last command is necessary for a first end-to-end launch after setup.
-Open the browser URL printed by Core. Keep this terminal running; Ctrl+C stops
-Host. The npm commands use `rtwKit/target/dev-home` by default, separate from your
-normal Rintawa home. This is disposable build storage; do not keep real data
-there. For persistent development data, explicitly choose a dedicated location:
+If Host prints a private launch URL, open that full link directly from the
+terminal in your browser. Keep the private token out of shell history.
+
+### 3. Edit and test
+
+Keep `npm run dev:app` running and save your changes. The launcher groups
+rapid saves and retries a failed build on the next edit. During a rebuild,
+the last working Host stays available.
+
+| Change | What happens on save |
+| --- | --- |
+| Shell React or CSS in `rtwKit/packages/web-ui/` | The launcher rebuilds the shell and installs it live. The window reloads when the new shell activates. Host keeps running. Unsaved page state can reset. |
+| Extension, shared Kit code or template | The launcher rebuilds affected packages and the template as needed. When artifacts change, it stops Host, refreshes the home and restarts Host. |
+| Core Rust in `rintawa/apps/` or `rintawa/crates/` | Cargo runs an incremental build. The launcher restarts Host using the same home. |
+| Core `.env` or launcher scripts | Stop with Ctrl+C and rerun `npm run dev:app`. |
+| npm dependencies or `package-lock.json` | Stop the launcher, repeat [dependency installation](#install-browser-dependencies), then start again. |
+
+After a restart the window tries to reconnect. If needed, reopen the URL
+printed by Host. Live shell updates require the default shell to remain
+selected and enabled. For React Fast Refresh with sample data, use the
+[standalone preview](#use-vite-fast-refresh).
+
+### 4. End the session
+
+Close the GUI window, then press Ctrl+C in the Host terminal. Closing the
+window alone leaves Host running. If you started Vite, stop it with Ctrl+C
+in its own terminal.
+
+## Optional development modes
+
+### Run without watching
+
+Stop the watcher first. Use this mode for the manual package commands below.
 
 ```sh
-export RINTAWA_HOME="$HOME/.local/share/rintawa-dev" # Use this same dev home in every terminal.
-npm run dev:app                                    # Start the full app with that home.
+# Build and launch once. Later edits wait for a manual build.
+npm run dev:app -- --no-watch
 ```
 
-The first build compiles the full stack. Later launches reuse verified immutable
-RTWs for unchanged packages, rebuild affected local Rust and shared UI
-dependencies, and regenerate the stock template when its inputs change.
-`RINTAWA_CORE_PROFILE=release` selects the conventional optimized release binary
-instead of the default `app-dev` profile. `RINTAWA_CORE_PROFILE=dev` selects the
-ordinary debug profile.
-
-## 4. Work on GUI without restarting Host
-
-In a second rtwKit terminal:
+### Use Vite Fast Refresh
 
 ```sh
-npm run dev      # Start Vite on loopback; open the React component preview.
-npm run typecheck # Check TypeScript across the browser workspaces.
+# Start the standalone React preview in a separate Kit terminal.
+npm run dev
 ```
 
-The Vite page renders actual shared controls and workspace components with
-synthetic props, and links to the real Chat composer fixture. Edit React or CSS
-sources and see changes using Fast Refresh/HMR. There is no Host, real World,
-credential, or production bridge connection in this preview. Add focused
-component fixtures there as needed. The full app remains a sandboxed,
-artifact-based integration environment rather than a Vite development server.
+Edit a component used by the preview or its CSS and save. Vite updates the
+page automatically. The preview uses synthetic data for shared controls,
+workspace components and the Chat composer fixture. Use the packaged GUI
+for real Worlds, permissions and bridge behavior.
 
-When the component is ready, package only the affected extension:
+### Update the running shell
+
+Leave Host running. In another Kit terminal using the same home, run both
+commands in order. The second command runs only after a successful build.
 
 ```sh
-npm run build:package -- web-ui  # Build the shell RTW; does not rebuild Core or install it.
-npm run build:package -- chat    # Build Chat's UI and WASM RTW if its inputs changed.
+# Package the shell, then select that exact RTW in the Host baseline.
+npm run build:package -- web-ui &&
+  npm run dev:cli -- install target/local-kit/web-ui.rtw
 ```
 
-Artifacts appear in `target/local-kit/`. Apply a new baseline GUI build with the
-existing Package Manager (Import, then select the new build) or the native CLI:
+Reload the GUI window. Host applies the new baseline selection while running.
+Package Manager can also import and select the new build. Provider changes
+may require stopping dependent Worlds or confirming a consumer restart.
+
+### Update a World extension
 
 ```sh
-npm run dev:cli -- install target/local-kit/web-ui.rtw # Select the exact shell artifact in the dev baseline.
+# Build Chat's UI and WASM, then import the archive into the local library.
+npm run build:package -- chat &&
+  npm run dev:cli -- package-install target/local-kit/chat.rtw
 ```
 
-The running Host reconciles baseline selection; a changed UI component may
-remount or reload, but no full Host restart is inherently required. Stop
-dependent Worlds before changing a Host provider when required. For a
-World-scoped package, import the RTW and use Package Manager to select the build
-for the stopped World. Restart that World, not the whole Host. Do not use the
-offline whole-kit refresh on a running home. Some coupled runtime updates still
-require coordinated lifecycle changes; the normal permission checks remain in
-effect.
+Stop the affected World. In Package Manager, select the new Chat build for
+that World, review requested permissions, then start the World again.
+Importing alone leaves the active selection and grants unchanged.
 
-## 5. Install and inspect extensions
+## One-time setup
+
+### Development directory layout
+
+Clone both repositories side by side under any parent directory. The Kit
+launcher looks for Core at `../rintawa`. This example uses `~/Projects/` and
+the persistent home configured in [Persistent storage](#persistent-storage).
+
+```text
+~/
+├── Projects/
+│   ├── rintawa/                  # Core repository — run Cargo commands here
+│   │   ├── .env                  # Local RINTAWA_HOME setting (Git-ignored)
+│   │   ├── apps/rintawa/         # Host CLI
+│   │   ├── crates/               # Runtime, storage and extension engine
+│   │   └── target/app-dev/       # Generated interactive Core build
+│   └── rtwKit/                   # Kit repository — run npm commands here
+│       ├── packages/             # GUI shell, web runtime and extensions
+│       ├── web/                  # Shared UI, domain and bridge libraries
+│       ├── scripts/              # Development launcher and Vite preview
+│       └── target/
+│           ├── local-kit/        # Generated RTWs and World template
+│           └── dev-home/         # Fallback home when no home is configured
+└── .local/share/rintawa/         # Persistent home selected in .env
+    ├── artifacts/                # Installed packages
+    ├── profiles/                 # Host configuration
+    └── worlds/<world-id>/        # Per-World configuration and SQLite database
+```
+
+### Get the repositories
+
+Follow the [Core toolchain setup](../CONTRIBUTING.md). From the Core checkout,
+clone Kit alongside it if needed. Choose compatible revisions of both repositories.
 
 ```sh
-npm run dev:cli -- package-install target/local-kit/chat.rtw # Import only; no activation or grants.
-npm run dev:cli -- install /path/to/extension.rtw            # Import and select a Host baseline extension.
-npm run dev:cli -- list                                     # List baseline selections and digests.
-npm run dev:cli -- template-list                            # List available World templates.
-npm run dev:cli -- --help                                   # See all Core CLI commands.
+# Clone Kit into a sibling directory and enter it after the clone succeeds.
+git clone --branch dev https://github.com/martrtr/rtwKit.git ../rtwKit &&
+  cd ../rtwKit
 ```
 
-With only Core, use the same native CLI commands via
-`cargo dev-cli --home PATH list` (replace `PATH` with a development home).
-Approve any manifest-requested capabilities as appropriate; importing an RTW
-does not grant capabilities automatically.
-
-## 6. Checks before submitting
-
-From Core:
+If Core is elsewhere, set its path in each Kit terminal.
 
 ```sh
-cargo fmt --all --check  # Check formatting.
-cargo dev-test           # Run Rust tests.
-bash scripts/check.sh    # Run the full Core CI check suite.
+# Optional — replace the example with the absolute path to your Core checkout.
+export RINTAWA_CORE_SOURCE=/absolute/path/to/rintawa
 ```
 
-To enable the existing Git pre-commit hook:
+### Install browser dependencies
+
+The full launcher supports Linux and WSL2. Core and the Vite preview also
+support macOS. With Nix, enter the Kit shell from the rtwKit root.
 
 ```sh
-git config core.hooksPath .githooks # Opt in to the local pre-commit checks.
+# Load the Kit toolchain, including Rust, Node.js, Python and Bash.
+nix develop
 ```
 
-The hook uses Nix when available and rustup otherwise. Nix must have flakes
-enabled. The first secret scan downloads and verifies the pinned Gitleaks
-binary.
-
-From rtwKit:
+For a native setup, use the Core Rust toolchain plus Node.js 24 or later
+(CI uses 26), npm, Python 3.11+, Bash and Git.
 
 ```sh
-npm run test:bridge       # Run browser bridge and domain/UI tests.
-npm run build:web         # Build all production frontend bundles.
-bash scripts/check.sh     # Run full Kit checks, including Rust and browser packaging.
+# Install the browser dependencies pinned in package-lock.json.
+npm run setup
 ```
 
-Test real integrated behavior with `npm run dev:app` after frontend previews.
-The release CLI never builds source code or runs the development launcher.
+### Persistent storage
+
+To keep Worlds and settings outside the build directory, add this line to
+the Git-ignored `rintawa/.env` before the first launch. Replace the example
+with a literal absolute path. The launcher creates the home if needed.
+
+```dotenv
+# Choose the directory that holds your profiles, extensions and Worlds.
+RINTAWA_HOME=/home/your-user/.local/share/rintawa
+```
+
+The Kit launcher reads this file automatically. Home selection follows this
+order, highest priority first.
+
+1. An explicit `--home PATH` argument.
+2. An exported `RINTAWA_HOME` in the current terminal.
+3. `RINTAWA_HOME` in the Core checkout's `.env`.
+4. The npm default, `rtwKit/target/dev-home`, which build cleanup can remove.
+
+The full launcher writes extension selections to the chosen home. Host stores
+baseline settings in `profiles/baseline.toml` and World data in
+`worlds/<world-id>/world.sqlite`. Switching homes selects another set of data.
+
+For direct Cargo commands, enable the direnv shell hook and review Core's
+`.envrc`. Run this from the Core root after the initial checkout or an
+`.envrc` change.
+
+```sh
+# Allow direnv to load the Core toolchain and local .env when entering Core.
+direnv allow
+```
+
+Return to [everyday development](#everyday-development) to start the GUI.
+
+## Optional Kit commands
+
+Run each example independently from rtwKit.
+
+```sh
+# Build Core, RTWs and the stock template without installing or starting Host.
+npm run build:kit
+```
+
+```sh
+# Build and refresh a stopped home, then exit.
+npm run install:kit
+```
+
+```sh
+# Build one RTW in target/local-kit/ without installing it.
+npm run build:package -- web-ui
+```
+
+```sh
+# Import and select a Host extension. Replace the path with your RTW.
+npm run dev:cli -- install /path/to/extension.rtw
+```
+
+```sh
+# Show active and disabled baseline selections with their digests.
+npm run dev:cli -- list
+```
+
+```sh
+# List installed World templates.
+npm run dev:cli -- template-list
+```
+
+```sh
+# List saved Worlds in the selected home.
+npm run dev:cli -- world-list
+```
+
+```sh
+# Show all native CLI commands and options.
+npm run dev:cli -- --help
+```
+
+## Core-only development
+
+Run these commands independently from the Core root. Cargo run shortcuts
+start the composition already installed in the selected home. Use
+`npm run dev:app` in Kit to refresh the stock packages.
+
+```sh
+# Check the Rust workspace without linking an executable.
+cargo dev-check
+```
+
+```sh
+# Build the incremental debug CLI.
+cargo dev-build
+```
+
+```sh
+# Build and start the debug Host.
+cargo dev-run
+```
+
+```sh
+# Build the interactive profile with optimized dependencies, including Wasmtime.
+cargo app-build
+```
+
+```sh
+# Build and start the interactive Host.
+cargo app-run
+```
+
+```sh
+# Inspect a specific home with the native CLI. Replace the example path.
+cargo dev-cli --home /absolute/path/to/rintawa-data list
+```
+
+```sh
+# Build the release executable and confirm it starts.
+cargo build --locked --release -p rintawa &&
+  ./target/release/rintawa --help
+```
+
+The Kit launcher defaults to the incremental `app-dev` profile. Set
+`RINTAWA_CORE_PROFILE=release` or `RINTAWA_CORE_PROFILE=dev` for a different
+Core profile. The workspace declares its edition and minimum Rust version in
+[Cargo.toml](../Cargo.toml). The pinned compiler is in
+[rust-toolchain.toml](../rust-toolchain.toml).
+
+## Checks before submitting
+
+Choose focused checks while editing. Each repository also has a full CI script.
+
+### From Core
+
+```sh
+# Check Rust formatting.
+cargo fmt --all --check
+```
+
+```sh
+# Run just the CLI crate's tests.
+cargo dev-test -p rintawa
+```
+
+```sh
+# Run the Rust workspace tests.
+cargo dev-test
+```
+
+```sh
+# Run the full Core CI suite, including the secret scan.
+bash scripts/check.sh
+```
+
+```sh
+# Optional — enable pre-commit checks once for this clone.
+git config core.hooksPath .githooks
+```
+
+The hook uses Nix when available and rustup otherwise. Nix requires flakes.
+The first secret scan downloads and verifies the pinned Gitleaks binary.
+
+### From rtwKit
+
+```sh
+# Check TypeScript across browser workspaces.
+npm run typecheck
+```
+
+```sh
+# Run bridge, domain and UI tests.
+npm run test:bridge
+```
+
+```sh
+# Build all production frontend bundles.
+npm run build:web
+```
+
+```sh
+# Run the full Kit CI suite, including Rust and browser packaging.
+bash scripts/check.sh
+```
