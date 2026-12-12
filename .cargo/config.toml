@@ -3,3 +3,14 @@
 dev-build = "build --locked -p rintawa"
 # Build the CLI if needed, then start the Rintawa runtime.
 dev-run = "run --locked -p rintawa -- run"
+
+# Type-check changed Core code without linking the executable.
+dev-check = "check --locked --workspace"
+# Run focused Core tests; append -p PACKAGE or a test filter as needed.
+dev-test = "test --locked"
+# Build the runtime with optimized dependencies for interactive WASM workloads.
+app-build = "build --locked --profile app-dev -p rintawa"
+# Run the same interactive development profile, without packaging extensions.
+app-run = "run --locked --profile app-dev -p rintawa -- run"
+# Run any Core CLI command using the development binary (e.g. cargo dev-cli --home PATH list).
+dev-cli = "run --locked -p rintawa --"
