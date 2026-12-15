@@ -661,6 +661,13 @@ interface preferences {
         unavailable,
     }
 
+    /// Publishes one non-secret value (up to 64 KiB) owned by this World.
+    /// Requires published-preference-write. None withdraws the publication.
+    publish-world-preference: func(value: option<string>) -> result<_, published-write-error>;
+    /// Reads the matching component's publication from a World, including a stopped World.
+    /// Requires world-session-read and published-preference-read. No baseline is needed.
+    read-world-publication: func(world-id: string) -> result<option<string>, published-error>;
+
     /// Exchanges the exact raw published value if it matches `expected`.
     /// An absent value means no entry. Each string is bounded to 64 KiB.
     /// Baseline owners write their own published key. World counterparts require

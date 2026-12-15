@@ -19,11 +19,11 @@ pub enum RuntimePermission {
     SecretManage,
     /// Allows owner-scoped cooperative background task scheduling.
     BackgroundTask,
-    /// Allows a World backend to read its exact baseline counterpart's published configuration.
+    /// Reads published baseline settings or, with world-session-read, matching World publications.
     PublishedPreferenceRead,
     /// Reads a shared credential slot of the exact verified baseline publisher.
     SharedCredentialRead,
-    /// Allows a World backend to exchange its exact baseline counterpart's published configuration.
+    /// Updates matching baseline settings or publishes the current World’s own value.
     PublishedPreferenceWrite,
     /// Allows binding a TCP listener only on the local loopback interface.
     LoopbackListen,

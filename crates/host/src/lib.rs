@@ -1623,6 +1623,42 @@ impl HostHome {
         self.save_composition_for_scope(scope_id, &profile)
     }
 
+    fn read_world_publication(
+        &self,
+        world: WorldId,
+        artifact: &ArtifactDigest,
+        component: &str,
+        key: &str,
+    ) -> HostResult<Option<String>> {
+        // Resolve selection, grant and value from one snapshot without waiting on a peer.
+        // Validate the database identity once, under the lock, in load_world_composition_locked.
+        let path = self
+            .existing_world_directory(world)?
+            .join(WORLD_COMPOSITION_FILE);
+        let _lock = CompositionProfile::try_lock(&path)?;
+        let profile = self.load_world_composition_locked(world)?;
+        let mut matches = profile
+            .activations
+            .iter()
+            .filter(|a| a.enabled && a.artifact == *artifact);
+        let Some(source) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Ok(None);
+        }
+        let owner = ComponentRef::new(source.instance_id.clone(), component);
+        let grant = RuntimePermissionGrant::new(
+            source.scope_id.clone(),
+            owner.clone(),
+            RuntimePermission::PublishedPreferenceWrite,
+        );
+        if !profile.runtime_permissions.contains(&grant) {
+            return Ok(None);
+        }
+        profile.get_preference(&source.scope_id, &owner, key)
+    }
+
     fn compare_exchange_published_preference(
         &self,
         scope_id: &RuntimeScopeId,

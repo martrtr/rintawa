@@ -2948,11 +2948,26 @@ impl PreferenceAccess for PublishedPreferences {
         }
         Ok(self.value.lock().unwrap().clone())
     }
-    fn set(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> HostAccessResult<()> {
-        Err(HostAccessError::Rejected)
+    fn read_world_publication(
+        &self,
+        world: rintawa_sdk::world::WorldId,
+        digest: &rintawa_artifacts::ArtifactDigest,
+        component: &str,
+        key: &str,
+    ) -> HostAccessResult<Option<String>> {
+        self.get(&world.to_string(), &digest.to_string(), component, key)
     }
-    fn delete(&self, _: &str, _: &str, _: &str, _: &str) -> HostAccessResult<()> {
-        Err(HostAccessError::Rejected)
+    fn set(&self, scope: &str, _: &str, _: &str, key: &str, value: &str) -> HostAccessResult<()> {
+        assert_eq!(scope, test_scope_id().as_str());
+        assert!(key.starts_with("world-publication:"));
+        *self.value.lock().unwrap() = Some(value.into());
+        Ok(())
+    }
+    fn delete(&self, scope: &str, _: &str, _: &str, key: &str) -> HostAccessResult<()> {
+        assert_eq!(scope, test_scope_id().as_str());
+        assert!(key.starts_with("world-publication:"));
+        *self.value.lock().unwrap() = None;
+        Ok(())
     }
     fn compare_exchange_published(
         &self,
@@ -3631,4 +3646,122 @@ fn transport_pump_is_edge_triggered_and_preserves_periodic_fallback() {
     RuntimeTasksHost::cancel(&mut state, ordinary).unwrap();
     assert!(state.active_tasks.is_empty());
     let _ = declaration;
+}
+
+#[test]
+fn world_publication_needs_live_world_grants_and_revalidates_the_reader() {
+    use crate::execution_context::VerifiedComponent;
+    use RuntimePermission::{PublishedPreferenceRead, PublishedPreferenceWrite, WorldSessionRead};
+    use rintawa_sdk::contracts::ComponentRef;
+    let prefs = Arc::new(PublishedPreferences::default());
+    let mut services = WasmHostServices::standalone(SecretManager::default());
+    services.host_access.preferences = prefs.clone();
+    services.host_access.runtime_context = Arc::new(RecordingScopedHostAccess::default());
+    let mut state = WasmHostState::with_host_services_and_budget(
+        ComponentId::new("backend"),
+        services,
+        false,
+        &WasmExecutionBudget::default(),
+    );
+    begin_test_registration(&mut state, ExtensionId::new("fixture.peer"));
+    state.finish_registration().unwrap();
+    let mut identity = VerifiedComponent {
+        digest: rintawa_artifacts::ArtifactDigest::sha256(b"peer"),
+        published_key: Some("fixture.published.v1".into()),
+        permissions: Default::default(),
+    };
+    identity.permissions.runtime = vec![
+        PublishedPreferenceRead,
+        PublishedPreferenceWrite,
+        WorldSessionRead,
+    ];
+    let owner = ComponentRef::new(test_instance_id(), "backend");
+    let contexts = state.transport.contexts.clone();
+    contexts
+        .begin_verified(owner.clone(), test_scope_id(), Some(identity))
+        .unwrap();
+    contexts.activate_instance(&owner.instance_id);
+    let world = rintawa_sdk::world::WorldId::new().to_string();
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::AccessNotActive)
+    ));
+    state.begin_guest_execution();
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::PermissionDenied)
+    ));
+    state
+        .runtime_permissions
+        .grant(owner.clone(), PublishedPreferenceWrite)
+        .unwrap();
+    assert!(matches!(
+        state.publish_world_preference(Some("x".repeat(65537))),
+        Err(PublishedPreferenceWriteError::MessageTooLarge)
+    ));
+    state
+        .publish_world_preference(Some("profile".into()))
+        .unwrap();
+    for grant in [PublishedPreferenceRead, WorldSessionRead] {
+        assert!(matches!(
+            state.read_world_publication(world.clone()),
+            Err(PublishedPreferenceError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner.clone(), grant)
+            .unwrap();
+    }
+    assert!(prefs.reads.lock().unwrap().is_empty());
+    assert_eq!(
+        state
+            .read_world_publication(world.clone())
+            .unwrap()
+            .as_deref(),
+        Some("profile")
+    );
+    let slot = prefs.reads.lock().unwrap()[0].3.clone();
+    state
+        .runtime_permissions
+        .revoke_component(&owner, &contexts);
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::PermissionDenied)
+    ));
+    assert!(matches!(
+        PreferencesHost::set(&mut state, slot.clone(), "replacement".into()),
+        Err(PreferenceError::InvalidPreference)
+    ));
+    assert!(matches!(
+        PreferencesHost::delete(&mut state, slot),
+        Err(PreferenceError::InvalidPreference)
+    ));
+    for grant in [
+        PublishedPreferenceRead,
+        WorldSessionRead,
+        PublishedPreferenceWrite,
+    ] {
+        state
+            .runtime_permissions
+            .grant(owner.clone(), grant)
+            .unwrap();
+    }
+    assert_eq!(
+        state
+            .read_world_publication(world.clone())
+            .unwrap()
+            .as_deref(),
+        Some("profile")
+    );
+    state.publish_world_preference(None).unwrap();
+    assert_eq!(state.read_world_publication(world.clone()).unwrap(), None);
+    *prefs.on_read.lock().unwrap() = Some(Box::new(move || {
+        contexts
+            .revoke_instance_if(&owner.instance_id, None)
+            .dispose()
+    }));
+    assert!(matches!(
+        state.read_world_publication(world),
+        Err(PublishedPreferenceError::AccessNotActive)
+    ));
 }

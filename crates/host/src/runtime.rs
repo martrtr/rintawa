@@ -1433,6 +1433,18 @@ impl PreferenceAccess for LocalHostAccess {
             .map_err(map_host_access_error)
     }
 
+    fn read_world_publication(
+        &self,
+        world: WorldId,
+        artifact: &ArtifactDigest,
+        component: &str,
+        key: &str,
+    ) -> HostAccessResult<Option<String>> {
+        self.home()?
+            .read_world_publication(world, artifact, component, key)
+            .map_err(map_host_access_error)
+    }
+
     fn compare_exchange_published(
         &self,
         scope: &RuntimeScopeId,

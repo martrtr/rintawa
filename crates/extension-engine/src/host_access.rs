@@ -469,6 +469,18 @@ pub trait PreferenceAccess: Send + Sync {
         key: &str,
     ) -> HostAccessResult<()>;
 
+    /// Reads one explicitly published World preference from a single enabled
+    /// component of the same verified artifact with a persisted write grant.
+    fn read_world_publication(
+        &self,
+        _world: rintawa_sdk::world::WorldId,
+        _artifact: &rintawa_artifacts::ArtifactDigest,
+        _component: &str,
+        _key: &str,
+    ) -> HostAccessResult<Option<String>> {
+        Err(HostAccessError::Unavailable)
+    }
+
     /// Exchanges the exact baseline publisher's raw preference in the admitted scope.
     /// The persisted owner must still select `digest`. Returns `false` for a value mismatch.
     fn compare_exchange_published(

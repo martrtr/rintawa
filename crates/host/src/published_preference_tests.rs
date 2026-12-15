@@ -240,3 +240,40 @@ fn published_local_partitions_follow_world_lifecycle() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn world_publication_requires_exact_enabled_source_and_live_write_grant() -> anyhow::Result<()> {
+    let (_root, home, mut activation, owner) = publisher()?;
+    CompositionProfile::default().save(&home.profile_path)?;
+    let world = home.create_world()?.id;
+    let scope = world_runtime_scope_id(world);
+    activation.scope_id = scope.clone();
+    let mut profile = home.load_world_composition(world)?;
+    profile.activations.push(activation.clone());
+    profile.set_preference(scope.clone(), owner.clone(), KEY.into(), ORIGINAL.into())?;
+    home.save_world_composition(world, &profile)?;
+    let read = || home.read_world_publication(world, &activation.artifact, "backend", KEY);
+    assert_eq!(read()?, None);
+    profile.grant_runtime_permission(RuntimePermissionGrant::new(
+        scope.clone(),
+        owner,
+        RuntimePermission::PublishedPreferenceWrite,
+    ));
+    home.save_world_composition(world, &profile)?;
+    assert_eq!(read()?.as_deref(), Some(ORIGINAL));
+    assert_eq!(
+        home.read_world_publication(world, &activation.artifact, "other", KEY)?,
+        None
+    );
+    assert_eq!(
+        home.read_world_publication(world, &ArtifactDigest::sha256(b"unrelated"), "backend", KEY)?,
+        None
+    );
+    let lock = home.lock_composition_scope(&scope)?;
+    assert!(matches!(read(), Err(HostError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock));
+    drop(lock);
+    profile.activations[0].enabled = false;
+    home.save_world_composition(world, &profile)?;
+    assert_eq!(read()?, None);
+    Ok(())
+}

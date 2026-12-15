@@ -135,12 +135,6 @@ Settings mutations require their own `credential-manage` or `secret-prompt`
 grant and the World backend's published-write grant. The shared-slot `clear`
 action disconnects a selection without removing its saved value.
 
-Published preferences also support `read-local-published-preference` and
-`compare-exchange-local-published-preference`. They use the same publisher
-and permission checks as the global operations, with a separate partition
-stored in the current scope's composition. World-local preferences are not
-part of portable World exports.
-
 Entry metadata contains ID, label, revision and an optional display suffix. Values
 cannot be read back through either UI API. Disclosure is off by default; creation
 may specify `display: {suffixChars: 1..4}`. Replacement preserves that policy unless
@@ -151,6 +145,22 @@ Create and select commit separately. Unknown mutations must be reconciled, never
 replayed. Credentials stay outside World data, preferences, browser storage, logs
 and exports. `Client.credential(componentId, slot, action)` exposes typed actions;
 `Client.requestSecret(componentId, slot)` opens the trusted shared-key picker.
+
+## Published preferences
+
+`read-local-published-preference` and `compare-exchange-local-published-preference`
+use the baseline publisher and its grants. Each scope stores its own value.
+Portable World exports exclude preferences.
+
+For exchange without a baseline, declare `published-preference` on a WASM backend.
+The Host reserves the `world-publication:` key prefix in World preferences.
+
+- `publish-world-preference(value)` stores up to 64 KiB of non-secret text in the
+  current World. Pass `none` to withdraw it. Requires `published-preference-write`.
+- `read-world-publication(world-id)` requires `world-session-read` and
+  `published-preference-read`. The source may be stopped. Reading requires one
+  enabled instance of the same artifact and component with a write grant.
+  Missing, disabled or ambiguous publishers return no value.
 
 ## API reference
 

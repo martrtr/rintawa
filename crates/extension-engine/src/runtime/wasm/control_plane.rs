@@ -21,6 +21,7 @@ use crate::{
     },
 };
 
+const WORLD_PUBLICATION_PREFIX: &str = "world-publication:";
 const MAX_PUBLISHED_PREFERENCE_BYTES: usize = 64 * 1024;
 
 impl ArtifactStoreHost for WasmHostState {
@@ -1082,6 +1083,62 @@ impl WorldSessionsHost for WasmHostState {
 }
 
 impl WasmHostState {
+    fn world_publication_owner(
+        &self,
+        permissions: &[RuntimePermission],
+    ) -> Result<
+        (
+            RuntimeScopeId,
+            ComponentRef,
+            rintawa_artifacts::ArtifactDigest,
+            String,
+        ),
+        PublishedPreferenceError,
+    > {
+        use PublishedPreferenceError as Error;
+        if self.world_system_snapshot.is_some() {
+            return Err(Error::AccessNotActive);
+        }
+        let (scope, owner) = self
+            .preference_owner()
+            .map_err(|_| Error::AccessNotActive)?;
+        let context = self
+            .execution_context
+            .as_ref()
+            .ok_or(Error::AccessNotActive)?;
+        if self.registered_owner() != Some(owner.clone())
+            || self
+                .host_access
+                .runtime_context
+                .world_id_for_scope(&scope)
+                .map_err(|_| Error::Unavailable)?
+                .is_none()
+        {
+            return Err(Error::AccessNotActive);
+        }
+        let identity = self
+            .transport
+            .contexts
+            .world_publisher(context)
+            .map_err(|_| Error::AccessNotActive)?;
+        for &permission in permissions {
+            if !identity.permissions.runtime.contains(&permission) {
+                return Err(Error::PermissionDenied);
+            }
+            self.runtime_permission_owner(permission)
+                .map_err(|e| match e {
+                    RuntimePermissionCheck::Denied => Error::PermissionDenied,
+                    RuntimePermissionCheck::Unavailable => Error::Unavailable,
+                })?;
+        }
+        let declared = identity.published_key.ok_or(Error::AccessNotActive)?;
+        let key = format!(
+            "{WORLD_PUBLICATION_PREFIX}{}",
+            rintawa_artifacts::ArtifactDigest::sha256(declared.as_bytes())
+        );
+        Ok((scope, owner, identity.digest, key))
+    }
+
     fn read_shared_preference(
         &mut self,
         local: bool,
@@ -1256,6 +1313,68 @@ impl WasmHostState {
 }
 
 impl PreferencesHost for WasmHostState {
+    fn publish_world_preference(
+        &mut self,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        use PublishedPreferenceWriteError as Error;
+        let (scope, owner, _, key) = self
+            .world_publication_owner(&[RuntimePermission::PublishedPreferenceWrite])
+            .map_err(|e| match e {
+                PublishedPreferenceError::AccessNotActive => Error::AccessNotActive,
+                PublishedPreferenceError::PermissionDenied => Error::PermissionDenied,
+                _ => Error::Unavailable,
+            })?;
+        let prefs = &self.host_access.preferences;
+        let instance = owner.instance_id.as_str();
+        let component = owner.component_id.as_str();
+        match value {
+            Some(text) if text.len() > MAX_PUBLISHED_PREFERENCE_BYTES => {
+                return Err(Error::MessageTooLarge);
+            }
+            Some(text) => prefs.set(scope.as_str(), instance, component, &key, &text),
+            None => prefs.delete(scope.as_str(), instance, component, &key),
+        }
+        .map_err(|e| match e {
+            HostAccessError::PreferenceQuotaExceeded => Error::QuotaExceeded,
+            _ => Error::Unavailable,
+        })
+    }
+
+    fn read_world_publication(
+        &mut self,
+        world_id: String,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
+        use PublishedPreferenceError as Error;
+        let grants = [
+            RuntimePermission::WorldSessionRead,
+            RuntimePermission::PublishedPreferenceRead,
+        ];
+        let reader = self.world_publication_owner(&grants)?;
+        let world = world_id
+            .parse::<rintawa_sdk::world::WorldId>()
+            .map_err(|_| Error::Unavailable)?;
+        if world.to_string() != world_id {
+            return Err(Error::Unavailable);
+        }
+        let (_, owner, digest, key) = &reader;
+        let value = self
+            .host_access
+            .preferences
+            .read_world_publication(world, digest, owner.component_id.as_str(), key)
+            .map_err(|_| Error::Unavailable)?;
+        if self.world_publication_owner(&grants)? != reader {
+            return Err(Error::AccessNotActive);
+        }
+        if value
+            .as_ref()
+            .is_some_and(|v| v.len() > MAX_PUBLISHED_PREFERENCE_BYTES)
+        {
+            return Err(Error::MessageTooLarge);
+        }
+        Ok(value)
+    }
+
     fn read_published_preference(&mut self) -> Result<Option<String>, PublishedPreferenceError> {
         self.read_shared_preference(false)
     }
@@ -1295,12 +1414,7 @@ impl PreferencesHost for WasmHostState {
     }
 
     fn set(&mut self, key: String, value: String) -> Result<(), PreferenceError> {
-        // Durable effect service callbacks are read-only: they may inspect
-        // their own controller revision, never change it while executing.
-        if !self.host_access_active {
-            return Err(PreferenceError::AccessNotActive);
-        }
-        let (scope_id, owner) = self.preference_owner()?;
+        let (scope_id, owner) = self.preference_mutation_owner(&key)?;
         if key.len().saturating_add(value.len()) > self.max_host_message_bytes {
             return Err(PreferenceError::MessageTooLarge);
         }
@@ -1317,10 +1431,7 @@ impl PreferencesHost for WasmHostState {
     }
 
     fn delete(&mut self, key: String) -> Result<(), PreferenceError> {
-        if !self.host_access_active {
-            return Err(PreferenceError::AccessNotActive);
-        }
-        let (scope_id, owner) = self.preference_owner()?;
+        let (scope_id, owner) = self.preference_mutation_owner(&key)?;
         if key.len() > self.max_host_message_bytes {
             return Err(PreferenceError::MessageTooLarge);
         }
@@ -1337,6 +1448,18 @@ impl PreferencesHost for WasmHostState {
 }
 
 impl WasmHostState {
+    fn preference_mutation_owner(
+        &self,
+        key: &str,
+    ) -> Result<(RuntimeScopeId, ComponentRef), PreferenceError> {
+        let (scope, owner) = self.preference_owner()?;
+        // Only publish-world-preference checks the publisher's live write grant.
+        if scope.as_str() != "host" && key.starts_with(WORLD_PUBLICATION_PREFIX) {
+            return Err(PreferenceError::InvalidPreference);
+        }
+        Ok((scope, owner))
+    }
+
     fn preference_owner(&self) -> Result<(RuntimeScopeId, ComponentRef), PreferenceError> {
         if !self.host_access_active {
             return Err(PreferenceError::AccessNotActive);

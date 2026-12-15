@@ -287,6 +287,24 @@ impl ExecutionContexts {
             .collect())
     }
 
+    /// Only ordinary verified activations can exchange World publications.
+    pub(crate) fn world_publisher(
+        &self,
+        context: &ExecutionContext,
+    ) -> Result<VerifiedComponent, TransportError> {
+        let view = self.0.try_read().map_err(|_| TransportError::Unavailable)?;
+        let binding = view
+            .bindings
+            .get(&context.principal.component())
+            .filter(|b| b.active && b.provider.is_none() && b.context == *context)
+            .ok_or(TransportError::Inactive)?;
+        binding
+            .verified
+            .clone()
+            .filter(|v| v.published_key.is_some())
+            .ok_or(TransportError::Unavailable)
+    }
+
     /// Resolve only Host-attested live artifacts. Preference I/O holds no view lock.
     pub(crate) fn published_preference_source(
         &self,
