@@ -55,6 +55,8 @@ pub enum RuntimePermission {
     RuntimePolicyRead,
     /// Allows granting/revoking requested runtime permissions for exact baseline components.
     RuntimePolicyWrite,
+    /// Invoke only separately authorized actions bound to this exact Host component.
+    NativeAction,
 }
 
 impl fmt::Display for RuntimePermission {
@@ -81,6 +83,7 @@ impl fmt::Display for RuntimePermission {
             Self::CompositionRead => formatter.write_str("composition-read"),
             Self::CompositionWrite => formatter.write_str("composition-write"),
             Self::RuntimePolicyRead => formatter.write_str("runtime-policy-read"),
+            Self::NativeAction => formatter.write_str("native-action"),
             Self::RuntimePolicyWrite => formatter.write_str("runtime-policy-write"),
         }
     }
@@ -124,6 +127,7 @@ impl FromStr for RuntimePermission {
             "composition-read" => Ok(Self::CompositionRead),
             "composition-write" => Ok(Self::CompositionWrite),
             "runtime-policy-read" => Ok(Self::RuntimePolicyRead),
+            "native-action" => Ok(Self::NativeAction),
             "runtime-policy-write" => Ok(Self::RuntimePolicyWrite),
             _ => Err(RuntimePermissionParseError(value.to_string())),
         }

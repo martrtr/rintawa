@@ -72,34 +72,6 @@ struct CredentialIntent {
     credential: serde_json::Value,
 }
 impl WasmHostState {
-    fn secret_owner(&self) -> Result<LivePolicyTarget, admin::Error> {
-        if !self.host_access_active {
-            return Err(admin::Error::Denied);
-        }
-        let ctx = self.active_execution_context().map_err(|e| match e {
-            crate::runtime::wasm::RuntimeContextError::Unavailable => admin::Error::Unavailable,
-            _ => admin::Error::Denied,
-        })?;
-        let (verified_ctx, verified) = self
-            .transport
-            .contexts
-            .policy_identity(&ctx.principal.component())
-            .map_err(|e| match e {
-                crate::transport::TransportError::Unavailable => admin::Error::Unavailable,
-                _ => admin::Error::Denied,
-            })?;
-        if verified_ctx != *ctx {
-            return Err(admin::Error::Denied);
-        }
-        Ok(LivePolicyTarget {
-            scope_id: ctx.scope.to_string(),
-            instance_id: ctx.principal.instance_id.to_string(),
-            component_id: ctx.principal.component_id.to_string(),
-            activation: ctx.principal.activation.to_string(),
-            artifact: verified.digest.to_string(),
-        })
-    }
-
     fn secret_permission(&self, kind: OperationKind) -> Result<(), admin::Error> {
         self.runtime_permission_owner(kind.permission())
             .map_err(|e| match e {
@@ -124,7 +96,7 @@ impl WasmHostState {
         if request.len() > 60 * 1024 {
             return Err(admin::Error::MessageTooLarge);
         }
-        let owner = self.secret_owner()?;
+        let owner = self.verified_target().map_err(error)?;
         self.secret_permission(kind)?;
         let access = self
             .host_access
@@ -195,7 +167,7 @@ impl WasmHostState {
         Ok(handle)
     }
     fn secret_status(&self, handle: u64, kind: OperationKind) -> Result<String, admin::Error> {
-        let owner = self.secret_owner()?;
+        let owner = self.verified_target().map_err(error)?;
         self.secret_permission(kind)?;
         let op = self
             .secret_operations
@@ -214,7 +186,7 @@ impl WasmHostState {
         kind: OperationKind,
         release: bool,
     ) -> Result<(), admin::Error> {
-        let owner = self.secret_owner()?;
+        let owner = self.verified_target().map_err(error)?;
         let op = self
             .secret_operations
             .get(&handle)

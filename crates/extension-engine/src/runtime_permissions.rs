@@ -100,13 +100,21 @@ pub(crate) struct RuntimePermissionManager {
     resources: Arc<Mutex<HashMap<ComponentRef, Vec<Weak<RuntimeCancellation>>>>>,
 }
 
-pub(crate) struct RuntimeCancellation {
+/// Activation-bound cancellation retained by an admitted Host operation.
+pub struct RuntimeCancellation {
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) revoked: AtomicBool,
     pub(crate) activation: u64,
     permission: RuntimePermission,
     origin: Option<String>,
     cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RuntimeCancellation {
+    /// True when this operation has lost its authority.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl RuntimePermissionManager {
@@ -420,6 +428,34 @@ mod tests {
     use rintawa_sdk::types::{ComponentId, ExtensionInstanceId};
 
     use super::*;
+
+    #[test]
+    fn native_action_resources_follow_grant_and_activation() {
+        let manager = RuntimePermissionManager::default();
+        let owner = ComponentRef::new(
+            ExtensionInstanceId::new("example"),
+            ComponentId::new("backend"),
+        );
+        let permission = RuntimePermission::NativeAction;
+        manager.grant(owner.clone(), permission).unwrap();
+        let first = manager
+            .register_resource(&owner, 1, permission, None)
+            .unwrap();
+        manager.cancel_resources(&owner, Some(RuntimePermission::LoopbackListen), None);
+        assert!(!first.is_cancelled());
+        manager.cancel_resources(&owner, Some(permission), None);
+        assert!(first.is_cancelled());
+        let second = manager
+            .register_resource(&owner, 2, permission, None)
+            .unwrap();
+        manager.revoke_component(&owner, &ExecutionContexts::default());
+        assert!(second.is_cancelled());
+        assert!(
+            manager
+                .register_resource(&owner, 2, permission, None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_should_revoke_permission_after_policy_lock_is_poisoned() {

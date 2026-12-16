@@ -2834,9 +2834,15 @@ dependencies = [
  "clap",
  "ctrlc",
  "rintawa-artifacts",
+ "rintawa-extension-engine",
+ "rintawa-home",
  "rintawa-host",
+ "rintawa-launch",
  "rintawa-sdk",
+ "serde",
+ "serde_json",
  "tempfile",
+ "toml 0.9.12+spec-1.1.0",
  "tracing-subscriber",
 ]
 
@@ -2898,12 +2904,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rintawa-home"
+version = "0.0.1"
+dependencies = [
+ "rustix 1.1.4",
+]
+
+[[package]]
 name = "rintawa-host"
 version = "0.0.1"
 dependencies = [
  "anyhow",
  "rintawa-artifacts",
  "rintawa-extension-engine",
+ "rintawa-home",
  "rintawa-sdk",
  "rintawa-storage",
  "rintawa-world",
@@ -2918,6 +2932,32 @@ dependencies = [
  "tracing",
  "uuid",
  "zenoh",
+]
+
+[[package]]
+name = "rintawa-launch"
+version = "0.0.1"
+dependencies = [
+ "rintawa-artifacts",
+ "serde",
+]
+
+[[package]]
+name = "rintawa-launcher"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "ring",
+ "rintawa-artifacts",
+ "rintawa-home",
+ "rintawa-launch",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

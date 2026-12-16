@@ -166,7 +166,8 @@ impl RtwExtensionLoader {
         self.read_manifest(&mut archive)
     }
 
-    fn read_manifest(&self, archive: &mut RtwArchive) -> EngineResult<ExtensionManifest> {
+    /// Validate an already opened extension without activating any component.
+    pub fn read_manifest(&self, archive: &mut RtwArchive) -> EngineResult<ExtensionManifest> {
         let content = &archive.manifest().content;
         if content.id() != EXTENSION_CONTENT_ID || content.major() != EXTENSION_CONTENT_MAJOR {
             return Err(EngineError::UnsupportedExtensionArtifactContent(

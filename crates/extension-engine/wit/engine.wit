@@ -260,6 +260,13 @@ interface network {
     /// Binds a nonblocking IPv4 TCP listener to 127.0.0.1 only.
     listen-loopback: func(port: u16) -> result<listener, error>;
 
+    /// Managed Host only. Offer this active shell or execution target's own
+    /// listener for launch. Fragment, if present, is bounded base64url.
+    /// False means standalone or explicit terminal mode. Transport failures never imply standalone mode.
+    launch-ready: func(listener: handle, fragment: option<string>) -> result<bool, error>;
+    /// Selected listener owner only. True once per explicit reopen request.
+    take-launch-request: func() -> bool;
+
     /// Opens a TCP connection to 127.0.0.1 only.
     connect-loopback: func(port: u16) -> result<handle, error>;
 
@@ -824,6 +831,23 @@ interface runtime-policy {
         rejected,
         unavailable,
     }
+
+    /// Requires an exact native-action grant for this active Host component.
+    /// The native administrator binds the handler. The guest only supplies JSON.
+    native-action-available: func(name: string) -> bool;
+    begin-native-action: func(name: string, input: string) -> result<u64, error>;
+    poll-native-action: func(ticket: u64) -> result<option<string>, error>;
+
+    /// Managed Host only. Requires the current Host shell and runtime-policy-write.
+    record startup-options {
+        selected: string,
+        approved: list<tuple<string, string>>,
+        stale: list<string>,
+    }
+    /// None for an unmanaged Host.
+    launcher-settings: func() -> result<option<startup-options>, error>;
+    select-launcher: func(entry: string, restart: bool) -> result<_, error>;
+    stop-launcher: func() -> result<_, error>;
 
     /// Captures active identity and effective policy as strict bounded JSON.
     /// Requires runtime-policy-write; contains no secret values.

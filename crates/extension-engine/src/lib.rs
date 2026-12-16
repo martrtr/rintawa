@@ -31,11 +31,12 @@ pub use live_policy::{
     LivePolicyChange, LivePolicyControl, LivePolicyDelta, LivePolicySnapshot, LivePolicyTarget,
     SecretSlotAuthority,
 };
-pub use runtime_permissions::ReusableRuntimeRights;
+pub use runtime_permissions::{ReusableRuntimeRights, RuntimeCancellation};
 
 pub use activation::{ActivationPlan, ActivationPlanError};
 pub use artifact_host::{
     RtwComponentHost, RtwComponentHostError, RtwComponentHostResult, RtwComponentSource,
+    resolve_relative_entry,
 };
 pub use artifact_loader::{
     DeferredExecutionTarget, DeferredExtensionLoad, RegisteredExtensionLoad,
@@ -49,10 +50,11 @@ pub use errors::{ComponentStopFailure, EngineError, EngineResult};
 pub use host_access::{
     ArtifactStoreAccess, AssetStoreAccess, BaselineChange, CompositionAccess,
     CompositionActivation, HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset,
-    PreferenceAccess, RtwFileError, RuntimeArtifactPolicy, RuntimeContextAccess,
-    RuntimeHttpOriginGrant, RuntimePolicyAccess, RuntimePolicyComponent, RuntimePolicyRequest,
-    SecretAccess, StoredArtifact, UserResourceAccess, UserResourceRef, WorldDataAccess,
-    WorldSessionAccess, WorldSessionAssetRef, WorldSessionSummary,
+    LauncherAccess, LauncherSettings, NativeActionAccess, PreferenceAccess, RtwFileError,
+    RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant, RuntimePolicyAccess,
+    RuntimePolicyComponent, RuntimePolicyRequest, SecretAccess, StoredArtifact, UserResourceAccess,
+    UserResourceRef, WorldDataAccess, WorldSessionAccess, WorldSessionAssetRef,
+    WorldSessionSummary,
 };
 pub use loader::ExtensionLoader;
 pub use runtime::{WasmComponent, WasmExecutionBudget, WasmRuntimeEngine, WasmWorldSystemEndpoint};

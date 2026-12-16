@@ -93,6 +93,84 @@ impl WasmHostState {
 }
 
 impl NetworkHost for WasmHostState {
+    fn take_launch_request(&mut self) -> bool {
+        self.network_access_active
+            && self
+                .runtime_permission_owner(RuntimePermission::LoopbackListen)
+                .is_ok()
+            && self.active_execution_context().is_ok_and(|ctx| {
+                self.transport
+                    .contexts
+                    .is_launch_owner(ctx, &self.secrets, true)
+            })
+            && self
+                .host_access
+                .runtime_context
+                .launcher()
+                .is_some_and(|access| access.take_activation())
+    }
+    fn launch_ready(
+        &mut self,
+        listener: u64,
+        fragment: Option<String>,
+    ) -> Result<bool, NetworkError> {
+        if !self.network_access_active {
+            return Err(NetworkError::AccessNotActive);
+        }
+        let Some(access) = self.host_access.runtime_context.launcher() else {
+            return Ok(false);
+        };
+        let context = self
+            .active_execution_context()
+            .map_err(|_| NetworkError::AccessNotActive)?;
+        if !self
+            .transport
+            .contexts
+            .is_launch_owner(context, &self.secrets, true)
+            || self
+                .runtime_permission_owner(RuntimePermission::LoopbackListen)
+                .ok()
+                .as_ref()
+                != Some(&context.principal.component())
+        {
+            return Err(NetworkError::PermissionDenied);
+        }
+        if fragment.as_ref().is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 256
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Err(NetworkError::MessageTooLarge);
+        }
+        let resource = self
+            .network_handles
+            .get(&listener)
+            .filter(|r| {
+                r.owner == context.principal.component()
+                    && r.activation == context.principal.activation
+            })
+            .ok_or(NetworkError::UnknownHandle)?;
+        let guard = resource
+            .kind
+            .lock()
+            .map_err(|_| NetworkError::Unavailable)?;
+        if resource.policy.revoked.load(Ordering::Acquire) {
+            return Err(NetworkError::PermissionDenied);
+        }
+        let Some(NetworkHandleKind::Listener(socket)) = guard.as_ref() else {
+            return Err(NetworkError::WrongKind);
+        };
+        let port = socket
+            .local_addr()
+            .map_err(|_| NetworkError::Unavailable)?
+            .port();
+        access
+            .ready(port, fragment)
+            .map_err(|_| NetworkError::Unavailable)
+    }
+
     fn listen_loopback(&mut self, port: u16) -> Result<WitNetworkListener, NetworkError> {
         if !self.network_access_active {
             return Err(NetworkError::AccessNotActive);

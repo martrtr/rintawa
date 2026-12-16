@@ -79,6 +79,36 @@ and [the API guide](docs/engineering/public-api-guide.md) for integration interf
 For development checks and contribution guidelines, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Desktop launch
+
+Build both executables and keep them together. Point a desktop shortcut at
+`rintawa-launcher` (on Linux set `Terminal=false`). It supervises an optional
+native frontend and the Host until exit, including across restarts.
+
+```sh
+cargo build --locked --release -p rintawa -p rintawa-launcher
+rintawa launcher list
+rintawa-launcher --entry headless
+```
+
+A fresh Home starts without a window. For a browser or desktop window, install
+and approve a [native frontend](docs/engineering/public-api-guide.md#desktop-frontends)
+and select its installed instance and component. The frontend decides how to display the interface.
+Closing a managed frontend stops the Host and all running Worlds. A missing or
+unapproved selection starts Core without a frontend for that launch.
+
+The launcher and CLI share `--home` and `RINTAWA_HOME`. Use
+`rintawa-launcher --entry terminal` for a one-time supervised terminal or
+`rintawa launcher select headless` to reset the saved choice.
+Launch the shortcut again to activate the current frontend. A damaged
+preference can be backed up and reset with `rintawa launcher reset`.
+On Linux send SIGTERM to the supervisor to stop a headless Host.
+`rintawa run` starts the CLI directly, without managed controls.
+
+Distribution builds leave built-in Core replacement disabled by default.
+See [native actions](docs/engineering/public-api-guide.md#native-actions)
+for explicit grants and signed builds.
+
 ## Star History
 
 <a href="https://www.star-history.com/?repos=martrtr%2Frintawa&type=date&legend=bottom-right">

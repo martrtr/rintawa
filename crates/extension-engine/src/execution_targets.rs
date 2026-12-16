@@ -113,7 +113,9 @@ impl ExecutionTargetRegistry {
 
 fn validate_target(target: &str) -> EngineResult<()> {
     validate_component_target(target).map_err(|_| EngineError::InvalidComponentHostTarget)?;
-    if target == WASM_COMPONENT_TARGET_V1 {
+    if target == WASM_COMPONENT_TARGET_V1
+        || target == rintawa_sdk::manifest::NATIVE_COMPONENT_TARGET_V1
+    {
         return Err(EngineError::DuplicateComponentHostTarget(
             target.to_string(),
         ));

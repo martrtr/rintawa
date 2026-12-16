@@ -152,8 +152,62 @@ pub enum HostAccessError {
 /// Result used by generic host-access capabilities.
 pub type HostAccessResult<T> = Result<T, HostAccessError>;
 
+/// Administrator-bound operations available independently of a supervisor.
+pub trait NativeActionAccess: Send + Sync {
+    /// Check the exact Host component and build.
+    fn available(&self, owner: &crate::LivePolicyTarget, name: &str) -> bool;
+    /// Start bounded work tied to the calling activation's permission.
+    fn begin(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        name: &str,
+        input: String,
+        cancel: std::sync::Arc<crate::RuntimeCancellation>,
+    ) -> HostAccessResult<u64>;
+    /// Read an outcome without driving the operation.
+    fn poll(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        ticket: u64,
+    ) -> HostAccessResult<Option<String>>;
+}
+
+/// Current preference and executable choices in this Home.
+pub struct LauncherSettings {
+    /// Headless, terminal or an approved instance/component.
+    pub selected: String,
+    /// Names keyed by instance/component.
+    pub approved: std::collections::BTreeMap<String, String>,
+    /// Approvals whose installed build changed or was disabled.
+    pub stale: Vec<String>,
+}
+/// Optional supervisor interface. The engine authenticates each caller.
+pub trait LauncherAccess: Send + Sync {
+    /// Called with the Home and baseline reserved, before activating any components.
+    fn before_start(&self) -> std::io::Result<()>;
+    /// Consume a coalesced explicit launch request.
+    fn take_activation(&self) -> bool;
+    /// Offer an active loopback listener once, without going through logs.
+    fn ready(&self, port: u16, fragment: Option<String>) -> HostAccessResult<bool>;
+    /// Bounded selection and approved choices for the current Home.
+    fn settings(&self) -> HostAccessResult<LauncherSettings>;
+    /// Choose an approved entry for next launch and optionally restart.
+    fn select(&self, entry: &str, restart: bool) -> HostAccessResult<()>;
+    /// Request an orderly stop.
+    fn stop(&self) -> HostAccessResult<()>;
+}
+
 /// Host-owned mapping from opaque runtime scopes to authoritative World identity.
 pub trait RuntimeContextAccess: Send + Sync {
+    /// Optional administrator-bound operations.
+    fn native_actions(&self) -> Option<&dyn NativeActionAccess> {
+        None
+    }
+    /// Absent on standalone and embedded Hosts without a supervisor.
+    fn launcher(&self) -> Option<&dyn LauncherAccess> {
+        None
+    }
+
     /// Returns the World owning `scope_id`, or `None` for a non-World runtime scope.
     fn world_id_for_scope(
         &self,

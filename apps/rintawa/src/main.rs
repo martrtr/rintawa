@@ -1,18 +1,25 @@
 //! Command-line entry point for running and managing a local Rintawa host.
 
+mod launcher;
+mod native_actions;
 mod secret_cli;
+mod startup;
 
 use std::{
-    env,
     path::PathBuf,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use launcher::{Exit, emit};
 use rintawa_artifacts::ArtifactDigest;
 use rintawa_host::{HOST_SCOPE, HostHome, HostRuntime};
+use rintawa_launch::{Command, Presentation};
 use rintawa_sdk::{
     contracts::ComponentRef, runtime_permissions::RuntimePermission, types::RuntimeScopeId,
     world::WorldId,
@@ -186,18 +193,33 @@ enum Commands {
         /// Stable world identifier.
         id: WorldId,
     },
+    /// Configure optional desktop launcher choices.
+    Launcher {
+        #[command(subcommand)]
+        action: startup::LauncherCommand,
+    },
+    /// Administrator bindings for Host component actions.
+    Native {
+        #[command(subcommand)]
+        action: native_actions::NativeCommand,
+    },
     /// Start the pre-world baseline composition from persisted exact digests.
     Run {
         /// Start the composition once, then shut down.
         #[arg(long)]
         once: bool,
+        #[arg(long, hide = true, conflicts_with = "once")]
+        managed: bool,
+        #[arg(long, hide = true, requires = "managed")]
+        entry: Option<String>,
     },
 }
 
 fn main() -> Result<()> {
-    init_tracing();
     let cli = Cli::parse();
-    let home = HostHome::open(resolve_home(cli.home)?)?;
+    let managed = matches!(cli.command, Commands::Run { managed: true, .. });
+    init_tracing(managed);
+    let home = HostHome::open(rintawa_home::resolve(cli.home)?)?;
     match cli.command {
         Commands::Install { path, disabled } => install(&home, path, disabled),
         Commands::PackageInstall { path } => {
@@ -361,17 +383,27 @@ fn main() -> Result<()> {
         }
         Commands::WorldList => world_list(&home),
         Commands::WorldInfo { id } => world_info(&home, id),
-        Commands::Run { once } => run(&home, once),
+        Commands::Launcher { action } => startup::configure(&home, action),
+        Commands::Native { action } => native_actions::configure(&home, action),
+        Commands::Run {
+            once,
+            managed,
+            entry,
+        } => run(&home, once, managed, entry),
     }
 }
 
-fn init_tracing() {
+fn init_tracing(managed: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+        .with_target(false);
+    if managed {
+        let _ = builder.with_writer(std::io::stderr).try_init();
+    } else {
+        let _ = builder.try_init();
+    }
 }
 
 fn install(home: &HostHome, path: PathBuf, disabled: bool) -> Result<()> {
@@ -545,67 +577,69 @@ fn world_info(home: &HostHome, world_id: WorldId) -> Result<()> {
     Ok(())
 }
 
-fn run(home: &HostHome, once: bool) -> Result<()> {
-    let mut runtime = HostRuntime::start(home)?;
-    let operation_result = if once {
-        Ok(())
-    } else {
-        run_until_interrupt(&mut runtime)
-    };
-    let shutdown_result = runtime.shutdown().map_err(anyhow::Error::from);
-
-    match (operation_result, shutdown_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(operation_error), Err(shutdown_error)) => {
-            Err(operation_error.context(format!("runtime shutdown also failed: {shutdown_error}")))
-        }
-    }
-}
-
-fn run_until_interrupt(runtime: &mut HostRuntime) -> Result<()> {
-    println!("running; press Ctrl+C to stop");
-    let receiver = interrupt_receiver()?;
-    let maximum_idle_wait = Duration::from_millis(250);
-    loop {
-        let wait = runtime
-            .poll_runtime()?
-            .map_or(maximum_idle_wait, |delay| delay.min(maximum_idle_wait));
-        match receiver.recv_timeout(wait) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-}
-
-fn resolve_home(override_home: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = override_home {
-        return Ok(path);
-    }
-    if let Some(path) = env::var_os("RINTAWA_HOME") {
-        return Ok(PathBuf::from(path));
-    }
-    #[cfg(windows)]
-    if let Some(path) = env::var_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(path).join("Rintawa"));
-    }
-    #[cfg(not(windows))]
-    if let Some(path) = env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(path).join("rintawa"));
-    }
-    if let Some(path) = env::var_os("HOME") {
-        return Ok(PathBuf::from(path).join(".local/share/rintawa"));
-    }
-    bail!("cannot resolve Rintawa home; pass --home or set RINTAWA_HOME")
-}
-
-fn interrupt_receiver() -> Result<mpsc::Receiver<()>> {
-    let (sender, receiver) = mpsc::channel();
+fn run(home: &HostHome, once: bool, managed: bool, entry: Option<String>) -> Result<()> {
+    let (exit, receiver) = mpsc::sync_channel(1);
+    let signal = exit.clone();
     ctrlc::set_handler(move || {
-        let _ = sender.send(());
+        let _ = signal.try_send(Exit::Stop);
     })
     .context("failed to install Ctrl+C handler")?;
-    Ok(receiver)
+    let actions = Arc::new(native_actions::Actions::new(home.root(), exit.clone()));
+    let control = if managed {
+        anyhow::ensure!(
+            rintawa_home::is_trusted(home.root())?,
+            "unsafe launcher Home"
+        );
+        Some(Arc::new(launcher::Managed::new(
+            HostHome::open(home.root())?,
+            entry,
+            exit,
+            Arc::downgrade(&actions),
+        ))
+            as Arc<dyn rintawa_extension_engine::LauncherAccess>)
+    } else {
+        None
+    };
+    let mut runtime = HostRuntime::start_with_services(home, control, Some(actions.clone()))?;
+    let result = (|| -> Result<Exit> {
+        if once {
+            return Ok(Exit::Stop);
+        }
+        if managed {
+            emit(Command::Present(Presentation::Started {
+                shell: runtime.host_shell_provider().is_some(),
+            }))?;
+        } else {
+            println!("running; press Ctrl+C to stop");
+        }
+        let maximum = Duration::from_millis(250);
+        let mut last = std::time::Instant::now();
+        loop {
+            let delay = runtime.poll_runtime()?.unwrap_or(maximum).min(maximum);
+            if last.elapsed() >= maximum {
+                actions.maintain();
+                last = std::time::Instant::now();
+            }
+            match receiver.recv_timeout(delay) {
+                Ok(request) => return Ok(request),
+                Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    })();
+    let shutdown = runtime.shutdown();
+    if let Err(error) = shutdown {
+        return match result {
+            Err(cause) => Err(cause.context(format!("runtime shutdown also failed: {error}"))),
+            Ok(_) => Err(error.into()),
+        };
+    }
+    match result? {
+        Exit::Stop => {}
+        Exit::Restart => emit(Command::Restart)?,
+        Exit::Install(ticket) => emit(Command::Install { ticket })?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]

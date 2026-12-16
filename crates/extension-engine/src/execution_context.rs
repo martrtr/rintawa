@@ -398,6 +398,41 @@ impl ExecutionContexts {
         Ok(())
     }
 
+    /// The selected shell controls launch settings. Its actual execution target
+    /// may also offer its own listener, but cannot change the selection.
+    pub(crate) fn is_launch_owner(
+        &self,
+        executing: &ExecutionContext,
+        secrets: &SecretManager,
+        allow_target: bool,
+    ) -> bool {
+        if executing.scope.as_str() != "host" {
+            return false;
+        }
+        let Ok(selected) = self.selected(
+            executing,
+            &rintawa_sdk::contracts::host_shell_contract_key(),
+            secrets,
+        ) else {
+            return false;
+        };
+        let [shell] = selected.as_slice() else {
+            return false;
+        };
+        shell == &executing.principal
+            || (allow_target
+                && self.0.read().is_ok_and(|view| {
+                    view.bindings
+                        .get(&shell.component())
+                        .is_some_and(|binding| {
+                            binding.active
+                                && binding.context.principal == *shell
+                                && binding.provider.as_ref()
+                                    == Some(&executing.principal.component())
+                        })
+                }))
+    }
+
     pub(crate) fn bind_provider(
         &self,
         context: &ExecutionContext,
@@ -658,6 +693,43 @@ impl ExecutionContexts {
 mod tests {
     use super::*;
     use rintawa_sdk::contracts::{ContractProvider, ContractResolutionPolicy, ContractVersion};
+
+    #[test]
+    fn launcher_requires_the_live_host_shell_or_its_bound_target() -> Result<(), TransportError> {
+        let contexts = ExecutionContexts::default();
+        let secrets = SecretManager::default();
+        let shell = ComponentRef::new("ui", "shell");
+        let target = ComponentRef::new("web", "runtime");
+        let other = ComponentRef::new("other", "ui");
+        let key = rintawa_sdk::contracts::host_shell_contract_key();
+        let scope = RuntimeScopeId::new("host");
+        for owner in [&shell, &target, &other] {
+            contexts.begin(owner.clone(), scope.clone())?;
+            contexts.activate_instance(&owner.instance_id);
+        }
+        let mut selection = ScopeSelection::default();
+        selection.definitions.insert(
+            key.clone(),
+            ContractDefinition::new(key.clone(), ContractResolutionPolicy::Single),
+        );
+        selection.providers.push(OwnedContractProvider {
+            owner: shell.clone(),
+            provider: ContractProvider::new(key),
+        });
+        contexts.replace_selection(HashMap::from([(scope, selection)]));
+        let current = contexts.context(&shell, false)?;
+        let provider = contexts.context(&target, false)?;
+        assert!(contexts.is_launch_owner(&current, &secrets, false));
+        assert!(!contexts.is_launch_owner(&provider, &secrets, true));
+        contexts.bind_provider(&current, target)?;
+        assert!(contexts.is_launch_owner(&provider, &secrets, true));
+        assert!(!contexts.is_launch_owner(&provider, &secrets, false));
+        assert!(!contexts.is_launch_owner(&contexts.context(&other, false)?, &secrets, true));
+        contexts.revoke_instance_if(&shell.instance_id, Some(&current));
+        assert!(!contexts.is_launch_owner(&current, &secrets, false));
+        assert!(!contexts.is_launch_owner(&provider, &secrets, true));
+        Ok(())
+    }
 
     #[test]
     fn test_should_never_reuse_activation_and_reject_stale_contexts() -> Result<(), TransportError>

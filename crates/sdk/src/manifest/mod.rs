@@ -17,6 +17,9 @@ use crate::{
 /// Versioned execution target for a WebAssembly Component hosted by Rintawa.
 pub const WASM_COMPONENT_TARGET_V1: &str = "rintawa.runtime.wasm-component@1";
 
+/// Reserved optional process component started by the desktop supervisor.
+pub const NATIVE_COMPONENT_TARGET_V1: &str = "rintawa.runtime.native@1";
+
 /// Coarse package classification for a component.
 ///
 /// Product roles are expressed through versioned contracts, not through this
@@ -178,6 +181,11 @@ pub struct ComponentDescriptor {
 /// Semantic validation errors for an extension manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ManifestValidationError {
+    /// Native code must opt into a separate pre-Host lifecycle.
+    #[error(
+        "native component {0} must be optional, runtime, have an entry and no guest permissions"
+    )]
+    InvalidNativeComponent(ComponentId),
     /// A publication must name one bounded key on an ordinary WASM runtime component.
     #[error("invalid published preference on component `{component_id}`")]
     InvalidPublishedPreference {
@@ -247,6 +255,17 @@ impl ExtensionManifest {
     pub fn validate(&self) -> Result<(), ManifestValidationError> {
         let mut component_ids = HashSet::with_capacity(self.components.len());
         for component in &self.components {
+            if component.target.as_str() == NATIVE_COMPONENT_TARGET_V1
+                && (component.required
+                    || component.kind != ComponentKind::Runtime
+                    || component.entry.as_deref().is_none_or(str::is_empty)
+                    || !component.permissions.runtime.is_empty()
+                    || !component.permissions.secret_read.is_empty())
+            {
+                return Err(ManifestValidationError::InvalidNativeComponent(
+                    component.id.clone(),
+                ));
+            }
             if component.published_preference.as_ref().is_some_and(|key| {
                 key.is_empty()
                     || key.len() > 128
@@ -278,6 +297,37 @@ impl ExtensionManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_component_is_optional_and_cannot_inherit_guest_permissions() {
+        let mut manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id="example"
+            name="Example"
+            version="1.0.0"
+            sdk="^0.0"
+            [[components]]
+            id="window"
+            kind="runtime"
+            target="rintawa.runtime.native@1"
+            entry="platform.toml"
+            required=false
+        "#,
+        )
+        .unwrap();
+        manifest.validate().unwrap();
+        manifest.components[0].required = true;
+        assert!(manifest.validate().is_err());
+        manifest.components[0].required = false;
+        manifest.components[0]
+            .permissions
+            .runtime
+            .push(RuntimePermission::NativeAction);
+        assert!(manifest.validate().is_err());
+        manifest.components[0].permissions.runtime.clear();
+        manifest.components[0].entry = None;
+        assert!(manifest.validate().is_err());
+    }
 
     #[test]
     fn test_should_parse_minimal_provider_runtime_manifest() -> Result<(), toml::de::Error> {

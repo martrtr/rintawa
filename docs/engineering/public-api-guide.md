@@ -17,6 +17,147 @@ shows code boundaries.
 [WIT](../../crates/extension-engine/wit/engine.wit) ·
 [Browser Client](https://github.com/martrtr/rtwKit/blob/main/web/bridge/src/index.ts).
 
+## Desktop frontends
+
+A frontend is an optional process component of an installed Host extension.
+It runs with the user's OS privileges. Installing the RTW, enabling a World
+or granting WASM permissions never approves this code.
+
+Declare the component in the extension manifest. This reserved target requires
+an entry, no guest permissions and `required = false`.
+
+```toml
+[[components]]
+id = "desktop"
+kind = "runtime"
+target = "rintawa.runtime.native@1"
+required = false
+entry = "native/desktop.toml"
+```
+
+The entry is relative to the extension manifest. The TOML descriptor is
+limited to 16 KiB. All file paths below are relative to the descriptor.
+Use Rust OS and architecture names. A matching ABI suffix (`gnu`, `musl`
+or `msvc`) takes precedence over an OS–architecture key.
+
+```toml
+name = "Example desktop"
+wait-for-ready = true
+[platforms.linux-x86_64]
+executable = "bin/linux/frontend"
+helpers = ["bin/linux/worker"]
+resources = ["assets/menu.json"]
+[platforms.windows-x86_64]
+executable = "bin/windows/frontend.exe"
+resources = ["bin/windows/example.dll", "assets/menu.json"]
+```
+
+Run `rintawa install example.rtw` and review the reported instance and digest.
+The optional `--digest` check guards against a different build being selected
+by the time an installer or operator issues approval.
+
+```sh
+rintawa launcher approve INSTANCE desktop --digest sha256:HEX --trust-native-code
+rintawa launcher select INSTANCE/desktop
+rintawa launcher list
+rintawa launcher revoke INSTANCE desktop
+```
+
+Approval binds the exact instance, component and archive in this Home. Disabled,
+removed and replaced builds cannot start. A new build requires fresh approval.
+Revoking does not kill a running process. The CLI stores approvals and action
+bindings in `native-trust.json`. Selection lives in `startup.json`. Use
+`rintawa launcher reset` to move a damaged selection aside without changing trust.
+
+The supervisor reserves the session, then starts a hidden Core bootstrap.
+Core acquires the Home and checks the installed component before any native
+frontend code runs. The supervisor extracts only the declared files for this
+platform (512 MiB combined) into a temporary working directory under Home.
+For a non-executable Home filesystem set `RINTAWA_FRONTEND_DIR` to an existing
+private, executable directory. On Unix only the main executable and helpers
+receive execute permission. The component inherits display variables and
+`RINTAWA_HOME`. Arguments after `--` follow the same component and build
+across restarts. A changed target does not receive them.
+
+Set `wait-for-ready = true` to delay Host activation until the component writes
+`ready\n` to stdout and flushes it within 30 seconds. By default startup
+continues after spawning. An unavailable entry or failed readiness handshake
+falls back to headless Core. One component owns any further process ordering.
+
+Read one JSON value per line on stdin. `{"started":{"shell":true}}` reports
+Host startup and whether a shell is present. An optional endpoint looks like
+`{"endpoint":{"port":44719,"fragment":null}}`. Use the actual loopback port.
+Never log private fragments. A second shortcut launch sends `"activate"` to
+the running frontend, which can focus its window. Exit on EOF. Closing the
+frontend requests Host shutdown. After the Host exits the supervisor allows
+three seconds for the frontend to stop. An abnormal exit is reported.
+
+Embedded Hosts can supply `LauncherAccess` and `NativeActionAccess` independently
+to `HostRuntime::start_with_services`. Only the selected Host shell or its bound
+execution target with loopback permission can offer a live listener via
+`network.launch-ready`. A false result indicates standalone or terminal mode.
+`network.take-launch-request` consumes a coalesced reopen request and permits a
+fresh endpoint. Automatic renewals do not repeatedly launch a UI.
+
+Only the selected shell with `runtime-policy-write` may control startup.
+`runtime-policy.launcher-settings` returns optional typed choices with the current
+selection, approved ID/name pairs and stale IDs. Standalone mode returns none.
+Use `select-launcher(entry, restart)` with `headless`, `terminal` or an approved
+`INSTANCE/COMPONENT`. Use `stop-launcher()` for orderly shutdown.
+
+## Native actions
+
+A Host component needs both the runtime permission `native-action` and an
+administrator binding for its exact instance, component, RTW digest and action.
+World components cannot use these bindings. Reapprove each new build. Grant
+only dedicated handlers that validate their input. They run with the user's OS
+privileges and can access user data. Custom handlers also work in `rintawa run`.
+
+```sh
+rintawa grant-runtime INSTANCE diagnostics native-action
+rintawa native grant INSTANCE diagnostics example.inspect --program /opt/example/inspect --digest sha256:HEX
+rintawa native list
+rintawa native revoke INSTANCE diagnostics example.inspect
+```
+
+Check `runtime-policy.native-action-available(name)`, call
+`begin-native-action(name, input)` once and poll `poll-native-action(ticket)`
+for an optional JSON response. Tickets belong to one activation and expire
+after 60 seconds. The CLI admits at most eight jobs and one per activation
+and action. A custom program receives a single JSON document on stdin and
+must exit successfully within 30 seconds with one JSON document on stdout.
+Each document is limited to 16 KiB. The guest supplies no program path,
+arguments or elevation request. Revocation and deactivation cancel outstanding
+work. They cannot undo completed effects or terminate detached descendants.
+
+For an externally managed installation, keep the default build flags.
+For a writable self-managed installation, build both executables with
+`--features self-update`, setting `RINTAWA_UPDATE_KEY` to the 64 hex digits of
+the Ed25519 public key and `RINTAWA_BUILD_NUMBER` to a decimal u64 at compile
+time. Keep the signing key outside the installation. The launcher stays
+installed when Core changes. The running Core and supervisor must share
+the control protocol and signing key. Release builders must ensure the signed
+build number matches the compiled number and test the pair before publishing.
+
+Bind the reserved handler with
+`rintawa native grant INSTANCE COMPONENT rintawa.core.replace`.
+Pass a JSON string containing the digest of a stored `rintawa.core@1` RTW.
+Its entry is a JSON document of at most 4096 bytes, for example
+`{"platform":"linux-x86_64","build":2,"executable":"core"}`.
+Include the executable and a raw 64-byte `signature.ed25519` over the UTF-8
+bytes of `rintawa.core@1\nlinux-x86_64\n2\nsha256:<hex>\n` with the actual
+platform, decimal build and lowercase SHA-256 of the executable. Use LF bytes.
+
+Beginning the action authorizes verification and installation. Polling only
+reads the outcome. The supervisor locks the installation, verifies the
+platform, newer build and signature, and retains the staged file. A refusal
+leaves the Host running and returns an error code such as `signature`, `busy`,
+`version` or `platform`. After authorization is rechecked, a successful request
+stops all Worlds and the Host even if the panel closed. After clean shutdown
+the supervisor rechecks the old executable, atomically replaces only the
+sibling Core and relaunches. A failed replacement relaunches the installed
+binary. There is no rollback after a successful replacement.
+
 ## World command lifecycle
 
 Host registers runtime command schemas and their exact executing components in

@@ -104,41 +104,9 @@ fn db(_: rusqlite::Error) -> SecretStorageError {
     SecretStorageError::Unavailable
 }
 
-// Validate top-down: once a parent is protected, another OS user cannot
-// substitute its owned child. Root-owned sticky ancestors (e.g. /tmp) are
-// allowed; the home itself must always be owned by this user and non-shared.
 fn validate_home(home: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let uid = rustix::process::geteuid().as_raw();
-        let ancestors: Vec<_> = home.ancestors().collect();
-        for path in ancestors.into_iter().rev() {
-            let meta =
-                std::fs::symlink_metadata(path).map_err(|_| SecretStorageError::Unavailable)?;
-            let owned = meta.uid() == uid;
-            let root_owned = meta.uid() == 0;
-            let private = meta.mode() & 0o022 == 0;
-            let root_sticky = root_owned && meta.mode() & 0o1000 != 0;
-            if !meta.is_dir()
-                || if path == home {
-                    !owned || !private
-                } else {
-                    !(owned || root_owned) || !(private || root_sticky)
-                }
-            {
-                return Err(SecretStorageError::UnsafeStorage);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        // Host homes must be private application data directories on platforms
-        // where file access is inherited from the OS (e.g. Windows ACLs).
-        let meta = std::fs::symlink_metadata(home).map_err(|_| SecretStorageError::Unavailable)?;
-        if !meta.is_dir() {
-            return Err(SecretStorageError::UnsafeStorage);
-        }
+    if !rintawa_home::is_trusted(home).map_err(|_| SecretStorageError::Unavailable)? {
+        return Err(SecretStorageError::UnsafeStorage);
     }
     Ok(())
 }

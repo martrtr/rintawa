@@ -1,5 +1,6 @@
 //! WASM adapters for host-owned artifact, preference, policy, and composition access.
 
+use crate::LivePolicyTarget;
 use rintawa_sdk::{
     contracts::ComponentRef, runtime_permissions::RuntimePermission, types::RuntimeScopeId,
 };
@@ -1478,7 +1479,156 @@ impl WasmHostState {
     }
 }
 
+impl WasmHostState {
+    pub(super) fn verified_target(&self) -> Result<LivePolicyTarget, crate::HostAccessError> {
+        if !self.host_access_active {
+            return Err(crate::HostAccessError::Rejected);
+        }
+        let ctx = self.active_execution_context().map_err(|e| match e {
+            crate::runtime::wasm::RuntimeContextError::Unavailable => {
+                crate::HostAccessError::Unavailable
+            }
+            _ => crate::HostAccessError::Rejected,
+        })?;
+        let (verified_ctx, verified) = self
+            .transport
+            .contexts
+            .policy_identity(&ctx.principal.component())
+            .map_err(|e| match e {
+                crate::transport::TransportError::Unavailable => {
+                    crate::HostAccessError::Unavailable
+                }
+                _ => crate::HostAccessError::Rejected,
+            })?;
+        if verified_ctx != *ctx {
+            return Err(crate::HostAccessError::Rejected);
+        }
+        Ok(LivePolicyTarget {
+            scope_id: ctx.scope.to_string(),
+            instance_id: ctx.principal.instance_id.to_string(),
+            component_id: ctx.principal.component_id.to_string(),
+            activation: ctx.principal.activation.to_string(),
+            artifact: verified.digest.to_string(),
+        })
+    }
+
+    fn native_caller(
+        &self,
+    ) -> Result<(&dyn crate::NativeActionAccess, crate::LivePolicyTarget), RuntimePolicyError> {
+        self.runtime_permission_owner(RuntimePermission::NativeAction)
+            .map_err(|_| RuntimePolicyError::PermissionDenied)?;
+        let target = self
+            .verified_target()
+            .map_err(map_runtime_policy_access_error)?;
+        if target.scope_id != "host" {
+            return Err(RuntimePolicyError::PermissionDenied);
+        }
+        let access = self
+            .host_access
+            .runtime_context
+            .native_actions()
+            .ok_or(RuntimePolicyError::Unavailable)?;
+        Ok((access, target))
+    }
+    fn launch_controls(&self) -> Result<&dyn crate::LauncherAccess, RuntimePolicyError> {
+        self.require_runtime_policy_write()?;
+        let context = self
+            .active_execution_context()
+            .map_err(|_| RuntimePolicyError::AccessNotActive)?;
+        if !self
+            .transport
+            .contexts
+            .is_launch_owner(context, &self.secrets, false)
+        {
+            return Err(RuntimePolicyError::PermissionDenied);
+        }
+        self.host_access
+            .runtime_context
+            .launcher()
+            .ok_or(RuntimePolicyError::Unavailable)
+    }
+}
+
 impl RuntimePolicyHost for WasmHostState {
+    fn native_action_available(&mut self, name: String) -> bool {
+        name.len() <= 128
+            && self
+                .native_caller()
+                .is_ok_and(|(access, owner)| access.available(&owner, &name))
+    }
+    fn begin_native_action(
+        &mut self,
+        name: String,
+        input: String,
+    ) -> Result<u64, RuntimePolicyError> {
+        if name.len() > 128 || input.len() > 16384 {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        let (access, owner) = self.native_caller()?;
+        let ctx = self
+            .active_execution_context()
+            .map_err(|_| RuntimePolicyError::AccessNotActive)?;
+        let cancel = self
+            .runtime_permissions
+            .register_resource(
+                &ctx.principal.component(),
+                ctx.principal.activation,
+                RuntimePermission::NativeAction,
+                None,
+            )
+            .map_err(|_| RuntimePolicyError::PermissionDenied)?;
+        access
+            .begin(&owner, &name, input, cancel)
+            .map_err(map_runtime_policy_access_error)
+    }
+    fn poll_native_action(&mut self, ticket: u64) -> Result<Option<String>, RuntimePolicyError> {
+        let (access, owner) = self.native_caller()?;
+        let result = access
+            .poll(&owner, ticket)
+            .map_err(map_runtime_policy_access_error)?;
+        if result.as_ref().is_some_and(|s| s.len() > 16384) {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        Ok(result)
+    }
+
+    fn launcher_settings(
+        &mut self,
+    ) -> Result<
+        Option<super::bindings::rintawa::engine::runtime_policy::StartupOptions>,
+        RuntimePolicyError,
+    > {
+        if self.host_access.runtime_context.launcher().is_none() {
+            return Ok(None);
+        }
+        let settings = self
+            .launch_controls()?
+            .settings()
+            .map_err(map_runtime_policy_access_error)?;
+        Ok(Some(
+            super::bindings::rintawa::engine::runtime_policy::StartupOptions {
+                selected: settings.selected,
+                approved: settings.approved.into_iter().collect(),
+                stale: settings.stale,
+            },
+        ))
+    }
+
+    fn select_launcher(&mut self, entry: String, restart: bool) -> Result<(), RuntimePolicyError> {
+        if entry.len() > 128 {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.launch_controls()?
+            .select(&entry, restart)
+            .map_err(map_runtime_policy_access_error)
+    }
+
+    fn stop_launcher(&mut self) -> Result<(), RuntimePolicyError> {
+        self.launch_controls()?
+            .stop()
+            .map_err(map_runtime_policy_access_error)
+    }
+
     fn live_component_policy(
         &mut self,
         scope_id: String,

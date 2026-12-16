@@ -150,7 +150,8 @@ pub trait RtwComponentHost: Send + Sync {
     ) -> RtwComponentHostResult<Box<dyn Component>>;
 }
 
-pub(crate) fn resolve_relative_entry(
+/// Resolve a descriptor relative to its declaring file inside an RTW.
+pub fn resolve_relative_entry(
     base_file: &ArtifactPath,
     entry: &str,
 ) -> Result<ArtifactPath, RtwError> {

@@ -592,6 +592,8 @@ impl UserResourceRuntimeControl {
 }
 
 struct LocalHostAccess {
+    launcher: Option<Arc<dyn rintawa_extension_engine::LauncherAccess>>,
+    actions: Option<Arc<dyn rintawa_extension_engine::NativeActionAccess>>,
     baseline: baseline::BaselineControl,
     secret_operations: secret_web::Operations,
     secrets: Option<crate::shared_secrets::ManagedSecrets>,
@@ -625,6 +627,8 @@ impl LocalHostAccess {
             secrets: None,
             live_policy: Mutex::new(None),
             registration_preflight: Mutex::new(None),
+            launcher: None,
+            actions: None,
             home_root: home_root.to_path_buf(),
             user_resources,
             world_sessions,
@@ -762,6 +766,13 @@ impl LocalHostAccess {
 }
 
 impl RuntimeContextAccess for LocalHostAccess {
+    fn native_actions(&self) -> Option<&dyn rintawa_extension_engine::NativeActionAccess> {
+        self.actions.as_deref()
+    }
+    fn launcher(&self) -> Option<&dyn rintawa_extension_engine::LauncherAccess> {
+        self.launcher.as_deref()
+    }
+
     fn world_id_for_scope(&self, scope_id: &RuntimeScopeId) -> HostAccessResult<Option<WorldId>> {
         let Some(value) = scope_id.as_str().strip_prefix(crate::WORLD_SCOPE_PREFIX) else {
             return Ok(None);
@@ -1026,6 +1037,26 @@ impl ArtifactStoreAccess for LocalHostAccess {
                                         (m.id.as_str().len() <= 128).then(|| m.id.to_string());
                                 } else {
                                     row.error = Some("invalid extension metadata".into());
+                                }
+                            }
+                            // Advisory only. The supervisor verifies the signed release at install.
+                            Ok(bytes) if content == "rintawa.core@1" => {
+                                if let Ok(release) =
+                                    serde_json::from_slice::<serde_json::Value>(&bytes)
+                                    && let Some(build) = release["build"].as_u64()
+                                    && let Some(platform) =
+                                        release["platform"].as_str().filter(|s| {
+                                            s.len() <= 64
+                                                && s.bytes().all(|b| {
+                                                    b.is_ascii_alphanumeric()
+                                                        || matches!(b, b'-' | b'_')
+                                                })
+                                        })
+                                {
+                                    row.name = Some(format!("Rintawa ({platform})"));
+                                    row.version = Some(build.to_string());
+                                } else {
+                                    row.error = Some("invalid Core release metadata".into());
                                 }
                             }
                             Ok(bytes) if content == "rintawa.world-template@1" => {
@@ -2189,11 +2220,27 @@ impl HostRuntime {
     /// every artifact is registered, the remaining instances use the ordinary
     /// deterministic full-topology activation plan.
     pub fn start(home: &HostHome) -> HostResult<Self> {
+        Self::start_with_services(home, None, None)
+    }
+
+    /// Starts the same baseline with optional native launch controls.
+    pub fn start_with_services(
+        home: &HostHome,
+        launcher: Option<Arc<dyn rintawa_extension_engine::LauncherAccess>>,
+        actions: Option<Arc<dyn rintawa_extension_engine::NativeActionAccess>>,
+    ) -> HostResult<Self> {
         let runtime_lease = home.try_lock_home_runtime()?;
         home.recover_world_staging()?;
-        let profile_lock = home.lock_composition_scope(&RuntimeScopeId::new(HOST_SCOPE))?;
+        let profile_lock = if launcher.is_some() {
+            CompositionProfile::try_lock(&home.profile_path)?
+        } else {
+            home.lock_composition_scope(&RuntimeScopeId::new(HOST_SCOPE))?
+        };
         let profile = home.load_profile()?;
         let _admission_leases = lease_enabled_activations(home, &profile)?;
+        if let Some(control) = &launcher {
+            control.before_start()?;
+        }
         drop(profile_lock);
         let user_resources = UserResourceRuntimeControl::default();
         let world_sessions = WorldSessionRuntimeControl::default();
@@ -2206,6 +2253,8 @@ impl HostRuntime {
             world_data.clone(),
         );
         let access = LocalHostAccess {
+            launcher,
+            actions,
             secrets: Some(secrets.clone()),
             ..access
         };
