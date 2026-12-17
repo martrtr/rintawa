@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [main, dev]
   pull_request:
-    branches: [ main, dev ]
+    branches: [main, dev]
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -14,8 +17,72 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      
       - name: Verify workspace
         run: bash scripts/check.sh
+
+  build:
+    if: github.event_name == 'push' && vars.RINTAWA_UPDATE_KEY != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: windows-2022
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+      RINTAWA_BUILD_NUMBER: ${{ github.run_number }}
+      RINTAWA_BUILD_COMMIT: ${{ github.sha }}
+      RINTAWA_BUILD_CHANNEL: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked --release -p rintawa -p rintawa-launcher --features self-update
+      - run: python scripts/application_feed.py stage ${{ matrix.platform }} target/release staged
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: staged
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  publish:
+    needs: [lint, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: publish-${{ github.ref_name }}
+    environment: application-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: inputs
+          pattern: '*-x86_64'
+      - name: Sign verified builds
+        env:
+          RINTAWA_SIGNING_KEY: ${{ secrets.RINTAWA_SIGNING_KEY }}
+          RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+        run: |
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RINTAWA_SIGNING_KEY" > "$key"
+          unset RINTAWA_SIGNING_KEY
+          python3 scripts/application_feed.py sign inputs feed "$key"
+      - name: Publish channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-application.sh feed

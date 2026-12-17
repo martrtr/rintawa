@@ -152,6 +152,26 @@ Run each executable with only `--build-info` to inspect its role and policy.
 The second array element is null when updates are unavailable. Both programs
 must report the same policy. Keep the public key unchanged across updates.
 
+On pushes to `dev` and `main`, CI builds Linux and Windows x86_64 executables,
+checks their reported policies on native runners and publishes signed RTWs
+after both builds and workspace checks pass. The shared CI workflow run number
+is the build number across both channels. Preserve that sequence when changing CI.
+Set the repository variable `RINTAWA_UPDATE_KEY` and the PEM secret
+`RINTAWA_SIGNING_KEY` in the branch-restricted `application-signing` environment.
+Keep a separate secure backup of the signing key.
+
+Use `https://github.com/martrtr/rintawa/releases/download/updates-<channel>/<platform>.json`
+for the current build, e.g. `updates-dev/windows-x86_64.json`. The release tag is
+fixed. Use the index identity for the commit and fetch `<sha256>.rtw` from the
+same release, omitting the digest prefix. The index is advisory. Check the
+archive digest, signature, identity and both executable hashes before installation.
+Refresh the index if a cached archive has expired.
+
+For a static HTTPS mirror, run `python3 scripts/application_feed.py build --repo .
+--binaries target/release --key /private/signing.pem --output feed` on the native
+platform with trusted binaries, a full checkout, Python 3.11+ and OpenSSL.
+Publish `archives/` before `<channel>/<platform>.json` with HTTP Range support.
+
 Bind the reserved handler with
 `rintawa native grant INSTANCE COMPONENT rintawa.application.replace`.
 Pass a JSON string containing the digest of a stored `rintawa.application@1` RTW.
