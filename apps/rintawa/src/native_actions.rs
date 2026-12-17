@@ -1,5 +1,6 @@
 //! Native administrator bindings. Guest payloads never become commands or paths.
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -40,6 +41,9 @@ pub struct Binding {
     program: Executor,
 }
 impl Binding {
+    fn fingerprint(&self) -> Result<String> {
+        Ok(ArtifactDigest::sha256(&serde_json::to_vec(self)?).to_string())
+    }
     fn matches(&self, instance: &str, component: &str, name: &str) -> bool {
         self.instance == instance && self.component == component && self.action == name
     }
@@ -217,18 +221,20 @@ impl Actions {
                     && g.digest.to_string() == owner.artifact
             })
             .ok_or(Error::Rejected)?;
+        if self.enabled(&grant) {
+            Ok(grant.program)
+        } else {
+            Err(Error::Rejected)
+        }
+    }
+    fn enabled(&self, grant: &Binding) -> bool {
         match &grant.program {
-            Executor::Supervisor
-                if name == REPLACE_APPLICATION && self.updates.load(Ordering::Acquire) =>
-            {
-                Ok(grant.program)
+            Executor::Supervisor => {
+                grant.action == REPLACE_APPLICATION && self.updates.load(Ordering::Acquire)
             }
-            Executor::Program(path)
-                if name != REPLACE_APPLICATION && path.is_absolute() && path.is_file() =>
-            {
-                Ok(grant.program)
+            Executor::Program(path) => {
+                grant.action != REPLACE_APPLICATION && path.is_absolute() && path.is_file()
             }
-            _ => Err(Error::Rejected),
         }
     }
     fn valid(&self, j: &Job) -> bool {
@@ -334,6 +340,60 @@ impl Actions {
     }
 }
 impl NativeActionAccess for Actions {
+    fn bindings(&self, owner: &LivePolicyTarget) -> HostAccessResult<BTreeMap<String, String>> {
+        if owner.scope_id != "host" {
+            return Err(Error::Rejected);
+        }
+        let trust = Trust::load(&self.home).map_err(|_| Error::Unavailable)?;
+        trust
+            .grants
+            .iter()
+            .filter(|g| {
+                g.instance == owner.instance_id
+                    && g.component == owner.component_id
+                    && g.digest.to_string() == owner.artifact
+                    && self.enabled(g)
+            })
+            .map(|g| {
+                Ok((
+                    g.action.clone(),
+                    g.fingerprint().map_err(|_| Error::Unavailable)?,
+                ))
+            })
+            .collect()
+    }
+
+    fn transfer(
+        &self,
+        owner: &LivePolicyTarget,
+        previous: &str,
+        bindings: &BTreeMap<String, String>,
+    ) -> HostAccessResult<()> {
+        if owner.scope_id != "host" || previous == owner.artifact || bindings.is_empty() {
+            return Err(Error::Rejected);
+        }
+        let digest = ArtifactDigest::parse(&owner.artifact).map_err(|_| Error::InvalidDigest)?;
+        // Read, compare and persist under the same lock as CLI revoke/grant.
+        Trust::change(&self.home, |trust| {
+            for (name, fingerprint) in bindings {
+                let binding = trust
+                    .grants
+                    .iter_mut()
+                    .find(|g| g.matches(&owner.instance_id, &owner.component_id, name))
+                    .context("native action revoked")?;
+                ensure!(
+                    binding.digest.to_string() == previous
+                        && self.enabled(binding)
+                        && binding.fingerprint()? == *fingerprint,
+                    "native action changed"
+                );
+                binding.digest = digest.clone();
+            }
+            Ok(())
+        })
+        .map_err(|_| Error::Rejected)
+    }
+
     fn available(&self, owner: &LivePolicyTarget, name: &str) -> bool {
         self.authorized(owner, name).is_ok()
     }
@@ -438,8 +498,86 @@ fn execute(program: &Path, payload: serde_json::Value, stop: &dyn Fn() -> bool) 
 mod tests {
     use super::*;
 
+    // A concurrently forked handler can hold a duplicate of launcher.lock
+    // until exec, making a second try_lock fail even with separate Homes.
+    static PROCESS_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn transfer_is_bound_to_build_owner_and_unchanged_executor() -> Result<()> {
+        let _guard = PROCESS_TEST.lock().unwrap();
+        let root = tempfile::tempdir()?;
+        let actions = Actions::new(root.path(), mpsc::sync_channel(1).0);
+        actions.updates.store(true, Ordering::Release);
+        let old = LivePolicyTarget {
+            instance_id: "example".into(),
+            component_id: "backend".into(),
+            scope_id: "host".into(),
+            activation: "1".into(),
+            artifact: ArtifactDigest::sha256(b"old").to_string(),
+        };
+        let new = LivePolicyTarget {
+            artifact: ArtifactDigest::sha256(b"new").to_string(),
+            activation: "2".into(),
+            ..old.clone()
+        };
+        Trust::change(root.path(), |s| {
+            s.grants.push(Binding {
+                instance: old.instance_id.clone(),
+                component: old.component_id.clone(),
+                digest: old.artifact.parse()?,
+                action: REPLACE_APPLICATION.into(),
+                program: Executor::Supervisor,
+            });
+            Ok(())
+        })?;
+        let grants = actions.bindings(&old).unwrap();
+        let transfer = |owner: &LivePolicyTarget, bindings: &BTreeMap<String, String>| {
+            actions.transfer(owner, &old.artifact, bindings)
+        };
+        for foreign in [
+            LivePolicyTarget {
+                scope_id: "world:test".into(),
+                ..new.clone()
+            },
+            LivePolicyTarget {
+                instance_id: "other".into(),
+                ..new.clone()
+            },
+            LivePolicyTarget {
+                component_id: "other".into(),
+                ..new.clone()
+            },
+        ] {
+            assert!(transfer(&foreign, &grants).is_err());
+        }
+        actions.updates.store(false, Ordering::Release);
+        assert!(actions.bindings(&old).unwrap().is_empty());
+        assert!(transfer(&new, &grants).is_err());
+        actions.updates.store(true, Ordering::Release);
+        let mut extra = grants.clone();
+        extra.insert("unapproved".into(), "bad".into());
+        assert!(transfer(&new, &extra).is_err());
+        assert!(actions.available(&old, REPLACE_APPLICATION));
+        assert!(!actions.available(&new, REPLACE_APPLICATION));
+        Trust::change(root.path(), |s| {
+            s.grants[0].program = Executor::Program("/usr/bin/cat".into());
+            Ok(())
+        })?;
+        assert!(transfer(&new, &grants).is_err());
+        Trust::change(root.path(), |s| {
+            s.grants[0].program = Executor::Supervisor;
+            Ok(())
+        })?;
+        transfer(&new, &grants).unwrap();
+        assert!(actions.available(&new, REPLACE_APPLICATION));
+        assert!(!actions.available(&old, REPLACE_APPLICATION));
+        assert!(transfer(&new, &grants).is_err());
+        Ok(())
+    }
+
     #[test]
     fn trusted_handler_only_serves_the_granted_build_and_activation() -> Result<()> {
+        let _guard = PROCESS_TEST.lock().unwrap();
         let root = tempfile::tempdir()?;
         let actions = Actions::new(root.path(), mpsc::sync_channel(1).0);
         let owner = LivePolicyTarget {

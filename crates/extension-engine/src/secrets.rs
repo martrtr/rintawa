@@ -39,6 +39,17 @@ pub trait SecretVault: Send + Sync {
         Ok(None)
     }
 
+    /// Atomically read or initialize a private component slot. The opaque
+    /// namespace is assigned by the engine and cannot be addressed as a path.
+    fn component_secret(
+        &self,
+        _namespace: &str,
+        _slot: &str,
+        _initial: &[u8; 32],
+    ) -> Result<[u8; 32], SecretAccessError> {
+        Err(SecretAccessError::Unavailable)
+    }
+
     /// Deletes one secret, returning whether it existed.
     fn delete(&self, path: &SecretPath) -> Result<bool, SecretAccessError>;
 }
@@ -127,6 +138,22 @@ impl SecretManager {
             read_grants: Arc::new(RwLock::new(HashMap::new())),
             policy_revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(crate) fn component_secret(
+        &self,
+        scope: &str,
+        owner: &ComponentRef,
+        slot: &str,
+        initial: &[u8; 32],
+    ) -> Result<[u8; 32], SecretAccessError> {
+        let namespace = serde_json::to_string(&(
+            scope,
+            owner.instance_id.as_str(),
+            owner.component_id.as_str(),
+        ))
+        .map_err(|_| SecretAccessError::Unavailable)?;
+        self.vault.component_secret(&namespace, slot, initial)
     }
 
     /// Stores a secret through the host's credential vault.

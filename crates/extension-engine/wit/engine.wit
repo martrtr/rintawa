@@ -18,6 +18,8 @@ interface host {
     variant clock-error { access-not-active, unavailable }
     /// Process-relative monotonic milliseconds; OS sleep may pause this clock.
     monotonic-millis: func() -> result<u64, clock-error>;
+    /// UTC milliseconds since the Unix epoch. May jump when the system clock changes.
+    unix-millis: func() -> result<u64, clock-error>;
 
 }
 
@@ -352,6 +354,84 @@ interface http-request {
     /// Cancels and closes the exact request owned by this component.
     close: func(handle: u64) -> result<_, error>;
 }
+
+/// Bidirectional RFC 6455 messages. All imports are nonblocking.
+interface websocket {
+    use http-request.{header, response-head};
+
+    record client {
+        url: string,
+        headers: list<header>,
+        protocols: list<string>,
+    }
+
+    record server {
+        /// Complete HTTP upgrade request already read from the accepted stream.
+        request: list<u8>,
+        protocol: option<string>,
+        headers: list<header>,
+    }
+
+    record options {
+        handshake-timeout-ms: u32,
+        max-message-bytes: u32,
+    }
+
+    record close-frame {
+        code: u16,
+        reason: string,
+    }
+
+    variant message {
+        text(string),
+        binary(list<u8>),
+        ping(list<u8>),
+        pong(list<u8>),
+        close(option<close-frame>),
+    }
+
+    variant event {
+        pending,
+        opened(response-head),
+        rejected(response-head),
+        received(message),
+        ended,
+    }
+
+    variant error {
+        access-not-active,
+        permission-denied,
+        unknown-handle,
+        invalid-url,
+        forbidden-destination,
+        invalid-header,
+        invalid-message,
+        invalid-state,
+        message-too-large,
+        limit-exceeded,
+        would-block,
+        timeout,
+        tls,
+        protocol,
+        disconnected,
+        unavailable,
+    }
+
+    /// Requires websocket-connect, plus loopback-connect for local endpoints
+    /// or websocket-insecure for public cleartext connections.
+    connect: func(request: client, limits: options) -> result<u64, error>;
+    /// Takes ownership of an accepted loopback stream on success. The caller
+    /// checks the HTTP route, credentials and Origin before choosing to upgrade.
+    upgrade: func(socket: u64, response: server, limits: options) -> result<u64, error>;
+    /// One event at a time. The host automatically handles control replies.
+    poll: func(handle: u64) -> result<event, error>;
+    /// Accepted means queued. Retry only would-block. Send a close message
+    /// for a graceful handshake, then poll to ended.
+    send: func(handle: u64, data: message) -> result<_, error>;
+    /// Releases the handle and immediately cancels any remaining work.
+    close: func(handle: u64) -> result<_, error>;
+}
+
 
 /// Bounded outbound HTTPS reads available only with an explicit host grant.
 interface http-fetch {
@@ -959,7 +1039,7 @@ interface execution-targets {
     register-target: func(target: string) -> result<_, registration-error>;
 }
 
-/// Read-only secrets capability available only while guest code is executing.
+/// Owner-scoped secrets available only while guest code is executing.
 interface secrets {
     /// A secret-read failure that does not disclose values or host internals.
     variant error {
@@ -976,6 +1056,10 @@ interface secrets {
     /// guest cannot supply another owner. This interface intentionally has no
     /// list, store, or delete operation.
     read: func(path: string) -> result<string, error>;
+
+    /// With component-secret, read or atomically create a private 32-byte
+    /// random value bound to this Home, scope, instance, component and slot.
+    get-or-create: func(slot: string) -> result<list<u8>, error>;
 }
 
 
@@ -1134,6 +1218,7 @@ world plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1190,6 +1275,7 @@ world task-runtime-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1219,6 +1305,7 @@ world runtime-provider-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1248,6 +1335,7 @@ world runtime-provider-task-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;

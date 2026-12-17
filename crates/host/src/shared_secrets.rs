@@ -195,6 +195,11 @@ impl ManagedSecrets {
             CREATE TABLE IF NOT EXISTS shared_selections (
                 namespace TEXT PRIMARY KEY NOT NULL, entry_id TEXT NOT NULL REFERENCES managed(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS component_secrets (
+                namespace TEXT NOT NULL, slot TEXT NOT NULL,
+                value BLOB NOT NULL CHECK(length(value)=32),
+                PRIMARY KEY(namespace, slot)
+            );
             CREATE TABLE IF NOT EXISTS direct (
                 path TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL
             );
@@ -522,6 +527,47 @@ impl ManagedSecrets {
 }
 
 impl SecretVault for ManagedSecrets {
+    fn component_secret(
+        &self,
+        namespace: &str,
+        slot: &str,
+        initial: &[u8; 32],
+    ) -> std::result::Result<[u8; 32], SecretAccessError> {
+        let get = || -> Result<[u8; 32]> {
+            let mut db_conn = self.connection()?;
+            let tx = db_conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db)?;
+            let read = || {
+                tx.query_row(
+                    "SELECT value FROM component_secrets WHERE namespace=?1 AND slot=?2",
+                    params![namespace, slot],
+                    |row| row.get::<_, [u8; 32]>(0),
+                )
+                .optional()
+                .map_err(db)
+            };
+            if let Some(existing) = read()? {
+                return Ok(existing);
+            }
+            let inserted = tx
+                .execute(
+                    "INSERT INTO component_secrets(namespace,slot,value)
+                SELECT ?1,?2,?3 WHERE (SELECT count(*) FROM component_secrets WHERE namespace=?1)<16
+                AND (SELECT count(*) FROM component_secrets)<4096",
+                    params![namespace, slot, initial],
+                )
+                .map_err(db)?;
+            if inserted != 1 {
+                return Err(SecretStorageError::QuotaExceeded);
+            }
+            tx.commit()
+                .map_err(|_| SecretStorageError::DurabilityUnknown)?;
+            Ok(*initial)
+        };
+        get().map_err(|_| SecretAccessError::Unavailable)
+    }
+
     fn store(
         &self,
         path: &SecretPath,

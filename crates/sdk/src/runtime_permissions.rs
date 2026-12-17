@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 pub enum RuntimePermission {
     /// Allows requesting a trusted secret picker; grants no secret administration.
     SecretPrompt,
+    /// Read or generate private random secrets scoped to this component.
+    ComponentSecret,
     /// Allows write-only management of a sibling slot’s own credential collection.
     CredentialManage,
     /// Allows baseline administration of shared secret metadata, input and bindings.
@@ -33,6 +35,10 @@ pub enum RuntimePermission {
     HttpFetch,
     /// Allows bounded asynchronous outbound HTTPS requests with explicit host grants.
     HttpRequest,
+    /// Open outbound WebSockets. Local endpoints also require loopback-connect.
+    WebsocketConnect,
+    /// Allow cleartext public WebSockets in addition to websocket-connect.
+    WebsocketInsecure,
     /// Allows importing validated RTW bytes into the local immutable artifact store.
     ArtifactImport,
     /// Allows importing bounded immutable raw assets into the local asset store.
@@ -63,6 +69,7 @@ impl fmt::Display for RuntimePermission {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SecretManage => formatter.write_str("secret-manage"),
+            Self::ComponentSecret => formatter.write_str("component-secret"),
             Self::SecretPrompt => formatter.write_str("secret-prompt"),
             Self::CredentialManage => formatter.write_str("credential-manage"),
             Self::PublishedPreferenceRead => formatter.write_str("published-preference-read"),
@@ -72,6 +79,8 @@ impl fmt::Display for RuntimePermission {
             Self::LoopbackListen => formatter.write_str("loopback-listen"),
             Self::LoopbackConnect => formatter.write_str("loopback-connect"),
             Self::HttpFetch => formatter.write_str("http-fetch"),
+            Self::WebsocketConnect => formatter.write_str("websocket-connect"),
+            Self::WebsocketInsecure => formatter.write_str("websocket-insecure"),
             Self::HttpRequest => formatter.write_str("http-request"),
             Self::ArtifactImport => formatter.write_str("artifact-import"),
             Self::AssetImport => formatter.write_str("asset-import"),
@@ -107,6 +116,7 @@ impl FromStr for RuntimePermission {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "secret-manage" => Ok(Self::SecretManage),
+            "component-secret" => Ok(Self::ComponentSecret),
             "secret-prompt" => Ok(Self::SecretPrompt),
             "credential-manage" => Ok(Self::CredentialManage),
             "published-preference-read" => Ok(Self::PublishedPreferenceRead),
@@ -116,6 +126,8 @@ impl FromStr for RuntimePermission {
             "loopback-listen" => Ok(Self::LoopbackListen),
             "loopback-connect" => Ok(Self::LoopbackConnect),
             "http-fetch" => Ok(Self::HttpFetch),
+            "websocket-connect" => Ok(Self::WebsocketConnect),
+            "websocket-insecure" => Ok(Self::WebsocketInsecure),
             "http-request" => Ok(Self::HttpRequest),
             "artifact-import" => Ok(Self::ArtifactImport),
             "asset-import" => Ok(Self::AssetImport),

@@ -543,7 +543,7 @@ fn validate_request(
     })
 }
 
-fn is_forbidden_header(name: &HeaderName) -> bool {
+pub(super) fn is_forbidden_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "host"
@@ -760,7 +760,7 @@ fn map_transport_error(error: reqwest::Error) -> HttpRequestError {
 }
 
 #[cfg(test)]
-fn test_execute_as(state: &mut WasmHostState, principal: ComponentRef) {
+pub(super) fn test_execute_as(state: &mut WasmHostState, principal: ComponentRef) {
     let contexts = &state.transport.contexts;
     if contexts.context(&principal, true).is_err() {
         contexts

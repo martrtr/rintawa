@@ -154,6 +154,18 @@ pub type HostAccessResult<T> = Result<T, HostAccessError>;
 
 /// Administrator-bound operations available independently of a supervisor.
 pub trait NativeActionAccess: Send + Sync {
+    /// Current action names and opaque binding fingerprints, without executable paths.
+    fn bindings(
+        &self,
+        owner: &crate::LivePolicyTarget,
+    ) -> HostAccessResult<std::collections::BTreeMap<String, String>>;
+    /// Rebind the reviewed actions to a verified replacement of the same component.
+    fn transfer(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        previous: &str,
+        bindings: &std::collections::BTreeMap<String, String>,
+    ) -> HostAccessResult<()>;
     /// Check the exact Host component and build.
     fn available(&self, owner: &crate::LivePolicyTarget, name: &str) -> bool;
     /// Start bounded work tied to the calling activation's permission.
@@ -614,7 +626,8 @@ pub trait RuntimePolicyAccess: Send + Sync {
     /// Persist and publish one strict, bounded JSON decision for that target.
     /// The optional `reuseAcrossScopes` boolean explicitly selects reusable
     /// artifact/component runtime and loopback-origin consent instead of local policy.
-    fn apply_live_change(&self, _change: &str) -> HostAccessResult<()> {
+    /// Only an authenticated Host shell may confirm a native binding transfer.
+    fn apply_live_change(&self, _change: &str, _host_shell: bool) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
     }
 

@@ -1656,7 +1656,14 @@ impl RuntimePolicyHost for WasmHostState {
         }
         self.host_access
             .runtime_policy
-            .apply_live_change(&change)
+            .apply_live_change(
+                &change,
+                self.active_execution_context().is_ok_and(|context| {
+                    self.transport
+                        .contexts
+                        .is_launch_owner(context, &self.secrets, false)
+                }),
+            )
             .map_err(map_runtime_policy_access_error)
     }
 

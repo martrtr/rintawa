@@ -379,3 +379,28 @@ fn shared_consumers_follow_publisher_and_world_lifetime() -> anyhow::Result<()> 
     assert!(vault.load_bound(&entry_path(entry.id))?.is_some());
     Ok(())
 }
+
+#[test]
+fn component_secrets_are_atomic_private_and_stable() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = HostHome::open(temp.path())?;
+    let vault = local(&home);
+    let a = vault.clone();
+    let first = std::thread::spawn(move || a.component_secret("alpha", "key", &[1; 32]));
+    let value = vault.component_secret("alpha", "key", &[2; 32])?;
+    assert!(value == first.join().unwrap()?);
+    assert!(value == local(&home).component_secret("alpha", "key", &[3; 32])?);
+    assert!(value != vault.component_secret("beta", "key", &[3; 32])?);
+    assert!(vault.list()?.is_empty());
+    assert!(vault.load(&SecretPath::parse("alpha.key")?)?.is_none());
+    for id in 1..16 {
+        vault.component_secret("alpha", &id.to_string(), &[4; 32])?;
+    }
+    assert!(
+        vault
+            .component_secret("alpha", "overflow", &[5; 32])
+            .is_err()
+    );
+    assert!(value == vault.component_secret("alpha", "key", &[6; 32])?);
+    Ok(())
+}

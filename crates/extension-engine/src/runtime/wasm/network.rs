@@ -39,6 +39,37 @@ pub(super) struct OwnedNetworkHandle {
 }
 
 impl WasmHostState {
+    /// Transfer only an accepted stream, retaining its original admission token.
+    pub(super) fn take_accepted_stream(
+        &mut self,
+        handle: u64,
+        owner: &ComponentRef,
+        activation: u64,
+    ) -> Option<(
+        TcpStream,
+        Arc<crate::runtime_permissions::RuntimeCancellation>,
+    )> {
+        let entry = self.network_handles.get(&handle)?;
+        if &entry.owner != owner
+            || entry.activation != activation
+            || entry.permission != RuntimePermission::LoopbackListen
+            || entry.policy.is_cancelled()
+        {
+            return None;
+        }
+        let stream = {
+            let mut kind = entry.kind.lock().ok()?;
+            if !matches!(kind.as_ref(), Some(NetworkHandleKind::Stream(_))) {
+                return None;
+            }
+            let NetworkHandleKind::Stream(stream) = kind.take()? else {
+                return None;
+            };
+            stream
+        };
+        Some((stream, self.network_handles.remove(&handle)?.policy))
+    }
+
     fn allocate_network_handle(
         &mut self,
         owner: ComponentRef,

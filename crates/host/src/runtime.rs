@@ -1555,6 +1555,12 @@ impl RuntimePolicyAccess for LocalHostAccess {
         }
         let mut value =
             serde_json::to_value(&snapshot).map_err(|_| HostAccessError::Unavailable)?;
+        if scope == "host"
+            && snapshot.granted.contains(&RuntimePermission::NativeAction)
+            && let Some(actions) = &self.actions
+        {
+            value["nativeActions"] = serde_json::json!(actions.bindings(&snapshot.target)?);
+        }
         value["persisted"] = serde_json::json!({
             "granted":profile.runtime_permissions.iter().filter(|g|g.scope_id==scope_id && g.instance_id.as_str()==instance && g.component_id.as_str()==component).map(|g|g.permission.to_string()).collect::<Vec<_>>(),
             "httpOrigins":profile.http_loopback_origins.iter().filter(|g|g.scope_id==scope_id && g.instance_id.as_str()==instance && g.component_id.as_str()==component).map(|g|g.origin.clone()).collect::<Vec<_>>(),
@@ -1576,7 +1582,7 @@ impl RuntimePolicyAccess for LocalHostAccess {
         });
         serde_json::to_string(&value).map_err(|_| HostAccessError::Unavailable)
     }
-    fn apply_live_change(&self, raw: &str) -> HostAccessResult<()> {
+    fn apply_live_change(&self, raw: &str, host_shell: bool) -> HostAccessResult<()> {
         if raw.len() > 64 * 1024 {
             return Err(HostAccessError::Rejected);
         }
@@ -1587,6 +1593,53 @@ impl RuntimePolicyAccess for LocalHostAccess {
             delta: LivePolicyDelta,
             #[serde(default)]
             reuse_across_scopes: bool,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Transfer {
+            target: rintawa_extension_engine::LivePolicyTarget,
+            previous_artifact: String,
+            native_actions: BTreeMap<String, String>,
+        }
+        if host_shell && let Ok(transfer) = serde_json::from_str::<Transfer>(raw) {
+            let target = &transfer.target;
+            if target.scope_id != "host" {
+                return Err(HostAccessError::Rejected);
+            }
+            let actions = self.actions.as_ref().ok_or(HostAccessError::Unavailable)?;
+            let home = self.home()?;
+            let scope = RuntimeScopeId::new("host");
+            let _lock = home
+                .lock_composition_scope(&scope)
+                .map_err(map_host_access_error)?;
+            let profile = home
+                .load_composition_for_scope_locked(&scope)
+                .map_err(map_host_access_error)?;
+            let control = self.policy_control()?;
+            let snapshot = control.snapshot("host", &target.instance_id, &target.component_id)?;
+            if snapshot.target != *target
+                || !snapshot.granted.contains(&RuntimePermission::NativeAction)
+                || !profile.activations.iter().any(|a| {
+                    a.enabled
+                        && a.instance_id.as_str() == target.instance_id
+                        && a.artifact.to_string() == target.artifact
+                })
+            {
+                return Err(HostAccessError::Rejected);
+            }
+            return control.apply(
+                &LivePolicyChange {
+                    target: target.clone(),
+                    delta: LivePolicyDelta::default(),
+                },
+                || {
+                    actions.transfer(
+                        target,
+                        &transfer.previous_artifact,
+                        &transfer.native_actions,
+                    )
+                },
+            );
         }
         let request: Request = serde_json::from_str(raw).map_err(|_| HostAccessError::Rejected)?;
         let change = LivePolicyChange {
@@ -3718,8 +3771,19 @@ runtime = ["http-request", "background-task"]
         let target = host
             .secret_consumer_target(&first_scope, &first_owner)
             .unwrap();
+        let transfer = serde_json::json!({
+            "target":target, "previousArtifact":"old", "nativeActions":{"example":"fingerprint"}
+        });
+        for host_shell in [false, true] {
+            assert!(matches!(
+                access.apply_live_change(&transfer.to_string(), host_shell),
+                Err(HostAccessError::Rejected)
+            ));
+        }
         let request = serde_json::json!({"target":target,"delta":{"grantRuntime":["http-request"],"allowHttpOrigins":["http://localhost:12345"]},"reuseAcrossScopes":true});
-        access.apply_live_change(&request.to_string()).unwrap();
+        access
+            .apply_live_change(&request.to_string(), false)
+            .unwrap();
         let inspect = |a: &LocalHostAccess,
                        scope: &RuntimeScopeId,
                        owner: &ComponentRef|
@@ -3831,7 +3895,7 @@ runtime = ["http-request", "background-task"]
         let target = restarted
             .secret_consumer_target(&first_scope, &first_owner)
             .unwrap();
-        access.apply_live_change(&serde_json::json!({"target":target,"delta":{"revokeRuntime":["http-request"]},"reuseAcrossScopes":true}).to_string()).unwrap();
+        access.apply_live_change(&serde_json::json!({"target":target,"delta":{"revokeRuntime":["http-request"]},"reuseAcrossScopes":true}).to_string(),false).unwrap();
         assert_eq!(
             inspect(&access, &first_scope, &first_owner)["granted"],
             serde_json::json!([])

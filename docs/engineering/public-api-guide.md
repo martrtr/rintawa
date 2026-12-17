@@ -268,6 +268,55 @@ is not an RTW provenance verifier. Host/Engine must establish same verified arti
 and declaring component before granting shared schema access. Native callers are trusted to supply the validated decision. Shared schemas
 create one data trust domain rather than per-copy row isolation.
 
+## WebSockets
+
+Use the nonblocking `websocket` imports from a component task. For an outbound
+connection, declare and obtain `websocket-connect`. Public `wss://` uses trusted
+TLS roots. Public `ws://` also requires `websocket-insecure`, since anyone on
+the transport path could see or alter messages. Local endpoints require
+`loopback-connect` in addition to `websocket-connect`. Private networks,
+mixed public/private DNS results and redirects are rejected.
+
+1. Call `connect` with the URL, optional handshake headers and subprotocols.
+   The host manages framing, upgrade headers and certificate checks. Do not
+   include a password or fragment in the URL.
+2. Poll until `opened`, checking the response and negotiated subprotocol.
+   A rejected HTTP upgrade reports the response head. A pending event means
+   yield until the next task tick.
+3. Send and receive complete text or binary messages. Retry only a
+   `would-block` send. Success means queued locally. Ping and pong events are
+   visible and the host replies to ping and close automatically.
+4. Send a close message to finish gracefully, poll until the end, and release
+   the handle with `close`. Calling `close` early aborts outstanding work.
+
+For a local server use `network.accept` with `loopback-listen`. Read the
+complete HTTP request head and validate the route, Host, Origin and application
+credentials. Reject unwanted requests over TCP. Pass the accepted stream,
+exact header bytes and selected response headers and protocol to `upgrade`.
+Success transfers ownership to the returned WebSocket handle.
+
+The handshake deadline is 1–120000 ms. The message limit is 1 byte to 4 MiB.
+Control payloads fit 125 bytes, including the two-byte close code if supplied.
+Queues, workers and aggregate buffer capacity are bounded. Handles belong to
+one component activation. Revocation, teardown and execution failure cancel
+operations even if the guest stops polling.
+
+## Time and private component keys
+
+Use `host.unix-millis()` for signed timestamps. Use `host.monotonic-millis()`
+for elapsed time because the wall clock can change. Neither is available in
+a deterministic World System snapshot.
+
+With `component-secret`, `secrets.get-or-create(slot)` atomically creates or
+returns 32 random bytes in the Home vault. Use a stable ASCII slot name of
+1–64 letters, digits, dots, underscores or hyphens. The vault allows 16 slots
+per component identity and 4096 per Home. The scope, instance and component
+identify the owner across restarts and upgrades. A replacement with the same
+identity and permission can read existing keys. Revoking the permission
+blocks access and keeps the key. These keys are separate from shared credentials
+and direct secret paths. Keep them out of UI messages, preferences and logs.
+
+
 ## Local package files
 
 Host components with `composition-read` can call `artifact-store.read-rtw-file`
@@ -282,6 +331,17 @@ storage. World-scoped components cannot use this administrative interface.
 Browser extensions request access through `ui.request-permissions`. The trusted
 shell inspects the target with `live-component-policy` and sends the approved
 `target` and `delta` to `apply-live-change`.
+
+For an active Host component with native access, the snapshot also includes
+`nativeActions`, a map of action names to opaque fingerprints of the approved
+bindings. Only the selected Host shell with `runtime-policy-write` may carry
+these forward. Show the exact current and replacement builds, and get consent
+for the named actions. After the replacement is active, inspect it again and
+send `{target, previousArtifact, nativeActions}` to `apply-live-change` as a
+separate decision. Use the new exact target and the old approved fingerprints.
+Revoked or changed bindings, other instances, other components and stale
+activations are rejected. This cannot register an executor or approve a native
+launcher entry. Submit new requested runtime rights separately as a delta.
 
 Approval applies to the current instance by default. With explicit consent,
 `reuseAcrossScopes: true` shares runtime permissions and exact loopback origins

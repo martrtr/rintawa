@@ -58,6 +58,7 @@ mod network;
 mod package_transfer;
 mod secret_administration;
 mod target_provider;
+mod websocket;
 mod world_reads;
 
 pub use crate::runtime::wasm::budget::WasmExecutionBudget;
@@ -261,6 +262,8 @@ pub struct WasmHostState {
     next_network_handle: u64,
     network_handles: HashMap<u64, OwnedNetworkHandle>,
     http_requests: HashMap<u64, OwnedHttpRequest>,
+    websockets: HashMap<u64, websocket::Socket>,
+    next_websocket: u64,
     next_http_request_handle: u64,
     max_background_tasks: usize,
     min_background_task_interval_ms: u32,
@@ -440,6 +443,8 @@ impl WasmHostState {
             next_network_handle: 0,
             network_handles: HashMap::new(),
             http_requests: HashMap::new(),
+            websockets: HashMap::new(),
+            next_websocket: 1,
             next_http_request_handle: 0,
             max_background_tasks: budget.max_background_tasks,
             min_background_task_interval_ms: budget.min_background_task_interval_ms,
@@ -961,6 +966,7 @@ impl WasmHostState {
         self.world_data_tickets
             .retain(|_, ticket| ticket.context.principal.component() != *owner);
         self.active_tasks.retain(|_, task| &task.owner != owner);
+        self.websockets.retain(|_, socket| &socket.owner != owner);
         self.network_handles
             .retain(|_, resource| &resource.owner != owner);
         self.http_requests
@@ -1217,8 +1223,8 @@ fn map_target_artifact_error(error: rintawa_artifacts::RtwError) -> TargetArtifa
     }
 }
 
-impl HostOperations for WasmHostState {
-    fn monotonic_millis(&mut self) -> Result<u64, ClockError> {
+impl WasmHostState {
+    fn check_clock_access(&self) -> Result<(), ClockError> {
         let context = self
             .execution_context
             .as_ref()
@@ -1234,6 +1240,21 @@ impl HostOperations for WasmHostState {
                 TransportError::Unavailable => ClockError::Unavailable,
                 _ => ClockError::AccessNotActive,
             })?;
+        Ok(())
+    }
+}
+impl HostOperations for WasmHostState {
+    fn unix_millis(&mut self) -> Result<u64, ClockError> {
+        self.check_clock_access()?;
+        clock_millis_from_duration(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| ClockError::Unavailable)?,
+        )
+    }
+
+    fn monotonic_millis(&mut self) -> Result<u64, ClockError> {
+        self.check_clock_access()?;
         static EPOCH: OnceLock<Instant> = OnceLock::new();
         clock_millis_from_duration(EPOCH.get_or_init(Instant::now).elapsed())
     }
@@ -1467,6 +1488,46 @@ impl RuntimeTasksHost for WasmHostState {
 }
 
 impl SecretsHost for WasmHostState {
+    fn get_or_create(&mut self, slot: String) -> Result<Vec<u8>, SecretError> {
+        if !self.secret_access_active || self.world_system_snapshot.is_some() {
+            return Err(SecretError::AccessNotActive);
+        }
+        if !(1..=64).contains(&slot.len())
+            || !slot
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        {
+            return Err(SecretError::InvalidPath);
+        }
+        let ctx = self
+            .active_execution_context()
+            .map_err(|_| SecretError::AccessNotActive)?
+            .clone();
+        let owner = ctx.principal.component();
+        if self.current_execution_owner() != Some(&owner) {
+            return Err(SecretError::AccessNotActive);
+        }
+        let initial: [u8; 32] = self
+            .random_bytes_with(32, |bytes| getrandom::fill(bytes).map_err(|_| ()))
+            .map_err(|_| SecretError::Unavailable)?
+            .try_into()
+            .map_err(|_| SecretError::Unavailable)?;
+        self.runtime_permissions
+            .while_granted(&owner, RuntimePermission::ComponentSecret, || {
+                let secret = self
+                    .secrets
+                    .component_secret(ctx.scope.as_str(), &owner, &slot, &initial)
+                    .map_err(|_| SecretError::Unavailable)?;
+                self.transport
+                    .contexts
+                    .validate(&ctx)
+                    .map_err(|_| SecretError::AccessNotActive)?;
+                Ok(secret.to_vec())
+            })
+            .map_err(|_| SecretError::Unavailable)?
+            .ok_or(SecretError::AccessDenied)?
+    }
+
     fn read(&mut self, path: String) -> Result<String, SecretError> {
         self.read_secret(path)
     }
