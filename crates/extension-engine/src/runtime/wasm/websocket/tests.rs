@@ -1,5 +1,5 @@
 //! Contract tests over real loopback connections.
-use super::super::{NetworkHost, WitHttpHeader, http_request::test_execute_as};
+use super::super::{NetworkError, NetworkHost, WitHttpHeader, http_request::test_execute_as};
 use super::*;
 use rintawa_sdk::types::{ComponentId, ExtensionInstanceId};
 use std::{
@@ -73,7 +73,11 @@ fn pair(s: &mut WasmHostState) -> (u64, u64) {
     NetworkHost::close(s, listener.handle).unwrap();
     let mut input = vec![];
     wait(|| {
-        let read = s.read(stream, 1024).unwrap();
+        let read = match s.read(stream, 1024) {
+            Ok(data) => data,
+            Err(NetworkError::WouldBlock) => return None,
+            Err(error) => panic!("handshake read failed: {error:?}"),
+        };
         assert!(!read.eof);
         input.extend(read.data);
         input.ends_with(b"\r\n\r\n").then_some(())
