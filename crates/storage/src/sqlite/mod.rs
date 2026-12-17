@@ -17,7 +17,7 @@ mod portable_tests;
 mod tests;
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
@@ -92,7 +92,7 @@ pub struct SqliteWorldStorage {
     idle_reader: Arc<Mutex<Option<Connection>>>,
     writer: Mutex<Connection>,
     // Declared last: close SQLite/WAL before releasing OS ownership.
-    _ownership: File,
+    _ownership: WriterLock,
 }
 
 impl SqliteWorldStorage {
@@ -157,7 +157,7 @@ impl SqliteWorldStorage {
                 hook();
             }
         });
-        lock_writer(&ownership, &path)?;
+        let ownership = lock_writer(ownership, &path)?;
         // Reject unknown worlds before allowing the writer connection to configure WAL.
         let world_id = Self::inspect_read_only(&path)?.id();
 
@@ -204,7 +204,7 @@ impl SqliteWorldStorage {
         manifest: &WorldManifest,
         ownership: File,
     ) -> StorageResult<Self> {
-        lock_writer(&ownership, path)?;
+        let ownership = lock_writer(ownership, path)?;
         let path = path.canonicalize()?;
         let mut connection = Connection::open(&path)?;
         configure_connection(&connection)?;
@@ -520,12 +520,38 @@ impl SqliteWorldStorage {
     }
 }
 
-fn lock_writer(file: &File, path: &Path) -> StorageResult<()> {
+#[cfg(not(windows))]
+type WriterLock = File;
+#[cfg(windows)]
+type WriterLock = file_guard::FileGuard<Box<File>>;
+
+fn lock_writer(file: File, path: &Path) -> StorageResult<WriterLock> {
+    #[cfg(not(windows))]
     match file.try_lock() {
-        Ok(()) => verify_owned_path(file, path),
-        Err(TryLockError::WouldBlock) => Err(StorageError::WriterBusy(path.to_path_buf())),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(StorageError::WriterBusy(path.to_path_buf()));
+        }
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     }
+
+    // Windows enforces byte locks even on our own SQLite connections. Reserve a
+    // byte beyond SQLite's largest possible file (2^32 - 2 pages of 64 KiB).
+    #[cfg(windows)]
+    let file = {
+        let offset = usize::try_from(1_u64 << 48)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+        match file_guard::try_lock(Box::new(file), file_guard::Lock::Exclusive, offset, 1) {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(StorageError::WriterBusy(path.to_path_buf()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    verify_owned_path(&file, path)?;
+    Ok(file)
 }
 
 // A descriptor opened before delete/recreate can lock the unlinked old inode.
