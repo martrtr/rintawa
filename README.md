@@ -42,6 +42,21 @@ has not been released.
 See the [architecture](docs/architecture.md) and [open issues](https://github.com/martrtr/rintawa/issues)
 for current progress.
 
+## Install on Windows
+
+[Download Rintawa Setup for Windows x64](https://github.com/martrtr/rintawa/releases/download/updates-dev/RintawaSetup.exe).
+The offline installer follows the `dev` channel. It installs Core and the
+launcher for your Windows account in `%LOCALAPPDATA%\Programs\Rintawa` by
+default. Start Rintawa from the Start menu. You can also add a desktop
+shortcut and put `rintawa` and `rintawa-launcher` on your user PATH.
+
+For a new Home, the recommended kit enables the system browser, a private
+local Web UI, credential management, signed online updates through Packages
+and the Text Roleplay template. Clear the recommended extensions checkbox
+for a terminal installation. Setup preserves existing Homes. Removing
+Rintawa through Windows Settings keeps your Worlds, packages and settings
+under `%LOCALAPPDATA%\Rintawa` or the directory set by `RINTAWA_HOME`.
+
 ## Install on Linux
 
 The standalone preview follows `dev` on x86-64 Linux with glibc 2.34 or later.

@@ -86,3 +86,77 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/publish-application.sh feed
+
+  windows-setup:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: build
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: scripts/windows
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: scripts/windows/payload
+      - name: Verify the desktop kit and prepare first-run profiles
+        env:
+          RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+        run: python prepare.py payload
+      - name: Compile per-user setup
+        run: |
+          $compiler = Join-Path $env:RUNNER_TEMP 'inno.exe'
+          $directory = Join-Path $env:RUNNER_TEMP 'Inno'
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe -OutFile $compiler
+          if ((Get-FileHash $compiler).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Unexpected Inno Setup compiler digest'
+          }
+          $install = Start-Process $compiler -Wait -PassThru -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=$directory"
+          if ($install.ExitCode -ne 0) { throw 'Cannot install the Inno Setup compiler' }
+          & "$directory\ISCC.exe" "/DBuild=$env:GITHUB_RUN_NUMBER" setup.iss
+      - name: Test install, Web UI, reinstall and removal
+        env:
+          RINTAWA_TEST_RUNNER: ${{ runner.environment }}
+        run: python smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: scripts/windows/dist/RintawaSetup.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  publish-setup:
+    needs: [publish, windows-setup]
+    runs-on: ubuntu-latest
+    concurrency: windows-installer-dev
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+      - name: Publish the verified installer for this dev build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=updates-dev
+          file=RintawaSetup.exe
+          head=$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
+          gh release download "$tag" -p windows-x86_64.json
+          jq -e --arg sha "$GITHUB_SHA" '.identity.commit == $sha' windows-x86_64.json
+          gh release view "$tag" --json assets --jq '.assets[].name' > assets
+          if grep -Fxq "$file" assets; then gh release download "$tag" -p "$file" -D old; fi
+          if ! gh release upload "$tag" --clobber "$file"; then
+            if [[ -f old/$file ]]; then gh release upload "$tag" "old/$file"; fi
+            exit 1
+          fi
+          curl -fsSL --retry 3 "$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/$file" | cmp "$file" -
