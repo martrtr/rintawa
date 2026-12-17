@@ -7,5 +7,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
 serde.workspace = true
 rintawa-artifacts = { path = "../artifacts" }

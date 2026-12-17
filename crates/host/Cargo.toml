@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Local Rintawa host composition and activation primitives"
 
 [dependencies]
+rintawa-launch = { path = "../launch" }
 rintawa-home = { path = "../home" }
 rusqlite.workspace = true
 serde.workspace = true

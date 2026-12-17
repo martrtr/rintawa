@@ -2,31 +2,12 @@
 use rintawa_artifacts::{ArtifactDigest, ArtifactPath};
 use serde::{Deserialize, Serialize};
 
-pub const REPLACE_CORE: &str = "rintawa.core.replace";
-
-/// Distributors opt both executables into the same trust domain.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub struct Policy {
-    pub key: [u8; 32],
-    pub build: u64,
-}
-pub fn policy(enabled: bool) -> Option<Policy> {
-    if !enabled {
-        return None;
-    }
-    let hex = option_env!("RINTAWA_UPDATE_KEY")?;
-    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut key = [0; 32];
-    for (i, b) in key.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(Policy {
-        key,
-        build: option_env!("RINTAWA_BUILD_NUMBER")?.parse().ok()?,
-    })
-}
+mod installation;
+mod release;
+pub use installation::{Installation, PENDING};
+pub use release::{
+    APPLICATION, Identity, Policy, REPLACE_APPLICATION, Release, policy, report_build,
+};
 
 #[derive(Serialize, Deserialize)]
 pub struct Frontend {
@@ -52,7 +33,7 @@ pub enum Command {
     Launch {
         terminal: bool,
         frontend: Option<Frontend>,
-        policy: Option<Policy>,
+        policy: Option<Box<Policy>>,
     },
     Present(Presentation),
     Prepare {

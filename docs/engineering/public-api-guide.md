@@ -130,33 +130,59 @@ Each document is limited to 16 KiB. The guest supplies no program path,
 arguments or elevation request. Revocation and deactivation cancel outstanding
 work. They cannot undo completed effects or terminate detached descendants.
 
-For an externally managed installation, keep the default build flags.
-For a writable self-managed installation, build both executables with
-`--features self-update`, setting `RINTAWA_UPDATE_KEY` to the 64 hex digits of
-the Ed25519 public key and `RINTAWA_BUILD_NUMBER` to a decimal u64 at compile
-time. Keep the signing key outside the installation. The launcher stays
-installed when Core changes. The running Core and supervisor must share
-the control protocol and signing key. Release builders must ensure the signed
-build number matches the compiled number and test the pair before publishing.
+### Signed application updates
+
+Externally managed installations use the default build flags. For a writable
+self-managed installation, build both binaries from the same checkout with
+`--features self-update` and set these variables at compile time.
+
+* `RINTAWA_UPDATE_KEY` contains the 64 hex digits of the Ed25519 public key.
+  Keep the private key outside the installation.
+* `RINTAWA_BUILD_NUMBER` is a positive decimal u64 increasing across channels.
+* `RINTAWA_BUILD_COMMIT` is the full lowercase 40-digit Git commit ID.
+* `RINTAWA_BUILD_CHANNEL` identifies the source channel, such as `main` or `dev`.
+
+Run each executable with only `--build-info` to inspect its role and policy.
+The second array element is null when updates are unavailable. Both programs
+must report the same policy. Keep the public key unchanged across updates.
 
 Bind the reserved handler with
-`rintawa native grant INSTANCE COMPONENT rintawa.core.replace`.
-Pass a JSON string containing the digest of a stored `rintawa.core@1` RTW.
-Its entry is a JSON document of at most 4096 bytes, for example
-`{"platform":"linux-x86_64","build":2,"executable":"core"}`.
-Include the executable and a raw 64-byte `signature.ed25519` over the UTF-8
-bytes of `rintawa.core@1\nlinux-x86_64\n2\nsha256:<hex>\n` with the actual
-platform, decimal build and lowercase SHA-256 of the executable. Use LF bytes.
+`rintawa native grant INSTANCE COMPONENT rintawa.application.replace`.
+Pass a JSON string containing the digest of a stored `rintawa.application@1` RTW.
+The entry must be `release.json` (up to 4096 bytes). Copy the exact identity
+from the build information and supply the full lowercase SHA-256 digests.
+
+```json
+{
+  "identity": {
+    "version": "0.0.1", "build": 2, "channel": "main",
+    "commit": "0123456789abcdef0123456789abcdef01234567",
+    "platform": "linux-x86_64"
+  },
+  "core": "sha256:<64 hex digits>",
+  "launcher": "sha256:<64 hex digits>"
+}
+```
+
+Include `bin/rintawa` and `bin/rintawa-launcher` (append `.exe` on Windows),
+up to 512 MiB combined. Sign the bytes of `rintawa.application@1` followed
+by one LF and the exact entry bytes. Store the raw 64-byte Ed25519 signature
+in `signature.ed25519`.
 
 Beginning the action authorizes verification and installation. Polling only
-reads the outcome. The supervisor locks the installation, verifies the
-platform, newer build and signature, and retains the staged file. A refusal
-leaves the Host running and returns an error code such as `signature`, `busy`,
-`version` or `platform`. After authorization is rechecked, a successful request
-stops all Worlds and the Host even if the panel closed. After clean shutdown
-the supervisor rechecks the old executable, atomically replaces only the
-sibling Core and relaunches. A failed replacement relaunches the installed
-binary. There is no rollback after a successful replacement.
+reads the outcome. Stop other Homes and standalone CLI sessions first.
+Before shutdown the launcher checks the signature, platform, increasing build
+number, both hashes and both programs' reported roles and policies. Refusals
+leave the Host running and report `busy`, `signature`, `platform`, `version`,
+`identity` or `invalid`. Closing the panel does not cancel an accepted request.
+
+After authorization is rechecked and all Worlds and the Host exit cleanly,
+the launcher checks for changes and publishes a pending update beside the
+executables. It replaces Core first and itself last, then starts the new pair.
+Windows uses a temporary copy of the launcher while replacing the running
+image. If interrupted, start the launcher to finish the pending update.
+The CLI blocks normal startup while the record exists. A damaged record
+requires manual repair. There is no automatic rollback.
 
 ## World command lifecycle
 

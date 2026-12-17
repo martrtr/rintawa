@@ -1,139 +1,438 @@
-//! Prepare exactly once. Keep the installation lock and verified file until shutdown.
+//! The pending directory is the commit record. Before publication nothing
+//! installed changes. After publication both binaries must converge forward.
 use anyhow::{Context, Result, ensure};
-use ring::signature::{ED25519, UnparsedPublicKey};
+use ring::{
+    digest,
+    signature::{ED25519, UnparsedPublicKey},
+};
 use rintawa_artifacts::{ArtifactDigest, ArtifactPath, ArtifactStore, RtwLimits};
-use rintawa_launch::Policy;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use rintawa_launch::{APPLICATION, Installation, PENDING, Policy, Release};
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    platform: String,
-    build: u64,
-    executable: ArtifactPath,
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug)]
+struct Refusal(&'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+pub fn reason(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<Refusal>()
+        .map_or("invalid", |cause| cause.0)
+}
+
+const METADATA: &str = "release.json";
+const SIGNATURE: &str = "signature.ed25519";
+const ROLES: [&str; 2] = ["rintawa", "rintawa-launcher"];
+
+fn filename(role: &str) -> String {
+    format!("{role}{}", env::consts::EXE_SUFFIX)
+}
+
+fn read_release(metadata: &[u8], signature: &[u8], policy: &Policy) -> Result<Release> {
+    let message = [APPLICATION.as_bytes(), b"\n", metadata].concat();
+    UnparsedPublicKey::new(&ED25519, policy.key)
+        .verify(&message, signature)
+        .map_err(|_| anyhow::anyhow!(Refusal("signature")))?;
+    let release: Release = serde_json::from_slice(metadata)?;
+    ensure!(release.identity.valid(), "invalid");
+    ensure!(
+        release.identity.platform == policy.identity.platform,
+        Refusal("platform")
+    );
+    Ok(release)
+}
+
+fn hash(path: &Path) -> Result<ArtifactDigest> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "expected a regular executable"
+    );
+    file_hash(&File::open(path)?)
+}
+
+fn file_hash(mut file: &File) -> Result<ArtifactDigest> {
+    file.rewind()?;
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        context.update(&buffer[..n]);
+    }
+    let mut hex = String::from("sha256:");
+    for byte in context.finish().as_ref() {
+        use std::fmt::Write;
+        write!(&mut hex, "{byte:02x}")?;
+    }
+    Ok(ArtifactDigest::parse(hex)?)
+}
+
+// Run only after verifying the signature and both hashes. An incorrectly
+// assembled release (even if correctly signed) must not strand the user.
+fn probe(path: &Path, role: &str, expected: &Policy) -> Result<()> {
+    let mut child = crate::platform::hidden(path)
+        .arg("--build-info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "build probe failed");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("build probe timed out");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let (program, actual): (String, Policy) = serde_json::from_reader(
+        child
+            .stdout
+            .take()
+            .context("missing build information")?
+            .take(4096),
+    )?;
+    ensure!(program == role && &actual == expected, Refusal("identity"));
+    Ok(())
+}
+
+fn write_record(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let mut file = File::create_new(dir.join(name))?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 pub struct Staged {
     pub build: u64,
-    previous: String,
-    file: NamedTempFile,
-    _lock: File,
+    directory: TempDir,
+    previous: [ArtifactDigest; 2],
+    expected: [ArtifactDigest; 2],
+    signature: Vec<u8>,
+    metadata: Vec<u8>,
+    gate: File,
+}
+
+fn hashes(root: &Path) -> Result<[ArtifactDigest; 2]> {
+    let [core, launcher] = ROLES.map(|role| hash(&root.join(filename(role))));
+    Ok([core?, launcher?])
+}
+
+/// Retain the original files so an external replacement during a session
+/// cannot turn a newer installation into a downgrade.
+pub struct Updater {
+    root: PathBuf,
+    policy: Policy,
+    installation: Installation,
+    running: [File; 2],
+}
+
+impl Updater {
+    pub fn new(root: &Path, policy: Policy, installation: Installation) -> Result<Self> {
+        let [core, launcher] = ROLES.map(|role| File::open(root.join(filename(role))));
+        Ok(Self {
+            root: root.to_owned(),
+            policy,
+            installation,
+            running: [core?, launcher?],
+        })
+    }
+
+    fn check_running(&self) -> Result<[ArtifactDigest; 2]> {
+        let previous = hashes(&self.root)?;
+        for (file, digest) in self.running.iter().zip(&previous) {
+            ensure!(&file_hash(file)? == digest, Refusal("busy"));
+        }
+        Ok(previous)
+    }
+
+    pub fn stage(&self, home: &Path, digest: &ArtifactDigest) -> Result<Staged> {
+        let root = &self.root;
+        let policy = &self.policy;
+        let gate = self.installation.reserve(root).context(Refusal("busy"))?;
+        ensure!(!root.join(PENDING).try_exists()?, Refusal("busy"));
+        let store = ArtifactStore::open(home.join("artifacts"), RtwLimits::default())?;
+        let _lease = store.lease(digest)?;
+        let mut archive = store.open_artifact(digest)?;
+        ensure!(
+            archive.manifest().content.to_string() == APPLICATION
+                && archive.manifest().entry.as_str() == METADATA,
+            "invalid"
+        );
+        let metadata = archive.read_with_limit(&ArtifactPath::parse(METADATA)?, 4096)?;
+        let signature = archive.read_with_limit(&ArtifactPath::parse(SIGNATURE)?, 64)?;
+        let release = read_release(&metadata, &signature, policy)?;
+        ensure!(
+            release.identity.build > policy.identity.build,
+            Refusal("version")
+        );
+        let previous = self.check_running()?;
+        let directory = tempfile::Builder::new()
+            .prefix(".rintawa-stage-")
+            .tempdir_in(root)?;
+        let dir = directory.path();
+        let mut budget = 512 * 1024 * 1024;
+        for (role, expected) in ROLES.into_iter().zip([&release.core, &release.launcher]) {
+            let name = filename(role);
+            let path = dir.join(&name);
+            let mut file = File::create_new(&path)?;
+            let entry = ArtifactPath::parse(format!("bin/{name}"))?;
+            let written = archive.copy_to(&entry, &mut file, budget)?;
+            ensure!(written > 0, "empty application binary");
+            budget -= written;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = root.join(&name).metadata()?.permissions().mode() & 0o777;
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            file.sync_all()?;
+            drop(file);
+            ensure!(&hash(&path)? == expected, Refusal("signature"));
+        }
+        let expected = Policy {
+            key: policy.key,
+            identity: release.identity,
+        };
+        for role in ROLES {
+            probe(&dir.join(filename(role)), role, &expected)?;
+        }
+        write_record(dir, METADATA, &metadata)?;
+        write_record(dir, SIGNATURE, &signature)?;
+        sync_dir(dir)?;
+        Ok(Staged {
+            build: expected.identity.build,
+            previous,
+            expected: [release.core, release.launcher],
+            signature,
+            metadata,
+            directory,
+            gate,
+        })
+    }
 }
 
 impl Staged {
-    pub fn commit(self, core: &Path) -> Result<()> {
+    /// Publish only after a matching Install ticket and a clean Host shutdown.
+    pub fn publish(self, root: &Path) -> Result<File> {
+        let dir = self.directory.path();
         ensure!(
-            file_hash(&mut File::open(core)?)? == self.previous,
-            "installation changed"
+            hashes(dir)? == self.expected
+                && record(dir, SIGNATURE, 64)? == self.signature
+                && record(dir, METADATA, 4096)? == self.metadata,
+            "staged release changed"
         );
-        self.file.persist(core)?;
-        Ok(())
+        ensure!(hashes(root)? == self.previous, "installation changed");
+        let pending = root.join(PENDING);
+        ensure!(
+            !pending.try_exists()?,
+            "another application update is pending"
+        );
+        fs::rename(self.directory.path(), pending)?;
+        sync_dir(root)?;
+        Ok(self.gate)
     }
 }
-pub fn stage(
-    home: &Path,
-    digest: &ArtifactDigest,
-    core: &Path,
-    policy: &Policy,
-    running: &mut File,
-) -> Result<Staged> {
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(core.with_file_name(".rintawa-update.lock"))?;
-    lock.try_lock().context("busy")?;
 
-    let installed = policy.build;
-    let key = policy.key;
-    let store = ArtifactStore::open(home.join("artifacts"), RtwLimits::default())?;
-    let _lease = store.lease(digest)?;
-    let mut archive = store.open_artifact(digest)?;
+fn record(dir: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
+    let path = dir.join(name);
+    let info = path.symlink_metadata()?;
     ensure!(
-        archive.manifest().content.to_string() == "rintawa.core@1",
-        "not a Core update"
+        info.is_file() && info.len() <= limit,
+        "invalid pending update"
     );
-    let path = archive.manifest().entry.clone();
-    let release: Release = serde_json::from_slice(&archive.read_with_limit(&path, 4096)?)?;
-    let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
-    ensure!(release.platform == platform, "platform");
-    ensure!(release.build > installed, "version");
-    let signature = archive.read_with_limit(&ArtifactPath::parse("signature.ed25519")?, 64)?;
-    let mut temp = NamedTempFile::new_in(core.parent().context("missing installation directory")?)?;
+    Ok(fs::read(path)?)
+}
+
+/// Recheck both sides before the first rename. A missing staged file is
+/// acceptable only if its exact signed bytes already occupy the destination.
+pub fn finish(root: &Path, policy: &Policy) -> Result<()> {
+    let pending = root.join(PENDING);
     ensure!(
-        archive.copy_to(&release.executable, &mut temp, 512 * 1024 * 1024)? > 0,
-        "empty Core binary"
+        pending.symlink_metadata()?.is_dir(),
+        "invalid update directory"
     );
-    temp.flush()?;
-    temp.rewind()?;
-    let hash = file_hash(temp.as_file_mut())?;
-    let message = format!(
-        "rintawa.core@1\n{platform}\n{}\nsha256:{hash}\n",
-        release.build
+    let release = read_release(
+        &record(&pending, METADATA, 4096)?,
+        &record(&pending, SIGNATURE, 64)?,
+        policy,
+    )?;
+    let newer = release.identity.build > policy.identity.build;
+    ensure!(
+        newer || release.identity == policy.identity,
+        Refusal("version")
     );
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(message.as_bytes(), &signature)
-        .map_err(|_| anyhow::anyhow!("signature"))?;
+    // Only retire files owned by this protocol.
+    for entry in fs::read_dir(&pending)? {
+        let name = entry?.file_name();
+        ensure!(
+            name == METADATA
+                || name == SIGNATURE
+                || ROLES.iter().any(|role| name == filename(role).as_str()),
+            "unexpected pending file"
+        );
+    }
+    let mut moves = Vec::new();
+    for (role, expected) in ROLES.into_iter().zip([&release.core, &release.launcher]) {
+        let name = filename(role);
+        let from = pending.join(&name);
+        let to = root.join(name);
+        if from.try_exists()? {
+            ensure!(newer && &hash(&from)? == expected, "invalid staged binary");
+            moves.push((from, to));
+        } else {
+            ensure!(&hash(&to)? == expected, "incomplete application update");
+        }
+    }
+    for (from, to) in moves {
+        replace(&from, &to)?;
+        sync_dir(root)?;
+        sync_dir(&pending)?;
+    }
+    // Retire the complete record in a single rename, never delete a partial record.
+    let cleanup = tempfile::tempdir_in(root)?;
+    fs::rename(pending, cleanup.path().join("complete"))?;
+    sync_dir(root)
+}
+
+// An exiting Windows process can release its locks just before the image is unmapped.
+fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for _ in 0..50 {
+        match fs::rename(from, to) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(Duration::from_millis(40))
+            }
+            other => return other,
+        }
+    }
+    fs::rename(from, to)
+}
+
+fn restart(program: &Path, args: &super::Args) -> Result<()> {
+    let mut command = crate::platform::hidden(program);
+    if let Some(home) = &args.home {
+        command.arg("--home").arg(home);
+    }
+    if let Some(entry) = &args.entry {
+        command.arg("--entry").arg(entry);
+    }
+    if let Some(target) = &args.resume_target {
+        command.arg("--resume-target").arg(target);
+    }
+    #[cfg(not(windows))]
+    if args.console {
+        command.arg("--console");
+    }
+    #[cfg(windows)]
+    if let Some(digest) = &args.retire_helper {
+        command.arg("--retire-helper").arg(digest.to_string());
+    }
+    command.arg("--").args(&args.frontend_args);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(
-                core.metadata()?.permissions().mode() & 0o777,
-            ))?;
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
     }
-    temp.as_file().sync_all()?;
-    let previous = check_installation(running, core)?;
-
-    Ok(Staged {
-        build: release.build,
-        previous,
-        file: temp,
-        _lock: lock,
-    })
-}
-fn file_hash(file: &mut File) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-fn check_installation(running: &mut File, core: &Path) -> Result<String> {
-    running.rewind()?;
-    let previous = file_hash(running)?;
-    ensure!(file_hash(&mut File::open(core)?)? == previous, "busy");
-    Ok(previous)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn another_home_may_have_replaced_the_shared_installation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let core = dir.path().join("core");
-        std::fs::write(&core, b"first")?;
-        let mut running = File::open(&core)?;
-        check_installation(&mut running, &core)?;
-        let mut replacement = NamedTempFile::new_in(dir.path())?;
-        replacement.write_all(b"second")?;
-        replacement.persist(&core)?;
-        assert!(check_installation(&mut running, &core).is_err());
+    #[cfg(not(unix))]
+    {
+        command.spawn()?;
         Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn resume(root: &Path, policy: &Policy, args: &super::Args, _gate: File) -> Result<()> {
+    finish(root, policy)?;
+    restart(&root.join(filename(ROLES[1])), args)
+}
+
+#[cfg(windows)]
+fn helper_name(digest: &ArtifactDigest) -> String {
+    format!(".rintawa-handoff-{}.exe", digest.hex())
+}
+
+#[cfg(windows)]
+pub fn is_helper(executable: &Path) -> bool {
+    executable
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".rintawa-handoff-"))
+}
+
+#[cfg(windows)]
+pub fn retire_helper(root: &Path, digest: &ArtifactDigest) {
+    let path = root.join(helper_name(digest));
+    if hash(&path).as_ref().ok() == Some(digest) {
+        for _ in 0..50 {
+            if fs::remove_file(&path).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+// Windows locks executing images. Run an identical temporary supervisor
+// outside the pair until the installed launcher can take over again.
+#[cfg(windows)]
+pub fn resume(root: &Path, _policy: &Policy, args: &super::Args, _gate: File) -> Result<()> {
+    let current = env::current_exe()?;
+    let digest = hash(&current)?;
+    let helper = root.join(helper_name(&digest));
+    if !helper.try_exists()? {
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        std::io::copy(&mut File::open(current)?, &mut temp)?;
+        temp.as_file().sync_all()?;
+        drop(temp.persist_noclobber(&helper)?);
+    }
+    ensure!(hash(&helper)? == digest, "invalid handoff executable");
+    restart(&helper, args)
+}
+
+#[cfg(windows)]
+pub fn handoff(root: &Path, policy: &Policy, args: &mut super::Args) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Installation::enter(root).and_then(|users| users.reserve(root)) {
+            Ok(gate) => {
+                finish(root, policy)?;
+                args.retire_helper = Some(hash(&env::current_exe()?)?);
+                drop(gate);
+                return restart(&root.join(filename(ROLES[1])), args);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }

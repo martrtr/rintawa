@@ -70,7 +70,7 @@ impl LauncherAccess for Managed {
         emit(Command::Launch {
             terminal,
             frontend,
-            policy: rintawa_launch::policy(cfg!(feature = "self-update")),
+            policy: rintawa_launch::policy(cfg!(feature = "self-update")).map(Box::new),
         })?;
         let Reply::Start { updates } = receive()? else {
             return Err(io::Error::other("expected start"));

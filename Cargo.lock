@@ -2918,6 +2918,7 @@ dependencies = [
  "rintawa-artifacts",
  "rintawa-extension-engine",
  "rintawa-home",
+ "rintawa-launch",
  "rintawa-sdk",
  "rintawa-storage",
  "rintawa-world",
@@ -2940,6 +2941,7 @@ version = "0.0.1"
 dependencies = [
  "rintawa-artifacts",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2955,7 +2957,6 @@ dependencies = [
  "rintawa-launch",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "windows-sys 0.61.2",
 ]

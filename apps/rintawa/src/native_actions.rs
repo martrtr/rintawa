@@ -21,7 +21,7 @@ use rintawa_artifacts::ArtifactDigest;
 use rintawa_extension_engine::{HostAccessError as Error, HostAccessResult};
 use rintawa_extension_engine::{LivePolicyTarget, NativeActionAccess, RuntimeCancellation};
 use rintawa_host::HostHome;
-use rintawa_launch::{Command as Request, REPLACE_CORE};
+use rintawa_launch::{Command as Request, REPLACE_APPLICATION};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -111,7 +111,7 @@ fn grant(
     let program = match program {
         Some(path) => {
             ensure!(
-                action != REPLACE_CORE && path.is_absolute() && path.is_file(),
+                action != REPLACE_APPLICATION && path.is_absolute() && path.is_file(),
                 "expected an absolute executable path for a custom action"
             );
             let path = path.canonicalize()?;
@@ -133,7 +133,7 @@ fn grant(
         }
         None => {
             ensure!(
-                action == REPLACE_CORE
+                action == REPLACE_APPLICATION
                     && rintawa_launch::policy(cfg!(feature = "self-update")).is_some(),
                 "no built-in handler available"
             );
@@ -219,12 +219,12 @@ impl Actions {
             .ok_or(Error::Rejected)?;
         match &grant.program {
             Executor::Supervisor
-                if name == REPLACE_CORE && self.updates.load(Ordering::Acquire) =>
+                if name == REPLACE_APPLICATION && self.updates.load(Ordering::Acquire) =>
             {
                 Ok(grant.program)
             }
             Executor::Program(path)
-                if name != REPLACE_CORE && path.is_absolute() && path.is_file() =>
+                if name != REPLACE_APPLICATION && path.is_absolute() && path.is_file() =>
             {
                 Ok(grant.program)
             }
@@ -283,7 +283,7 @@ impl Actions {
         if q.jobs.len() >= 8
             || q.jobs
                 .iter()
-                .any(|j| j.name == name && (&j.owner == owner || name == REPLACE_CORE))
+                .any(|j| j.name == name && (&j.owner == owner || name == REPLACE_APPLICATION))
         {
             return Err(Error::QueueFull);
         }
@@ -447,7 +447,7 @@ mod tests {
         let digest = format!("sha256:{}", "a".repeat(64));
         let name = "example.echo";
         Trust::change(root.path(), |s| {
-            for action in [name, REPLACE_CORE] {
+            for action in [name, REPLACE_APPLICATION] {
                 s.grants.push(Binding {
                     instance: "example".into(),
                     component: "diagnostics".into(),
@@ -478,7 +478,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(actions.authorized(&owner, REPLACE_CORE).is_err());
+        assert!(actions.authorized(&owner, REPLACE_APPLICATION).is_err());
         assert!(actions.authorized(&owner, "other").is_err());
         assert!(
             actions

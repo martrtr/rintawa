@@ -105,6 +105,10 @@ preference can be backed up and reset with `rintawa launcher reset`.
 On Linux send SIGTERM to the supervisor to stop a headless Host.
 `rintawa run` starts the CLI directly, without managed controls.
 
+Self-managed builds can install [signed application updates](docs/engineering/public-api-guide.md#signed-application-updates)
+for Core and the launcher together. If interrupted, start the launcher again
+to finish installation. Use your distribution's updater for packaged builds.
+
 Distribution builds leave built-in Core replacement disabled by default.
 See [native actions](docs/engineering/public-api-guide.md#native-actions)
 for explicit grants and signed builds.

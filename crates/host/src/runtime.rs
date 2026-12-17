@@ -1040,23 +1040,22 @@ impl ArtifactStoreAccess for LocalHostAccess {
                                 }
                             }
                             // Advisory only. The supervisor verifies the signed release at install.
-                            Ok(bytes) if content == "rintawa.core@1" => {
+                            Ok(bytes) if content == rintawa_launch::APPLICATION => {
                                 if let Ok(release) =
-                                    serde_json::from_slice::<serde_json::Value>(&bytes)
-                                    && let Some(build) = release["build"].as_u64()
-                                    && let Some(platform) =
-                                        release["platform"].as_str().filter(|s| {
-                                            s.len() <= 64
-                                                && s.bytes().all(|b| {
-                                                    b.is_ascii_alphanumeric()
-                                                        || matches!(b, b'-' | b'_')
-                                                })
-                                        })
+                                    serde_json::from_slice::<rintawa_launch::Release>(&bytes)
+                                    && release.identity.valid()
                                 {
-                                    row.name = Some(format!("Rintawa ({platform})"));
-                                    row.version = Some(build.to_string());
+                                    let id = release.identity;
+                                    row.name =
+                                        Some(format!("Rintawa ({}, {})", id.platform, id.channel));
+                                    row.version = Some(format!(
+                                        "{} · {} · {}",
+                                        id.version,
+                                        id.build,
+                                        &id.commit[..10]
+                                    ));
                                 } else {
-                                    row.error = Some("invalid Core release metadata".into());
+                                    row.error = Some("invalid application release metadata".into());
                                 }
                             }
                             Ok(bytes) if content == "rintawa.world-template@1" => {

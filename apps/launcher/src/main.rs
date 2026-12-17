@@ -31,6 +31,12 @@ struct Args {
     entry: Option<String>,
     #[arg(long, hide = true)]
     console: bool,
+    // Only the same trusted entry may receive arguments after a supervisor re-exec.
+    #[arg(long, hide = true)]
+    resume_target: Option<String>,
+    #[cfg(all(windows, feature = "self-update"))]
+    #[arg(long, hide = true)]
+    retire_helper: Option<rintawa_artifacts::ArtifactDigest>,
     /// Arguments after -- go only to the selected native frontend.
     #[arg(last = true)]
     frontend_args: Vec<std::ffi::OsString>,
@@ -147,7 +153,7 @@ enum Next {
     Restart,
     Terminal,
     #[cfg(feature = "self-update")]
-    Install(update::Staged),
+    Install(Box<update::Staged>),
 }
 fn write_message(child: &mut Child, message: &impl serde::Serialize) -> Result<()> {
     let pipe = child.stdin.as_mut().context("closed control pipe")?;
@@ -160,16 +166,17 @@ struct Session {
     core: PathBuf,
     args: Args,
     first: bool,
-    target: Option<(String, rintawa_artifacts::ArtifactDigest)>,
+    #[cfg(feature = "self-update")]
+    updater: Option<update::Updater>,
     stopping: Arc<AtomicBool>,
 }
 impl Session {
     fn open_frontend(&mut self, plan: Plan) -> Result<Frontend> {
-        let target = (plan.id.clone(), plan.digest.clone());
+        let target = format!("{}/{}", plan.digest, plan.id);
         if self.first {
-            self.target = Some(target.clone());
+            self.args.resume_target = Some(target.clone());
         }
-        let extra = if self.target.as_ref() == Some(&target) {
+        let extra = if self.args.resume_target.as_ref() == Some(&target) {
             self.args.frontend_args.as_slice()
         } else {
             &[]
@@ -179,9 +186,6 @@ impl Session {
         Ok(ui)
     }
     fn supervise(&mut self) -> Result<Next> {
-        // A different Home can replace this installation while we are running.
-        #[cfg(feature = "self-update")]
-        let mut installed = fs::File::open(&self.core)?;
         let mut command = platform::hidden(&self.core);
         command
             .arg("--home")
@@ -220,8 +224,6 @@ impl Session {
         let mut failure = None;
         let activation = self.home.join("launch.request");
         #[cfg(feature = "self-update")]
-        let mut policy = None;
-        #[cfg(feature = "self-update")]
         let mut staged: Option<(u64, update::Staged)> = None;
         loop {
             if let Some(deadline) = stop_at {
@@ -259,6 +261,11 @@ impl Session {
                     policy: child,
                 } => {
                     ensure!(!admitted, "duplicate startup request");
+                    let local = rintawa_launch::policy(cfg!(feature = "self-update"));
+                    ensure!(
+                        child.as_deref() == local.as_ref(),
+                        "Core and launcher build identities differ"
+                    );
                     if terminal && !self.args.console {
                         return Ok(Next::Terminal);
                     }
@@ -275,15 +282,7 @@ impl Session {
                             }
                         };
                     }
-                    let compatible = child.filter(|c| {
-                        rintawa_launch::policy(cfg!(feature = "self-update"))
-                            .is_some_and(|p| p.key == c.key && p.build <= c.build)
-                    });
-                    let updates = compatible.is_some();
-                    #[cfg(feature = "self-update")]
-                    {
-                        policy = compatible;
-                    }
+                    let updates = local.is_some();
                     write_message(&mut host.0, &Reply::Start { updates })?;
                     admitted = true;
                     self.first = false;
@@ -297,26 +296,15 @@ impl Session {
                 Request::Restart => next = Next::Restart,
                 #[cfg(feature = "self-update")]
                 Request::Prepare { ticket, digest } => {
-                    let policy = policy.as_ref().context("update disabled")?;
-                    let result = match update::stage(
-                        &self.home,
-                        &digest,
-                        &self.core,
-                        policy,
-                        &mut installed,
-                    ) {
+                    ensure!(admitted, "update before admission");
+                    let updater = self.updater.as_ref().context("update disabled")?;
+                    let result = match updater.stage(&self.home, &digest) {
                         Ok(file) => {
                             let build = file.build;
                             staged = Some((ticket, file));
                             Ok(build)
                         }
-                        Err(error) => {
-                            let reason = error.to_string();
-                            Err(match reason.as_str() {
-                                "busy" | "platform" | "version" | "signature" => reason,
-                                _ => "invalid".into(),
-                            })
-                        }
+                        Err(error) => Err(update::reason(&error).into()),
                     };
                     write_message(&mut host.0, &Reply::Prepared { ticket, result })?;
                 }
@@ -332,7 +320,7 @@ impl Session {
                         .take()
                         .filter(|(id, _)| *id == ticket)
                         .context("missing staged release")?;
-                    next = Next::Install(file);
+                    next = Next::Install(Box::new(file));
                 }
                 #[cfg(not(feature = "self-update"))]
                 Request::Prepare { .. } | Request::Discard { .. } | Request::Install { .. } => {
@@ -362,6 +350,30 @@ impl Session {
     }
 }
 fn launch(mut args: Args) -> Result<()> {
+    let executable = env::current_exe()?;
+    let root = executable
+        .parent()
+        .context("missing installation directory")?;
+    #[cfg(feature = "self-update")]
+    let updater = if let Some(policy) = rintawa_launch::policy(true) {
+        #[cfg(windows)]
+        if update::is_helper(&executable) {
+            return update::handoff(root, &policy, &mut args);
+        }
+        let users =
+            rintawa_launch::Installation::enter(root).context("application update in progress")?;
+        if root.join(rintawa_launch::PENDING).try_exists()? {
+            let gate = users.reserve(root)?;
+            return update::resume(root, &policy, &args, gate);
+        }
+        #[cfg(windows)]
+        if let Some(digest) = args.retire_helper.take() {
+            update::retire_helper(root, &digest);
+        }
+        Some(update::Updater::new(root, policy, users)?)
+    } else {
+        None
+    };
     let home = rintawa_home::resolve(args.home.take())?;
     fs::create_dir_all(&home)?;
     let home = home.canonicalize()?;
@@ -385,7 +397,7 @@ fn launch(mut args: Args) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
-    let core = env::current_exe()?.with_file_name(format!("rintawa{}", env::consts::EXE_SUFFIX));
+    let core = root.join(format!("rintawa{}", env::consts::EXE_SUFFIX));
     ensure!(core.is_file(), "missing sibling rintawa executable");
     let stopping = Arc::new(AtomicBool::new(false));
     let signal = stopping.clone();
@@ -398,9 +410,10 @@ fn launch(mut args: Args) -> Result<()> {
     let mut session = Session {
         home,
         core,
+        first: args.resume_target.is_none(),
         args,
-        first: true,
-        target: None,
+        #[cfg(feature = "self-update")]
+        updater,
         stopping,
     };
     while !session.stopping.load(Ordering::Relaxed) {
@@ -419,15 +432,32 @@ fn launch(mut args: Args) -> Result<()> {
                 session.args.entry = Some("terminal".into());
             }
             #[cfg(feature = "self-update")]
-            Next::Install(file) => {
-                if let Err(error) = file.commit(&session.core) {
-                    eprintln!("Core replacement failed, restarting installed version. {error:#}");
+            Next::Install(staged) => {
+                let gate = match staged.publish(root) {
+                    Ok(gate) => gate,
+                    Err(error) if !root.join(rintawa_launch::PENDING).try_exists()? => {
+                        eprintln!(
+                            "Application update failed, restarting installed version. {error:#}"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                drop(lock);
+                session.args.home = Some(session.home);
+                if session.args.resume_target.is_none() {
+                    session.args.frontend_args.clear();
                 }
+                let policy = rintawa_launch::policy(true).context("update disabled")?;
+                return update::resume(root, &policy, &session.args, gate);
             }
         }
     }
     Ok(())
 }
 fn main() -> Result<()> {
+    if rintawa_launch::report_build("rintawa-launcher", cfg!(feature = "self-update"))? {
+        return Ok(());
+    }
     launch(Args::parse())
 }

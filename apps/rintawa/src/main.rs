@@ -216,8 +216,25 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    if rintawa_launch::report_build("rintawa", cfg!(feature = "self-update"))? {
+        return Ok(());
+    }
+    let policy = rintawa_launch::policy(cfg!(feature = "self-update"));
     let cli = Cli::parse();
     let managed = matches!(cli.command, Commands::Run { managed: true, .. });
+    let _installation = if policy.is_some() {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().context("missing installation directory")?;
+        let lease =
+            rintawa_launch::Installation::enter(root).context("application update in progress")?;
+        anyhow::ensure!(
+            !root.join(rintawa_launch::PENDING).try_exists()?,
+            "incomplete application update, run rintawa-launcher to finish it"
+        );
+        (!managed).then_some(lease)
+    } else {
+        None
+    };
     init_tracing(managed);
     let home = HostHome::open(rintawa_home::resolve(cli.home)?)?;
     match cli.command {
