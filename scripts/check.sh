@@ -11,6 +11,9 @@ bash scripts/test-secret-scan.sh
 bash scripts/scan-secrets.sh
 
 python3 scripts/check-coding-style.py
+if [[ "$(uname -s)" == Linux ]]; then
+    bash scripts/test-linux-installer.sh
+fi
 
 cargo fmt --all --check
 cargo check --locked --target wasm32-unknown-unknown -p rintawa-sdk

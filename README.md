@@ -42,6 +42,44 @@ has not been released.
 See the [architecture](docs/architecture.md) and [open issues](https://github.com/martrtr/rintawa/issues)
 for current progress.
 
+## Install on Linux
+
+The standalone preview follows `dev` on x86-64 Linux with glibc 2.34 or later.
+Run as your regular user with Bash, curl, OpenSSL 3, jq, unzip and flock
+(util-linux). The default browser component uses xdg-open from xdg-utils.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/martrtr/rintawa/dev/install.sh | bash
+```
+
+Review the [installer](install.sh) or replace `bash` with `bash -s -- --dry-run`
+to preview the plan. The installer reads your choices from the terminal.
+Use **1** to toggle recommended packages, **2** for CLI links and **3** for
+the desktop shortcut. Press **Y** to install or **Q** to cancel.
+
+If Rintawa is already present, the first menu offers a separate copy and
+lists updates and removal for each managed installation. Local builds,
+third-party programs and their CLI links are left alone. A separate copy
+gets a free prefix under `~/.local/opt`, a new Home and a distinct menu entry.
+Use the printed launch command to target that Home from the terminal.
+
+- Core and the launcher install together in `~/.local/lib/rintawa`.
+  Run `rintawa-launcher` to start the selected interface or `rintawa` for
+  the CLI. Links go in `~/.local/bin`. The installer leaves shell files alone.
+- A new Home gets the signed [recommended kit](https://github.com/martrtr/rtwKit/releases/tag/recommended-dev)
+  and Text Roleplay by default. This approves the Web UI native browser
+  component, local web server, credential and settings controls, and Packages
+  network access and signed application updates. The browser uses a private
+  loopback session on a free port. Use `--no-recommended` for a terminal
+  installation or `--headless` for a bare server.
+- Existing Homes keep their packages, permissions and launch settings.
+  Use Packages for in-app updates. To update or uninstall from the terminal,
+  close Rintawa and run the same command again. Removal preserves all Homes.
+- For unattended installs, use `bash -s -- --yes`. Add `--new` for a separate
+  copy or set `--prefix PATH --home PATH` for custom locations.
+  For an existing copy use `--prefix PATH` with `--update` or `--uninstall`.
+  Use `--help` to see all options.
+
 ## Build
 
 Rust 1.99.1 is specified in `rust-toolchain.toml`. A Nix development shell is also
