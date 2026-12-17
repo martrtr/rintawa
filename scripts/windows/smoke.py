@@ -37,12 +37,21 @@ def exercise(root):
     def install(*args, success=True):
         result = subprocess.run([SETUP, *SILENT, f"/DIR={app}", *args, f"/LOG={root / 'setup.log'}"], timeout=120)
         if (result.returncode == 0) != success:
-            print((root / "setup.log").read_text(encoding="utf-8", errors="replace")[-3000:])
+            log = (root / "setup.log").read_text(encoding="utf-8-sig", errors="replace")
+            print(ascii(log[-3000:]))
             raise RuntimeError(f"Unexpected setup status {result.returncode}")
 
     def remove():
         subprocess.run([app / "unins000.exe", *SILENT], check=True, timeout=120)
-        assert not core.exists() and not launcher.exists() and not MENU.exists()
+        # Inno's original process exits before its temporary copy removes the
+        # uninstaller and releases the two installation locks.
+        for _ in range(100):
+            if not any(app.glob("*")):
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError(f"Uninstall left files behind: {list(app.glob('*'))}")
+        assert not MENU.exists()
         assert str(app) not in user_path().split(";")
         assert prior.rstrip(";") == user_path().rstrip(";")
 
