@@ -14,8 +14,9 @@ use std::{
 use tempfile::TempDir;
 
 pub(super) struct Stage {
-    pub directory: TempDir,
+    // Drop the inner handle before TempDir removes its parent on Windows.
     pub(super) _ownership: File,
+    pub directory: TempDir,
 }
 pub(super) fn coordination(home: &HostHome) -> HostResult<File> {
     let path = home.root.join("world-staging.lock");
@@ -122,6 +123,8 @@ impl HostHome {
                 .open(lock_path)?;
             match lock.try_lock() {
                 Ok(()) => {
+                    // The coordination lock excludes new owners during removal.
+                    drop(lock);
                     fs::remove_dir_all(entry.path())?;
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -187,9 +190,13 @@ impl HostHome {
             )
         });
         drop(storage); // Close/checkpoint SQLite before moving its containing directory.
-        File::open(&database)?.sync_all()?;
+        // FlushFileBuffers on Windows requires a writable handle.
+        File::options().write(true).open(&database)?.sync_all()?;
         sync_directory(stage.path())?;
         let _coordination = coordination(self)?;
+        // Publication now holds the coordination lock. Close the last handle
+        // inside the staging directory before renaming it on Windows.
+        drop(stage._ownership);
         let destination = self.worlds_directory.join(world.to_string());
         // Never adopt or replace an occupied identity, including a dangling link.
         // The coordination lock serializes Host publications. On Linux the
@@ -202,14 +209,20 @@ impl HostHome {
         #[cfg(target_os = "linux")]
         {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
-            match renameat_with(CWD, stage.path(), CWD, &destination, RenameFlags::NOREPLACE) {
+            match renameat_with(
+                CWD,
+                stage.directory.path(),
+                CWD,
+                &destination,
+                RenameFlags::NOREPLACE,
+            ) {
                 Ok(()) => {}
                 Err(rustix::io::Errno::EXIST) => return Err(HostError::WorldIdCollision),
                 Err(error) => return Err(std::io::Error::from(error).into()),
             }
         }
         #[cfg(not(target_os = "linux"))]
-        fs::rename(stage.path(), destination)?;
+        fs::rename(stage.directory.path(), destination)?;
         let _ = stage.directory.keep();
         // Failure here is an unknown publication outcome. Never delete a published World.
         sync_directory(&self.worlds_directory)?;

@@ -35,18 +35,19 @@ impl Drop for Permit {
     }
 }
 struct Upload {
-    directory: TempDir,
-    _lease: File,
+    // Fields drop in order. Windows needs both handles closed before cleanup.
     file: File,
+    _lease: File,
+    directory: TempDir,
     expected: u64,
     written: u64,
 }
 enum Completed {
     Installed(String),
     Download {
-        _directory: TempDir,
-        _lease: File,
         file: File,
+        _lease: File,
+        _directory: TempDir,
         size: u64,
     },
 }

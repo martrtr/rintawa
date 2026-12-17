@@ -62,7 +62,11 @@ def exercise(root):
     template = cli("template-list")
     assert "Text Roleplay" in template
     cli("world-create", "--template", template.split()[0], "--approve-runtime-permissions")
+    orphan = profile / "world-staging/world-interrupted"
+    orphan.mkdir()
+    (orphan / "partial").touch()
     cli("run", "--once")
+    assert not orphan.exists()
     print("Verified signed pair, desktop permissions and World creation")
 
     process = subprocess.Popen([launcher])

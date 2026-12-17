@@ -536,6 +536,9 @@ fn staging_recovery_removes_only_abandoned_private_construction() -> anyhow::Res
     drop(_ownership);
     home.recover_world_staging()?;
     assert!(live.path().exists());
+    let live_path = live.path().to_owned();
+    drop(live);
+    assert!(!live_path.exists());
     assert!(!orphan_path.exists());
     assert!(home.list_worlds()?.is_empty());
     Ok(())
