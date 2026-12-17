@@ -173,8 +173,8 @@ use bindings::rintawa::engine::{
         ResolutionPolicy as WitResolutionPolicy,
     },
     runtime_context::{
-        Context as WitRuntimeContext, Error as RuntimeContextError, Host as RuntimeContextHost,
-        Principal as WitPrincipal,
+        BuildDetails, Context as WitRuntimeContext, Error as RuntimeContextError,
+        Host as RuntimeContextHost, Principal as WitPrincipal,
     },
     runtime_policy::{
         ArtifactPolicy as WitRuntimeArtifactPolicy, ComponentPolicy as WitRuntimePolicyComponent,
@@ -1286,6 +1286,17 @@ impl WasmHostState {
 }
 
 impl RuntimeContextHost for WasmHostState {
+    fn build_info(&mut self) -> Result<BuildDetails, RuntimeContextError> {
+        self.active_execution_context()?;
+        Ok(BuildDetails {
+            version: env!("CARGO_PKG_VERSION").into(),
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            commit: option_env!("RINTAWA_BUILD_COMMIT").map(String::from),
+            channel: option_env!("RINTAWA_BUILD_CHANNEL").map(String::from),
+            build: option_env!("RINTAWA_BUILD_NUMBER").and_then(|n| n.parse().ok()),
+        })
+    }
+
     fn current(&mut self) -> Result<WitRuntimeContext, RuntimeContextError> {
         let context = if self.world_system_snapshot.is_some() {
             self.world_system_context

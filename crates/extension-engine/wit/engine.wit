@@ -189,6 +189,16 @@ interface runtime-context {
         principal: principal,
     }
 
+    /// Public identity of the running Host. Distribution metadata is optional.
+    record build-details {
+        version: string,
+        platform: string,
+        commit: option<string>,
+        channel: option<string>,
+        build: option<u64>,
+    }
+    build-info: func() -> result<build-details, error>;
+
     current: func() -> result<context, error>;
     selected-providers: func(contract-id: string, version: u32) -> result<list<principal>, error>;
 

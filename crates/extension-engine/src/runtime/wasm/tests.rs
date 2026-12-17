@@ -1023,11 +1023,30 @@ fn test_should_expose_authenticated_runtime_context_only_during_execution() {
         Err(RuntimeContextError::AccessNotActive)
     ));
     state.begin_guest_execution();
+    let info = RuntimeContextHost::build_info(&mut state).expect("active callback");
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        info.platform,
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert_eq!(info.commit.as_deref(), option_env!("RINTAWA_BUILD_COMMIT"));
+    assert_eq!(
+        info.channel.as_deref(),
+        option_env!("RINTAWA_BUILD_CHANNEL")
+    );
+    assert_eq!(
+        info.build,
+        option_env!("RINTAWA_BUILD_NUMBER").and_then(|n| n.parse::<u64>().ok())
+    );
     let context = RuntimeContextHost::current(&mut state)
         .expect("active authenticated callback should expose runtime context");
     assert_eq!(context.scope_id, test_scope_id().to_string());
     assert!(context.world_id.is_some());
     state.discard_guest_execution();
+    assert!(matches!(
+        RuntimeContextHost::build_info(&mut state),
+        Err(RuntimeContextError::AccessNotActive)
+    ));
     assert!(matches!(
         RuntimeContextHost::current(&mut state),
         Err(RuntimeContextError::AccessNotActive)

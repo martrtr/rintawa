@@ -130,6 +130,12 @@ Each document is limited to 16 KiB. The guest supplies no program path,
 arguments or elevation request. Revocation and deactivation cancel outstanding
 work. They cannot undo completed effects or terminate detached descendants.
 
+### Host build information
+
+During an active runtime callback, `runtime-context.build-info()` returns the
+running version and platform. The commit, channel and build number are optional
+distribution metadata. They convey no authority to perform an update.
+
 ### Signed application updates
 
 Externally managed installations use the default build flags. For a writable
