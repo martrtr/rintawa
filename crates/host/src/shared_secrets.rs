@@ -152,7 +152,7 @@ impl ManagedSecrets {
     pub(crate) fn selected(home: &HostHome) -> Result<Self> {
         validate_home(home.root())?;
         let directory = home.root().join("credentials");
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = &mut std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
