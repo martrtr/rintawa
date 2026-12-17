@@ -295,10 +295,13 @@ impl Session {
                 }
                 Request::Restart => next = Next::Restart,
                 #[cfg(feature = "self-update")]
-                Request::Prepare { ticket, digest } => {
+                Request::Prepare {
+                    ticket,
+                    replacement,
+                } => {
                     ensure!(admitted, "update before admission");
                     let updater = self.updater.as_ref().context("update disabled")?;
-                    let result = match updater.stage(&self.home, &digest) {
+                    let result = match updater.stage(&self.home, &replacement) {
                         Ok(file) => {
                             let build = file.build;
                             staged = Some((ticket, file));

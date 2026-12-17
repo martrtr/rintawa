@@ -44,10 +44,33 @@ pub struct Release {
     pub launcher: ArtifactDigest,
 }
 
+/// A bare digest requests a forward update. Exact replacements bind the caller's
+/// chosen identity to a particular archive, regardless of its version scheme.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Replacement {
+    Newer(ArtifactDigest),
+    Exact {
+        digest: ArtifactDigest,
+        target: Box<Identity>,
+    },
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub key: [u8; 32],
     pub identity: Identity,
+}
+
+pub fn parse_public_key(key: &str) -> Option<[u8; 32]> {
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&key[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
 }
 
 /// Distributors opt both executables into the same trust domain.
@@ -56,13 +79,7 @@ pub fn policy(enabled: bool) -> Option<Policy> {
         return None;
     }
     let key = option_env!("RINTAWA_UPDATE_KEY")?;
-    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&key[i * 2..i * 2 + 2], 16).ok()?;
-    }
+    let bytes = parse_public_key(key)?;
     let identity = Identity {
         version: env!("CARGO_PKG_VERSION").into(),
         build: option_env!("RINTAWA_BUILD_NUMBER")?.parse().ok()?,

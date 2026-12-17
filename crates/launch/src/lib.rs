@@ -6,7 +6,8 @@ mod installation;
 mod release;
 pub use installation::{Installation, PENDING};
 pub use release::{
-    APPLICATION, Identity, Policy, REPLACE_APPLICATION, Release, policy, report_build,
+    APPLICATION, Identity, Policy, REPLACE_APPLICATION, Release, Replacement, parse_public_key,
+    policy, report_build,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -38,7 +39,7 @@ pub enum Command {
     Present(Presentation),
     Prepare {
         ticket: u64,
-        digest: ArtifactDigest,
+        replacement: Replacement,
     },
     Discard {
         ticket: u64,

@@ -6,7 +6,9 @@ use ring::{
     signature::{ED25519, UnparsedPublicKey},
 };
 use rintawa_artifacts::{ArtifactDigest, ArtifactPath, ArtifactStore, RtwLimits};
-use rintawa_launch::{APPLICATION, Installation, PENDING, Policy, Release};
+use rintawa_launch::{
+    APPLICATION, Installation, PENDING, Policy, Release, Replacement, parse_public_key,
+};
 use std::{
     env,
     fs::{self, File},
@@ -37,24 +39,57 @@ pub fn reason(error: &anyhow::Error) -> &'static str {
 
 const METADATA: &str = "release.json";
 const SIGNATURE: &str = "signature.ed25519";
+const TRANSITION: &str = "transition.json";
+const TRUSTED_KEYS: &str = "rintawa-trusted-keys.txt";
 const ROLES: [&str; 2] = ["rintawa", "rintawa-launcher"];
 
 fn filename(role: &str) -> String {
     format!("{role}{}", env::consts::EXE_SUFFIX)
 }
 
-fn read_release(metadata: &[u8], signature: &[u8], policy: &Policy) -> Result<Release> {
+// The installation owner, never the guest or its archive, supplies additional
+// publishers. A plain forward update still requires the embedded key.
+fn read_release(
+    root: &Path,
+    metadata: &[u8],
+    signature: &[u8],
+    policy: &Policy,
+    exact: bool,
+) -> Result<(Release, [u8; 32])> {
     let message = [APPLICATION.as_bytes(), b"\n", metadata].concat();
-    UnparsedPublicKey::new(&ED25519, policy.key)
-        .verify(&message, signature)
-        .map_err(|_| anyhow::anyhow!(Refusal("signature")))?;
+    let signed_by = |key: &[u8; 32]| {
+        UnparsedPublicKey::new(&ED25519, key)
+            .verify(&message, signature)
+            .is_ok()
+    };
+    let key = if signed_by(&policy.key) {
+        policy.key
+    } else {
+        ensure!(exact, Refusal("signature"));
+        let keys = record(root, TRUSTED_KEYS, 4096).context(Refusal("signature"))?;
+        std::str::from_utf8(&keys)
+            .context(Refusal("signature"))?
+            .lines()
+            .filter_map(|line| parse_public_key(line.trim()))
+            .find(signed_by)
+            .context(Refusal("signature"))?
+    };
     let release: Release = serde_json::from_slice(metadata)?;
     ensure!(release.identity.valid(), "invalid");
     ensure!(
         release.identity.platform == policy.identity.platform,
         Refusal("platform")
     );
-    Ok(release)
+    Ok((release, key))
+}
+
+// Bind an exact replacement to both pairs. Replaying this pending directory
+// against a different installation cannot turn it into a version override.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    from: [ArtifactDigest; 2],
+    to: [ArtifactDigest; 2],
 }
 
 fn hash(path: &Path) -> Result<ArtifactDigest> {
@@ -137,6 +172,7 @@ pub struct Staged {
     directory: TempDir,
     previous: [ArtifactDigest; 2],
     expected: [ArtifactDigest; 2],
+    transition: Option<Vec<u8>>,
     signature: Vec<u8>,
     metadata: Vec<u8>,
     gate: File,
@@ -175,7 +211,11 @@ impl Updater {
         Ok(previous)
     }
 
-    pub fn stage(&self, home: &Path, digest: &ArtifactDigest) -> Result<Staged> {
+    pub fn stage(&self, home: &Path, request: &Replacement) -> Result<Staged> {
+        let (digest, target) = match request {
+            Replacement::Newer(digest) => (digest, None),
+            Replacement::Exact { digest, target } => (digest, Some(target.as_ref())),
+        };
         let root = &self.root;
         let policy = &self.policy;
         let gate = self.installation.reserve(root).context(Refusal("busy"))?;
@@ -190,12 +230,23 @@ impl Updater {
         );
         let metadata = archive.read_with_limit(&ArtifactPath::parse(METADATA)?, 4096)?;
         let signature = archive.read_with_limit(&ArtifactPath::parse(SIGNATURE)?, 64)?;
-        let release = read_release(&metadata, &signature, policy)?;
-        ensure!(
-            release.identity.build > policy.identity.build,
-            Refusal("version")
-        );
+        let (release, key) = read_release(root, &metadata, &signature, policy, target.is_some())?;
         let previous = self.check_running()?;
+        let expected_hashes = [release.core.clone(), release.launcher.clone()];
+        let transition = if let Some(target) = target {
+            ensure!(target == &release.identity, Refusal("identity"));
+            ensure!(previous != expected_hashes, Refusal("version"));
+            Some(serde_json::to_vec(&Transition {
+                from: previous.clone(),
+                to: expected_hashes.clone(),
+            })?)
+        } else {
+            ensure!(
+                release.identity.build > policy.identity.build,
+                Refusal("version")
+            );
+            None
+        };
         let directory = tempfile::Builder::new()
             .prefix(".rintawa-stage-")
             .tempdir_in(root)?;
@@ -220,11 +271,14 @@ impl Updater {
             ensure!(&hash(&path)? == expected, Refusal("signature"));
         }
         let expected = Policy {
-            key: policy.key,
+            key,
             identity: release.identity,
         };
         for role in ROLES {
             probe(&dir.join(filename(role)), role, &expected)?;
+        }
+        if let Some(data) = &transition {
+            write_record(dir, TRANSITION, data)?;
         }
         write_record(dir, METADATA, &metadata)?;
         write_record(dir, SIGNATURE, &signature)?;
@@ -232,7 +286,8 @@ impl Updater {
         Ok(Staged {
             build: expected.identity.build,
             previous,
-            expected: [release.core, release.launcher],
+            expected: expected_hashes,
+            transition,
             signature,
             metadata,
             directory,
@@ -251,6 +306,14 @@ impl Staged {
                 && record(dir, METADATA, 4096)? == self.metadata,
             "staged release changed"
         );
+        if let Some(bytes) = self.transition {
+            ensure!(
+                record(dir, TRANSITION, 4096)? == bytes,
+                "staged transition changed"
+            );
+        } else {
+            ensure!(!dir.join(TRANSITION).try_exists()?, "unexpected transition");
+        }
         ensure!(hashes(root)? == self.previous, "installation changed");
         let pending = root.join(PENDING);
         ensure!(
@@ -281,33 +344,59 @@ pub fn finish(root: &Path, policy: &Policy) -> Result<()> {
         pending.symlink_metadata()?.is_dir(),
         "invalid update directory"
     );
-    let release = read_release(
+    let transition = if pending.join(TRANSITION).try_exists()? {
+        Some(serde_json::from_slice::<Transition>(&record(
+            &pending, TRANSITION, 4096,
+        )?)?)
+    } else {
+        None
+    };
+    let (release, _) = read_release(
+        root,
         &record(&pending, METADATA, 4096)?,
         &record(&pending, SIGNATURE, 64)?,
         policy,
+        transition.is_some(),
     )?;
     let newer = release.identity.build > policy.identity.build;
-    ensure!(
-        newer || release.identity == policy.identity,
-        Refusal("version")
-    );
+    if let Some(change) = &transition {
+        ensure!(
+            change.to == [release.core.clone(), release.launcher.clone()],
+            Refusal("identity")
+        );
+    } else {
+        ensure!(
+            newer || release.identity == policy.identity,
+            Refusal("version")
+        );
+    }
     // Only retire files owned by this protocol.
     for entry in fs::read_dir(&pending)? {
         let name = entry?.file_name();
         ensure!(
             name == METADATA
+                || (name == TRANSITION && transition.is_some())
                 || name == SIGNATURE
                 || ROLES.iter().any(|role| name == filename(role).as_str()),
             "unexpected pending file"
         );
     }
     let mut moves = Vec::new();
-    for (role, expected) in ROLES.into_iter().zip([&release.core, &release.launcher]) {
+    for (index, (role, expected)) in ROLES
+        .into_iter()
+        .zip([&release.core, &release.launcher])
+        .enumerate()
+    {
         let name = filename(role);
         let from = pending.join(&name);
         let to = root.join(name);
         if from.try_exists()? {
-            ensure!(newer && &hash(&from)? == expected, "invalid staged binary");
+            if let Some(change) = &transition {
+                ensure!(hash(&to)? == change.from[index], "installation changed");
+            } else {
+                ensure!(newer, Refusal("version"));
+            }
+            ensure!(&hash(&from)? == expected, "invalid staged binary");
             moves.push((from, to));
         } else {
             ensure!(&hash(&to)? == expected, "incomplete application update");

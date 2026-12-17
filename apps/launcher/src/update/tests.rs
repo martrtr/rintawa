@@ -41,6 +41,7 @@ fn stage_pair(root: &Path) -> Result<(Policy, Staged)> {
     write_record(dir, SIGNATURE, &signature)?;
     let staged = Staged {
         build: 2,
+        transition: None,
         previous: hashes(root)?,
         expected: [release.core, release.launcher],
         directory,
@@ -148,5 +149,55 @@ fn reject_external_replacement_during_a_session() -> Result<()> {
     fs::rename(&launcher, root.join("previous")).context("move old launcher aside")?;
     fs::write(&launcher, b"external build")?;
     assert_eq!(reason(&updater.check_running().unwrap_err()), "busy");
+    Ok(())
+}
+#[test]
+fn exact_transition_permits_an_older_pair_but_not_a_different_origin() -> Result<()> {
+    for interrupted in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let (mut policy, mut staged) = stage_pair(root)?;
+        policy.identity.build = 9;
+        let data = serde_json::to_vec(&Transition {
+            from: staged.previous.clone(),
+            to: staged.expected.clone(),
+        })?;
+        write_record(staged.directory.path(), TRANSITION, &data)?;
+        staged.transition = Some(data);
+        let expected = staged.expected.clone();
+        let _gate = staged.publish(root)?;
+        let launcher = root.join(filename(ROLES[1]));
+        if interrupted {
+            let name = filename(ROLES[0]);
+            fs::rename(root.join(PENDING).join(&name), root.join(name))?;
+        }
+        let original = fs::read(&launcher)?;
+        fs::write(&launcher, b"external replacement")?;
+        assert!(finish(root, &policy).is_err());
+        fs::write(&launcher, original)?;
+        finish(root, &policy)?;
+        assert_eq!(hashes(root)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn extra_publisher_requires_explicit_target_and_installation_trust() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (mut policy, staged) = stage_pair(root)?;
+    let publisher = policy.key;
+    policy.key = [3; 32];
+    let read = |exact| read_release(root, &staged.metadata, &staged.signature, &policy, exact);
+    assert!(read(true).is_err());
+    let key = publisher
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    fs::write(root.join(TRUSTED_KEYS), format!("\n{key}\n"))?;
+    assert!(read(false).is_err());
+    assert_eq!(read(true)?.1, publisher);
+    fs::write(root.join(TRUSTED_KEYS), "not a key")?;
+    assert!(read(true).is_err());
     Ok(())
 }

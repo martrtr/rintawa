@@ -319,8 +319,13 @@ impl Actions {
                 );
             }
             Executor::Supervisor => {
-                let digest = serde_json::from_value(payload).map_err(|_| Error::InvalidRequest)?;
-                emit(Request::Prepare { ticket: id, digest }).map_err(|_| Error::Unavailable)?;
+                let replacement =
+                    serde_json::from_value(payload).map_err(|_| Error::InvalidRequest)?;
+                emit(Request::Prepare {
+                    ticket: id,
+                    replacement,
+                })
+                .map_err(|_| Error::Unavailable)?;
                 job.reply = Some(tx);
             }
         }

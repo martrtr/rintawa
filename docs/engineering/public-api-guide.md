@@ -144,13 +144,13 @@ self-managed installation, build both binaries from the same checkout with
 
 * `RINTAWA_UPDATE_KEY` contains the 64 hex digits of the Ed25519 public key.
   Keep the private key outside the installation.
-* `RINTAWA_BUILD_NUMBER` is a positive decimal u64 increasing across channels.
+* `RINTAWA_BUILD_NUMBER` is a positive decimal u64. Increase it for ordinary updates.
 * `RINTAWA_BUILD_COMMIT` is the full lowercase 40-digit Git commit ID.
 * `RINTAWA_BUILD_CHANNEL` identifies the source channel, such as `main` or `dev`.
 
 Run each executable with only `--build-info` to inspect its role and policy.
 The second array element is null when updates are unavailable. Both programs
-must report the same policy. Keep the public key unchanged across updates.
+must report the same policy. Ordinary updates keep the same public key.
 
 On pushes to `dev` and `main`, CI builds Linux and Windows x86_64 executables,
 checks their reported policies on native runners and publishes signed RTWs
@@ -174,7 +174,24 @@ Publish `archives/` before `<channel>/<platform>.json` with HTTP Range support.
 
 Bind the reserved handler with
 `rintawa native grant INSTANCE COMPONENT rintawa.application.replace`.
-Pass a JSON string containing the digest of a stored `rintawa.application@1` RTW.
+The action takes a stored `rintawa.application@1` RTW. A JSON string containing
+its digest requests a higher build signed by the current distributor. An object
+`{"digest":"sha256:…","target":{…}}` requests an exact replacement. Supply the
+entire `identity` object shown below as `target`. An authorized caller can
+select any channel and build, including an older or patched build. Review the
+target with the user before submitting it. Older builds may be unable to open
+newer data.
+
+For exact replacements the installation owner may also add Ed25519 public
+keys to `rintawa-trusted-keys.txt` beside the launcher. Use one 64-digit hex
+public key per line in a regular UTF-8 file up to 4096 bytes. Each listed
+publisher can supply both executables for every Home of this installation.
+Only add publishers you trust to run code on your machine. Both binaries must
+embed the key that signed them. That key becomes the new distribution key.
+Keep the original public key if you want to authorize a return to that
+distribution. Keep the selected key available through the entire restart.
+Removing a line cannot revoke a key embedded in the running pair.
+
 The entry must be `release.json` (up to 4096 bytes). Copy the exact identity
 from the build information and supply the full lowercase SHA-256 digests.
 
@@ -197,8 +214,8 @@ in `signature.ed25519`.
 
 Beginning the action authorizes verification and installation. Polling only
 reads the outcome. Stop other Homes and standalone CLI sessions first.
-Before shutdown the launcher checks the signature, platform, increasing build
-number, both hashes and both programs' reported roles and policies. Refusals
+Before shutdown the launcher checks the signature, platform, requested identity
+or build constraint, both hashes and both programs' reported roles and policies. Refusals
 leave the Host running and report `busy`, `signature`, `platform`, `version`,
 `identity` or `invalid`. Closing the panel does not cancel an accepted request.
 
