@@ -1630,13 +1630,17 @@ fn test_should_require_explicit_runtime_permission_for_background_tasks() {
     begin_test_registration(&mut state, ExtensionId::new("rintawa.chat"));
     state.finish_registration().unwrap();
     state.task_handler_available = true;
-    state.begin_guest_execution();
+    state.begin_start_execution();
 
     assert!(matches!(
         RuntimeTasksHost::spawn_periodic(&mut state, 10),
         Err(RuntimeTaskError::PermissionDenied)
     ));
 
+    assert!(state.task_denied_at_start);
+    state.discard_guest_execution();
+    state.begin_start_execution();
+    assert!(!state.task_denied_at_start);
     let owner = state.registered_owner().unwrap();
     state
         .runtime_permissions

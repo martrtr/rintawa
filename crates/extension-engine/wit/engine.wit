@@ -947,6 +947,12 @@ interface runtime-policy {
     /// Requires runtime-policy-write. Unknown/stale targets fail closed.
     apply-live-change: func(change: string) -> result<_, error>;
 
+    /// Selected Host shell with runtime-policy-write. Stage an exact, single-scope
+    /// selection and its reviewed grants. Preflight runs outside guest callbacks.
+    /// Poll the returned ticket until true (saved) or error. Never replay on timeout.
+    begin-selection: func(change: string) -> result<u64, error>;
+    poll-selection: func(ticket: u64) -> result<bool, error>;
+
     /// Inspects one imported exact artifact before composition mutation.
     /// Requires runtime-policy-read.
     inspect-artifact: func(digest: string) -> result<artifact-policy, error>;

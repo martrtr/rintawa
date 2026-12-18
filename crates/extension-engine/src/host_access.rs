@@ -631,6 +631,15 @@ pub trait RuntimePolicyAccess: Send + Sync {
         Err(HostAccessError::Rejected)
     }
 
+    /// Admit a single-scope selection reviewed by the selected Host shell.
+    fn begin_selection(&self, _owner: &ComponentPrincipal, _change: &str) -> HostAccessResult<u64> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Check for a durable commit without re-entering an execution target.
+    fn poll_selection(&self, _owner: &ComponentPrincipal, _ticket: u64) -> HostAccessResult<bool> {
+        Err(HostAccessError::Rejected)
+    }
+
     /// Inspects requested runtime permissions in one exact imported artifact.
     fn inspect_artifact(&self, digest: &str) -> HostAccessResult<RuntimeArtifactPolicy>;
 

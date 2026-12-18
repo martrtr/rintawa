@@ -591,7 +591,32 @@ impl UserResourceRuntimeControl {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewedSelections {
+    scope_id: RuntimeScopeId,
+    selections: Vec<ReviewedSelection>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewedSelection {
+    subject: String,
+    slot: Option<String>,
+    previous: Option<crate::WorldActivationExpectation>,
+    artifact: ArtifactDigest,
+    grants: Vec<crate::ReviewedGrant>,
+}
+
+struct SelectionJob {
+    owner: ComponentPrincipal,
+    ticket: u64,
+    pending: Option<ReviewedSelections>,
+    outcome: Option<HostAccessResult<()>>,
+}
+
 struct LocalHostAccess {
+    selection: Mutex<Option<SelectionJob>>,
     launcher: Option<Arc<dyn rintawa_extension_engine::LauncherAccess>>,
     actions: Option<Arc<dyn rintawa_extension_engine::NativeActionAccess>>,
     baseline: baseline::BaselineControl,
@@ -622,6 +647,7 @@ impl LocalHostAccess {
         world_data: WorldDataRuntimeControl,
     ) -> Self {
         Self {
+            selection: Mutex::default(),
             baseline: Default::default(),
             secret_operations: secret_web::Operations::default(),
             secrets: None,
@@ -642,6 +668,78 @@ impl LocalHostAccess {
             .map_err(|_| HostAccessError::Unavailable)?
             .clone()
             .ok_or(HostAccessError::Unavailable)
+    }
+
+    // A shell can itself be hosted by a provider needed during World preflight.
+    // Never enter that provider while its Store is servicing the shell request.
+    fn pump_selection(&self) {
+        let Some(request) = self
+            .selection
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.as_mut()?.pending.take())
+        else {
+            return;
+        };
+        let result = self.apply_selections(request);
+        if let Ok(mut slot) = self.selection.lock()
+            && let Some(job) = slot.as_mut()
+        {
+            job.outcome = Some(result);
+        }
+    }
+
+    // One reviewed scope, one durable write. No reusable policy, native binding
+    // or secret path can be added through this operation.
+    fn apply_selections(&self, request: ReviewedSelections) -> HostAccessResult<()> {
+        let scope = request.scope_id;
+        let world = canonical_scope_world_id(&scope);
+        if !(1..=64).contains(&request.selections.len())
+            || (world.is_none() && scope.as_str() != HOST_SCOPE)
+        {
+            return Err(HostAccessError::Rejected);
+        }
+        let home = self.home()?;
+        let mut edits = Vec::new();
+        for row in request.selections {
+            if (world.is_none() && row.slot.is_some()) || row.grants.len() > 256 {
+                return Err(HostAccessError::Rejected);
+            }
+            let enabled = row.previous.as_ref().is_none_or(|p| p.enabled);
+            edits.push((
+                crate::WorldActivationEdit {
+                    subject: row.subject,
+                    slot: row.slot,
+                    expected: row.previous,
+                    selection: Some((row.artifact, enabled)),
+                },
+                row.grants,
+            ));
+        }
+        let staged = edits.iter().map(|(edit, grants)| (edit, grants.as_slice()));
+        if let Some(id) = world {
+            let factory = self.registration_preflight_factory()?;
+            let state = self
+                .world_sessions
+                .state
+                .lock()
+                .map_err(|_| HostAccessError::Unavailable)?;
+            if state.active.contains(&id) || state.pending.contains_key(&id) {
+                return Err(HostAccessError::Rejected);
+            }
+            let _lifecycle = home
+                .lock_world_lifecycle(id)
+                .map_err(map_host_access_error)?;
+            home.configure_activation_group(scope, staged, |profile| {
+                preflight_world_composition_with_engine(&home, profile, id, factory())
+            })
+            .map_err(map_host_access_error)?;
+        } else {
+            home.configure_activation_group(scope, staged, |_| Ok(()))
+                .map_err(map_host_access_error)?;
+            self.baseline.notify_if_saved(HOST_SCOPE, true);
+        }
+        Ok(())
     }
 
     fn apply_policy(&self, change: &LivePolicyChange) -> HostAccessResult<()> {
@@ -1582,6 +1680,40 @@ impl RuntimePolicyAccess for LocalHostAccess {
         });
         serde_json::to_string(&value).map_err(|_| HostAccessError::Unavailable)
     }
+    fn begin_selection(&self, owner: &ComponentPrincipal, raw: &str) -> HostAccessResult<u64> {
+        if raw.len() > 64 * 1024 {
+            return Err(HostAccessError::Rejected);
+        }
+        let request = serde_json::from_str(raw).map_err(|_| HostAccessError::Rejected)?;
+        let mut slot = self
+            .selection
+            .lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        if slot.as_ref().is_some_and(|job| job.outcome.is_none()) {
+            return Err(HostAccessError::QueueFull);
+        }
+        let ticket = slot.as_ref().map_or(1, |job| job.ticket.wrapping_add(1));
+        *slot = Some(SelectionJob {
+            owner: owner.clone(),
+            ticket,
+            pending: Some(request),
+            outcome: None,
+        });
+        Ok(ticket)
+    }
+
+    fn poll_selection(&self, owner: &ComponentPrincipal, ticket: u64) -> HostAccessResult<bool> {
+        let slot = self
+            .selection
+            .lock()
+            .map_err(|_| HostAccessError::Unavailable)?;
+        let job = slot
+            .as_ref()
+            .filter(|job| job.ticket == ticket && &job.owner == owner)
+            .ok_or(HostAccessError::NotFound)?;
+        Ok(job.outcome.transpose()?.is_some())
+    }
+
     fn apply_live_change(&self, raw: &str, host_shell: bool) -> HostAccessResult<()> {
         if raw.len() > 64 * 1024 {
             return Err(HostAccessError::Rejected);
@@ -2859,6 +2991,9 @@ impl HostRuntime {
         self.poll_baseline();
         let engine_delay = self.engine.poll_runtime()?;
         let observed = std::time::Instant::now();
+        if let Some(access) = &self.host_access {
+            access.pump_selection();
+        }
         self.pump_world_session_requests()?;
         self.poll_baseline();
         let engine_delay = engine_delay.map(|delay| delay.saturating_sub(observed.elapsed()));
@@ -3676,11 +3811,7 @@ fn bootstrap_batch_error(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reusable_policy_matches_existing_and_future_worlds_without_copying_local_approvals()
-    -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = HostHome::open(root.path().join("home"))?;
+    fn permission_fixture(root: &tempfile::TempDir) -> anyhow::Result<std::path::PathBuf> {
         let source = root.path().join("source");
         std::fs::create_dir(&source)?;
         std::fs::write(
@@ -3712,6 +3843,95 @@ runtime = ["http-request", "background-task"]
             &package,
             rintawa_artifacts::RtwLimits::default(),
         )?;
+        Ok(package)
+    }
+
+    #[test]
+    fn reviewed_selections_commit_only_exact_requested_grants_in_one_scope() -> anyhow::Result<()> {
+        use serde_json::json;
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let artifact = home.install_package(&permission_fixture(&root)?)?.digest;
+        let world = home.create_world()?.id;
+        let other = home.create_world()?.id;
+        let mut host = HostRuntime::start(&home)?;
+        let access = host.host_access.clone().unwrap();
+        let row = json!({"subject":"fixture.reusable","slot":null,"previous":null,
+            "artifact":artifact,"grants":[{"componentId":"backend","permission":"background-task"}]});
+        let owner = ComponentPrincipal {
+            instance_id: ExtensionInstanceId::new("test.shell"),
+            component_id: rintawa_sdk::types::ComponentId::new("shell"),
+            activation: 1,
+        };
+        let apply = |scope: &str, rows: serde_json::Value| -> HostAccessResult<bool> {
+            let raw = json!({"scopeId":scope,"selections":rows}).to_string();
+            assert!(access.apply_live_change(&raw, false).is_err());
+            let ticket = access.begin_selection(&owner, &raw)?;
+            assert_eq!(access.poll_selection(&owner, ticket), Ok(false));
+            assert_eq!(
+                access.begin_selection(&owner, &raw),
+                Err(HostAccessError::QueueFull)
+            );
+            access.pump_selection();
+            let other_owner = ComponentPrincipal {
+                activation: 2,
+                ..owner.clone()
+            };
+            assert!(access.poll_selection(&other_owner, ticket).is_err());
+            access.poll_selection(&owner, ticket)
+        };
+        for scope in ["default-world", "world:invalid"] {
+            assert!(apply(scope, json!([row])).is_err());
+        }
+        let scope = world_runtime_scope_id(world);
+        let mut bad = row.clone();
+        bad["slot"] = json!("other");
+        bad["grants"][0]["permission"] = json!("websocket-connect");
+        assert!(apply(scope.as_str(), json!([row, bad])).is_err());
+        assert!(home.load_world_composition(world)?.activations.is_empty());
+        assert!(apply(scope.as_str(), json!([row])).is_ok_and(|saved| saved));
+        let profile = home.load_world_composition(world)?;
+        assert_eq!(profile.runtime_permissions.len(), 1);
+        assert_eq!(
+            profile.runtime_permissions[0].instance_id,
+            profile.activations[0].instance_id
+        );
+        assert_eq!(profile.runtime_permissions[0].scope_id, scope);
+        assert!(
+            home.load_world_composition(other)?
+                .runtime_permissions
+                .is_empty()
+        );
+        assert!(home.load_profile()?.runtime_permissions.is_empty());
+        assert!(apply(scope.as_str(), json!([row])).is_err());
+        access.world_sessions.request(other, true).unwrap();
+        assert!(apply(world_runtime_scope_id(other).as_str(), json!([row])).is_err());
+        assert!(apply("host", json!([row])).is_ok_and(|saved| saved));
+        let saved = home.load_profile()?;
+        assert_eq!(
+            saved.activations[0].instance_id.as_str(),
+            "fixture.reusable"
+        );
+        let mut replacement = row.clone();
+        replacement["previous"] =
+            json!({"instanceId":"fixture.reusable","artifact":artifact,"enabled":false});
+        replacement["grants"][0]["permission"] = json!("http-request");
+        assert!(apply("host", json!([replacement])).is_err());
+        assert_eq!(home.load_profile()?.runtime_permissions.len(), 1);
+        replacement["previous"]["enabled"] = json!(true);
+        assert!(apply("host", json!([replacement])).is_ok_and(|saved| saved));
+        assert_eq!(home.load_profile()?.runtime_permissions.len(), 2);
+        assert!(home.list_reusable_permissions()?.is_empty());
+        host.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn reusable_policy_matches_existing_and_future_worlds_without_copying_local_approvals()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let package = permission_fixture(&root)?;
         let installed = home.install_local_rtw(&package, None)?.activation;
         home.set_world_default(&installed.subject, true)?;
         let first = home.create_world()?.id;

@@ -295,6 +295,19 @@ impl HostRuntime {
                 if dependents.is_empty() {
                     break;
                 }
+                // World overlays cannot be stopped individually from the Host list.
+                if let Some((world, _)) = self.active_worlds.iter().find(|(_, active)| {
+                    active
+                        .registered_instances
+                        .iter()
+                        .any(|id| dependents.contains(id))
+                }) {
+                    watch.restart = None;
+                    return Err(HostError::BaselineInUse(format!(
+                        "stop World {world} first"
+                    )));
+                }
+
                 // An unload with no replacement cannot restore its consumers.
                 // World overlays retain their own lifecycle and must be stopped explicitly.
                 if removing.iter().any(|id| !wanted.contains_key(id.as_str()))

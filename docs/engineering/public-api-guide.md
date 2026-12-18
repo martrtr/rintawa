@@ -123,9 +123,13 @@ rintawa native revoke INSTANCE diagnostics example.inspect
 Check `runtime-policy.native-action-available(name)`, call
 `begin-native-action(name, input)` once and poll `poll-native-action(ticket)`
 for an optional JSON response. Tickets belong to one activation and expire
-after 60 seconds. The CLI admits at most eight jobs and one per activation
+30 seconds after the execution deadline. The CLI admits at most eight jobs and one per activation
 and action. A custom program receives a single JSON document on stdin and
-must exit successfully within 30 seconds with one JSON document on stdout.
+must exit successfully with one JSON document on stdout. External programs
+receive absolute paths in `RINTAWA_ACTION_CORE` and `RINTAWA_ACTION_HOME`.
+The default execution timeout is 30 seconds. Set `--timeout-seconds 600`
+with `native grant --program` for long tasks (1 to 1800 seconds). Changing
+this deadline invalidates pending authorizations for that binding.
 Each document is limited to 16 KiB. The guest supplies no program path,
 arguments or elevation request. Revocation and deactivation cancel outstanding
 work. They cannot undo completed effects or terminate detached descendants.
@@ -331,6 +335,22 @@ storage. World-scoped components cannot use this administrative interface.
 Browser extensions request access through `ui.request-permissions`. The trusted
 shell inspects the target with `live-component-policy` and sends the approved
 `target` and `delta` to `apply-live-change`.
+
+The selected Host shell with `runtime-policy-write` can also approve runtime
+access before first start. Call `begin-selection` with JSON `{scopeId, selections}`.
+Poll the returned ticket with `poll-selection` from the same shell activation.
+Only true confirms a save. Preflight runs after the callback returns. Only one
+request can be pending. A new submission replaces the previous result. On
+timeout, inspect the selection before trying again. Select `host` or
+one stopped World. Each of the 1–64 entries contains `subject`, `slot` (null in
+Host), exact `artifact` digest, `previous` and `grants`. Use null for an absent
+selection or `{instanceId, artifact, enabled}` for the expected selection.
+Each grant is a `{componentId, permission}` pair requested by that artifact.
+Show the scope, builds and rights before confirmation. A stale selection or
+invalid grant rejects the entire group. Matching local permissions and enabled
+states are retained. New selections start enabled. The profile is saved once
+before live reconciliation. Check baseline status for pending restarts.
+This operation cannot create reusable grants, native bindings or secret paths.
 
 For an active Host component with native access, the snapshot also includes
 `nativeActions`, a map of action names to opaque fingerprints of the approved

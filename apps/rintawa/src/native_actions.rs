@@ -39,6 +39,8 @@ pub struct Binding {
     digest: ArtifactDigest,
     action: String,
     program: Executor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_seconds: Option<u32>,
 }
 impl Binding {
     fn fingerprint(&self) -> Result<String> {
@@ -57,6 +59,9 @@ pub enum NativeCommand {
         name: String,
         #[arg(long)]
         program: Option<PathBuf>,
+        /// Maximum execution time for an external handler (default 30 seconds).
+        #[arg(long, requires="program", value_parser=clap::value_parser!(u32).range(1..=1800))]
+        timeout_seconds: Option<u32>,
         #[arg(long)]
         digest: Option<ArtifactDigest>,
     },
@@ -74,8 +79,17 @@ pub fn configure(home: &HostHome, action: NativeCommand) -> Result<()> {
             component,
             name,
             program,
+            timeout_seconds,
             digest,
-        } => grant(home, instance, component, name, program, digest),
+        } => grant(
+            home,
+            instance,
+            component,
+            name,
+            program,
+            digest,
+            timeout_seconds,
+        ),
         NativeCommand::Revoke {
             instance,
             component,
@@ -103,6 +117,7 @@ fn grant(
     action: String,
     program: Option<PathBuf>,
     expected: Option<ArtifactDigest>,
+    timeout_seconds: Option<u32>,
 ) -> Result<()> {
     ensure!(
         !action.is_empty()
@@ -166,6 +181,7 @@ fn grant(
             component,
             digest,
             action,
+            timeout_seconds,
             program,
         });
         Ok(())
@@ -177,6 +193,7 @@ struct Job {
     owner: LivePolicyTarget,
     name: String,
     program: Executor,
+    timeout: Duration,
     started: Instant,
     cancelled: Arc<AtomicBool>,
     revoked: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -188,7 +205,7 @@ impl Job {
     fn expired(&self) -> bool {
         (self.revoked)()
             || self.cancelled.load(Ordering::Acquire)
-            || self.started.elapsed() >= Duration::from_secs(60)
+            || self.started.elapsed() >= self.timeout + Duration::from_secs(30)
     }
 }
 #[derive(Default)]
@@ -211,7 +228,11 @@ impl Actions {
             exit,
         }
     }
-    fn authorized(&self, owner: &LivePolicyTarget, name: &str) -> HostAccessResult<Executor> {
+    fn authorized(
+        &self,
+        owner: &LivePolicyTarget,
+        name: &str,
+    ) -> HostAccessResult<(Executor, Duration)> {
         let trust = Trust::load(&self.home).map_err(|_| Error::Unavailable)?;
         let grant = trust
             .grants
@@ -222,12 +243,20 @@ impl Actions {
             })
             .ok_or(Error::Rejected)?;
         if self.enabled(&grant) {
-            Ok(grant.program)
+            Ok((
+                grant.program,
+                Duration::from_secs(grant.timeout_seconds.unwrap_or(30).into()),
+            ))
         } else {
             Err(Error::Rejected)
         }
     }
     fn enabled(&self, grant: &Binding) -> bool {
+        if grant.timeout_seconds.is_some_and(|n| {
+            !(1..=1800).contains(&n) || matches!(grant.program, Executor::Supervisor)
+        }) {
+            return false;
+        }
         match &grant.program {
             Executor::Supervisor => {
                 grant.action == REPLACE_APPLICATION && self.updates.load(Ordering::Acquire)
@@ -238,7 +267,10 @@ impl Actions {
         }
     }
     fn valid(&self, j: &Job) -> bool {
-        !j.expired() && self.authorized(&j.owner, &j.name).as_ref().ok() == Some(&j.program)
+        !j.expired()
+            && self
+                .authorized(&j.owner, &j.name)
+                .is_ok_and(|(p, t)| p == j.program && t == j.timeout)
     }
     /// Cancel independently of guest polling. Keep a running worker charged to the quota.
     pub fn maintain(&self) {
@@ -282,7 +314,7 @@ impl Actions {
         input: String,
         revoked: impl Fn() -> bool + Send + Sync + 'static,
     ) -> HostAccessResult<u64> {
-        let program = self.authorized(owner, name)?;
+        let (program, timeout) = self.authorized(owner, name)?;
         let payload: serde_json::Value =
             serde_json::from_str(&input).map_err(|_| Error::InvalidRequest)?;
         let mut q = self.queue.lock().map_err(|_| Error::Unavailable)?;
@@ -301,6 +333,7 @@ impl Actions {
             owner: owner.clone(),
             name: name.into(),
             program,
+            timeout,
             started: Instant::now(),
             cancelled: Arc::new(AtomicBool::new(false)),
             revoked: Arc::new(revoked),
@@ -311,6 +344,7 @@ impl Actions {
         match &job.program {
             Executor::Program(path) => {
                 let path = path.clone();
+                let home = self.home.clone();
                 let stop = job.cancelled.clone();
                 let revoked = job.revoked.clone();
                 job.worker = Some(
@@ -318,7 +352,8 @@ impl Actions {
                         .spawn(move || {
                             let cancelled = || stop.load(Ordering::Acquire) || revoked();
                             if !cancelled() {
-                                let _ = tx.send(execute(&path, payload, &cancelled));
+                                let _ =
+                                    tx.send(execute(&path, &home, timeout, payload, &cancelled));
                             }
                         })
                         .map_err(|_| Error::Unavailable)?,
@@ -444,7 +479,13 @@ impl Drop for Actions {
     }
 }
 /// Supply a single JSON document on stdin, with no guest-controlled arguments.
-fn execute(program: &Path, payload: serde_json::Value, stop: &dyn Fn() -> bool) -> Result<String> {
+fn execute(
+    program: &Path,
+    home: &Path,
+    timeout: Duration,
+    payload: serde_json::Value,
+    stop: &dyn Fn() -> bool,
+) -> Result<String> {
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -452,6 +493,8 @@ fn execute(program: &Path, payload: serde_json::Value, stop: &dyn Fn() -> bool) 
         command.creation_flags(0x08000000);
     }
     let mut child = command
+        .env("RINTAWA_ACTION_HOME", home.canonicalize()?)
+        .env("RINTAWA_ACTION_CORE", std::env::current_exe()?)
         .current_dir(program.parent().context("missing program directory")?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -472,7 +515,7 @@ fn execute(program: &Path, payload: serde_json::Value, stop: &dyn Fn() -> bool) 
         })();
         let _ = tx.send(result);
     });
-    let end = Instant::now() + Duration::from_secs(30);
+    let end = Instant::now() + timeout;
     while Instant::now() < end && !stop() {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "native handler failed");
@@ -522,6 +565,7 @@ mod tests {
         };
         Trust::change(root.path(), |s| {
             s.grants.push(Binding {
+                timeout_seconds: None,
                 instance: old.instance_id.clone(),
                 component: old.component_id.clone(),
                 digest: old.artifact.parse()?,
@@ -592,6 +636,7 @@ mod tests {
         Trust::change(root.path(), |s| {
             for action in [name, REPLACE_APPLICATION] {
                 s.grants.push(Binding {
+                    timeout_seconds: None,
                     instance: "example".into(),
                     component: "diagnostics".into(),
                     digest: ArtifactDigest::parse(&digest)?,
@@ -605,6 +650,20 @@ mod tests {
             }
             Ok(())
         })?;
+        assert_eq!(
+            actions.authorized(&owner, name).unwrap().1,
+            Duration::from_secs(30)
+        );
+        let before = actions.bindings(&owner).unwrap();
+        Trust::change(root.path(), |s| {
+            s.grants[0].timeout_seconds = Some(600);
+            Ok(())
+        })?;
+        assert_eq!(
+            actions.authorized(&owner, name).unwrap().1,
+            Duration::from_secs(600)
+        );
+        assert_ne!(actions.bindings(&owner).unwrap(), before);
         let other = LivePolicyTarget {
             component_id: "other".into(),
             ..owner.clone()

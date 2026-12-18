@@ -1530,7 +1530,9 @@ impl WasmHostState {
             .ok_or(RuntimePolicyError::Unavailable)?;
         Ok((access, target))
     }
-    fn launch_controls(&self) -> Result<&dyn crate::LauncherAccess, RuntimePolicyError> {
+    fn policy_shell(
+        &self,
+    ) -> Result<&rintawa_sdk::contracts::ComponentPrincipal, RuntimePolicyError> {
         self.require_runtime_policy_write()?;
         let context = self
             .active_execution_context()
@@ -1542,6 +1544,11 @@ impl WasmHostState {
         {
             return Err(RuntimePolicyError::PermissionDenied);
         }
+        Ok(&context.principal)
+    }
+
+    fn launch_controls(&self) -> Result<&dyn crate::LauncherAccess, RuntimePolicyError> {
+        self.policy_shell()?;
         self.host_access
             .runtime_context
             .launcher()
@@ -1649,6 +1656,24 @@ impl RuntimePolicyHost for WasmHostState {
         }
         Ok(result)
     }
+    fn begin_selection(&mut self, change: String) -> Result<u64, RuntimePolicyError> {
+        let shell = self.policy_shell()?;
+        if change.len() > self.max_host_message_bytes {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.host_access
+            .runtime_policy
+            .begin_selection(shell, &change)
+            .map_err(map_runtime_policy_access_error)
+    }
+
+    fn poll_selection(&mut self, ticket: u64) -> Result<bool, RuntimePolicyError> {
+        self.host_access
+            .runtime_policy
+            .poll_selection(self.policy_shell()?, ticket)
+            .map_err(map_runtime_policy_access_error)
+    }
+
     fn apply_live_change(&mut self, change: String) -> Result<(), RuntimePolicyError> {
         self.require_runtime_policy_write()?;
         if change.len() > self.max_host_message_bytes {

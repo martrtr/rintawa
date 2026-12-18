@@ -604,8 +604,16 @@ pub struct InstalledActivation {
     pub world_default: bool,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewedGrant {
+    component_id: ComponentId,
+    permission: RuntimePermission,
+}
+
 /// Expected persisted state of a World activation before one group edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorldActivationExpectation {
     /// Exact runtime instance; stale replacements are rejected.
     pub instance_id: ExtensionInstanceId,
@@ -1113,17 +1121,24 @@ impl HostHome {
         edits: &[WorldActivationEdit],
         preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
     ) -> HostResult<Vec<ActivationRecord>> {
-        if edits.is_empty() {
-            return Err(HostError::InvalidTemplate(
-                "empty activation group edit".into(),
-            ));
-        }
-        let scope = world_runtime_scope_id(world_id);
         let _lifecycle = self.lock_world_lifecycle(world_id)?;
+        self.configure_activation_group(
+            world_runtime_scope_id(world_id),
+            edits.iter().map(|edit| (edit, &[][..])),
+            preflight,
+        )
+    }
+
+    fn configure_activation_group<'a>(
+        &self,
+        scope: RuntimeScopeId,
+        edits: impl IntoIterator<Item = (&'a WorldActivationEdit, &'a [ReviewedGrant])>,
+        preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
+    ) -> HostResult<Vec<ActivationRecord>> {
         let _profile_lock = self.lock_composition_scope(&scope)?;
         let mut candidate = self.load_composition_for_scope_locked(&scope)?;
         let mut edited = std::collections::HashSet::new();
-        for edit in edits {
+        for (edit, grants) in edits {
             if edit
                 .slot
                 .as_ref()
@@ -1177,7 +1192,13 @@ impl HostHome {
                         ));
                     }
                     let instance_id = existing.map_or_else(
-                        || ExtensionInstanceId::new(Uuid::now_v7().to_string()),
+                        || {
+                            if scope.as_str() == HOST_SCOPE {
+                                ExtensionInstanceId::new(edit.subject.clone())
+                            } else {
+                                ExtensionInstanceId::new(Uuid::now_v7().to_string())
+                            }
+                        },
                         |activation| activation.instance_id,
                     );
                     candidate.upsert(
@@ -1192,6 +1213,22 @@ impl HostHome {
                         },
                         Some(*enabled),
                     );
+                    let mut approved = std::collections::HashSet::new();
+                    for grant in grants {
+                        if !approved.insert((&grant.component_id, grant.permission))
+                            || !manifest.components.iter().any(|c| {
+                                c.id == grant.component_id
+                                    && c.permissions.runtime.contains(&grant.permission)
+                            })
+                        {
+                            return Err(HostError::InvalidTemplate("invalid runtime grant".into()));
+                        }
+                        candidate.grant_runtime_permission(RuntimePermissionGrant::new(
+                            scope.clone(),
+                            ComponentRef::new(instance_id.clone(), grant.component_id.clone()),
+                            grant.permission,
+                        ));
+                    }
                     candidate.runtime_permissions.retain(|grant| {
                         grant.instance_id != instance_id
                             || manifest.components.iter().any(|component| {
@@ -1227,6 +1264,11 @@ impl HostHome {
                     }
                 }
             }
+        }
+        if edited.is_empty() {
+            return Err(HostError::InvalidTemplate(
+                "empty activation group edit".into(),
+            ));
         }
         candidate.validate_scope(&scope)?;
         candidate.validate()?;

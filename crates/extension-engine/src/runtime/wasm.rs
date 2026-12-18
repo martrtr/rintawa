@@ -252,6 +252,7 @@ pub struct WasmHostState {
     registration_scope: Option<WasmRegistrationScope>,
     runtime_permissions: RuntimePermissionManager,
     task_access_active: bool,
+    task_denied_at_start: bool,
     task_handler_available: bool,
     next_task_handle: u64,
     active_tasks: HashMap<u64, ActiveWasmTask>,
@@ -434,6 +435,7 @@ impl WasmHostState {
             registration_scope: None,
             runtime_permissions,
             task_access_active: false,
+            task_denied_at_start: false,
             task_handler_available,
             next_task_handle: 0,
             active_tasks: HashMap::new(),
@@ -868,6 +870,7 @@ impl WasmHostState {
 
     fn begin_start_execution(&mut self) {
         self.begin_guest_execution();
+        self.task_denied_at_start = false;
         self.activation_context = self.execution_context.clone();
         self.execution_target_registration_active = true;
         self.pending_execution_targets.clear();
@@ -1403,7 +1406,10 @@ impl RuntimeTasksHost for WasmHostState {
         let owner = self
             .runtime_permission_owner(RuntimePermission::BackgroundTask)
             .map_err(|error| match error {
-                RuntimePermissionCheck::Denied => RuntimeTaskError::PermissionDenied,
+                RuntimePermissionCheck::Denied => {
+                    self.task_denied_at_start = self.execution_target_registration_active;
+                    RuntimeTaskError::PermissionDenied
+                }
                 RuntimePermissionCheck::Unavailable => RuntimeTaskError::Unavailable,
             })?;
         if interval_ms < self.min_background_task_interval_ms || interval_ms == 0 {
@@ -3044,6 +3050,10 @@ impl WasmComponent {
             };
         }
 
+        if let Some(trap) = error.downcast_ref::<Trap>() {
+            debug!(operation, ?error, "WASM execution trapped");
+            return ExtensionError::Message(format!("{operation} failed: {trap}"));
+        }
         ExtensionError::Message(format!("{operation} failed: {error}"))
     }
 }
@@ -3112,7 +3122,17 @@ impl Component for WasmComponent {
                 .plugin
                 .rintawa_engine_guest()
                 .call_start(&mut instance.store)
-                .map_err(|err| Self::execution_error("start", err));
+                .map_err(|err| {
+                    if instance.store.data().task_denied_at_start
+                        && err.downcast_ref::<Trap>() == Some(&Trap::UnreachableCodeReached)
+                    {
+                        debug!(?err, "WASM start trapped after background task denial");
+                        return ExtensionError::Message(
+                            "start failed after permission was denied: background-task".into(),
+                        );
+                    }
+                    Self::execution_error("start", err)
+                });
 
             if let Err(error) = start_result {
                 instance.store.data_mut().discard_guest_execution();
