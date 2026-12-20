@@ -288,6 +288,33 @@ fn artifact_deletion_preserves_template_dependencies_and_busy_stages() -> anyhow
     let installed = home.install_package(&path)?;
     let data = descriptor(&mut home.store.open_artifact(&installed.digest)?)?;
     let dependency = &data.components[0].artifact;
+    // Cross the parallel scan threshold with independent templates.
+    let mut others = Vec::new();
+    for i in 0..16 {
+        let bytes = package(
+            vec![(
+                "template.json",
+                serde_json::to_vec(&json!({
+                    "format":1, "name":format!("Template {i}"), "components":[], "composition":{}
+                }))?,
+            )],
+            CONTENT,
+            "template.json",
+        )?;
+        others.push(home.import_rtw_bytes(&bytes)?.digest().clone());
+    }
+    let catalog: Vec<_> = home
+        .list_templates()?
+        .into_iter()
+        .map(|t| t.digest)
+        .collect();
+    let expected: Vec<_> = home
+        .store
+        .digests()?
+        .into_iter()
+        .filter(|d| d != dependency)
+        .collect();
+    assert_eq!(catalog, expected);
     assert!(matches!(
         home.delete_artifact(dependency),
         Err(HostError::ArtifactInUse(_))
@@ -300,7 +327,8 @@ fn artifact_deletion_preserves_template_dependencies_and_busy_stages() -> anyhow
     drop(stage);
     home.delete_artifact(&installed.digest)?;
     home.delete_artifact(dependency)?;
-    assert!(home.store.digests()?.is_empty());
+    others.sort();
+    assert_eq!(home.store.digests()?, others);
     Ok(())
 }
 

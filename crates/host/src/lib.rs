@@ -763,6 +763,7 @@ impl HostHome {
             std::fs::read_dir(&self.worlds_directory)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(std::fs::DirEntry::file_name);
 
+        let mut reader = rintawa_storage::WorldCatalogReader::default();
         let mut worlds = Vec::with_capacity(entries.len());
         for entry in entries {
             let directory = entry.path();
@@ -781,8 +782,14 @@ impl HostHome {
                         path: directory.clone(),
                         reason: "directory name must be a canonical WorldId",
                     })?;
-            let state = read_world_session(&directory, world_id)?;
-            worlds.push(world_summary(&state)?);
+            let (database_id, manifest) = reader.read(&directory.join(WORLD_DATABASE_FILE))?;
+            if database_id != world_id {
+                return Err(HostError::WorldDirectoryIdMismatch {
+                    directory_id: world_id,
+                    database_id,
+                });
+            }
+            worlds.push(summary_from_manifest(world_id, &manifest)?);
         }
 
         worlds.sort_by_key(|world| world.id);
@@ -900,10 +907,14 @@ impl HostHome {
 
     fn load_world_composition_locked(&self, world_id: WorldId) -> HostResult<CompositionProfile> {
         let path = self.world_composition_path(world_id)?;
+        Self::load_world_profile_at(world_id, &path)
+    }
+
+    fn load_world_profile_at(world_id: WorldId, path: &Path) -> HostResult<CompositionProfile> {
         // Only baseline/recipe absence denotes a default profile. A World must
         // have finished publishing its initial overlay before it can activate.
-        std::fs::metadata(&path)?;
-        let profile = CompositionProfile::load(&path)?;
+        std::fs::metadata(path)?;
+        let profile = CompositionProfile::load(path)?;
         profile.validate_scope(&world_runtime_scope_id(world_id))?;
         Ok(profile)
     }
@@ -2214,9 +2225,16 @@ fn read_world_session(directory: &Path, directory_id: WorldId) -> HostResult<Wor
 }
 
 fn world_summary(state: &WorldSessionState) -> HostResult<WorldSummary> {
-    let metadata = WorldMetadata::from_manifest(state.manifest())?;
+    summary_from_manifest(state.id(), state.manifest())
+}
+
+fn summary_from_manifest(
+    id: WorldId,
+    manifest: &rintawa_world::WorldManifest,
+) -> HostResult<WorldSummary> {
+    let metadata = WorldMetadata::from_manifest(manifest)?;
     Ok(WorldSummary {
-        id: state.id(),
+        id,
         title: metadata.title().to_string(),
         description: metadata.description().map(str::to_string),
         cover: metadata.cover().cloned(),

@@ -623,6 +623,28 @@ fn test_reverse_relation_pages_preserve_bounds_filters_and_snapshot() -> anyhow:
 }
 
 #[test]
+fn catalog_reuses_only_identical_validated_registries() -> anyhow::Result<()> {
+    let (_a, first) = temp_world();
+    let (_b, second) = temp_world();
+    let mut reader = crate::WorldCatalogReader::default();
+    for world in [&first, &second] {
+        Connection::open(world.path())?.execute(
+            "INSERT INTO property_registry (name, version, schema) VALUES ('example.property', 1, '{}')", [],
+        )?;
+        assert_eq!(reader.read(world.path())?.0, world.world_id());
+    }
+    let connection = Connection::open(second.path())?;
+    connection.execute(
+        "INSERT INTO property_registry (name, version, schema) VALUES ('another.property', 1, ?1)",
+        [r#"{"type":"bogus"}"#],
+    )?;
+    assert!(reader.read(second.path()).is_err());
+    assert!(reader.read(second.path()).is_err());
+    assert_eq!(reader.read(first.path())?.0, first.world_id());
+    Ok(())
+}
+
+#[test]
 fn test_should_load_manifest_and_registry_from_one_commit() -> anyhow::Result<()> {
     use std::sync::{Arc, Barrier};
 

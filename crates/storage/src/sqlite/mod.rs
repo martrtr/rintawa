@@ -42,6 +42,29 @@ thread_local! {
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Read-only inspection for a single catalog scan. Reuse only the validation
+/// of identical registry rows, never a World identity, manifest or connection.
+#[derive(Default)]
+pub struct WorldCatalogReader {
+    validated: Vec<query::RegistryRow>,
+}
+
+impl WorldCatalogReader {
+    /// Reads the current manifest and identity with the usual session checks.
+    ///
+    /// # Errors
+    /// Returns an error for invalid files, schema, registry or metadata.
+    pub fn read(&mut self, path: &Path) -> StorageResult<(WorldId, WorldManifest)> {
+        let path = validate_existing_file(path)?;
+        let (id, manifest, rows) = SqliteWorldStorage::inspect(&path, query::registry_rows)?;
+        if rows != self.validated {
+            query::compile_registry(rows.iter().cloned().map(Ok))?;
+            self.validated = rows;
+        }
+        Ok((id, manifest))
+    }
+}
+
 /// One exclusively borrowed read-only connection. A snapshot retains it
 /// until dropped; only an autocommit connection can re-enter the idle slot.
 /// Weak ownership ensures a surviving snapshot cannot retain the storage.
@@ -187,15 +210,23 @@ impl SqliteWorldStorage {
     }
 
     fn inspect_read_only(path: &Path) -> StorageResult<WorldSessionState> {
+        let (id, manifest, registry) = Self::inspect(path, query::load_registry)?;
+        Ok(WorldSessionState::restore(id, manifest, registry))
+    }
+
+    fn inspect<T>(
+        path: &Path,
+        read: impl FnOnce(&Connection) -> StorageResult<T>,
+    ) -> StorageResult<(WorldId, WorldManifest, T)> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         connection.execute_batch("BEGIN DEFERRED TRANSACTION")?;
         schema::validate_existing(&connection)?;
         let world_id = query::load_world_id(&connection)?;
         let manifest = WorldManifest::new(query::load_manifest(&connection)?);
-        let properties = query::load_registry(&connection)?;
+        let result = read(&connection)?;
         connection.execute_batch("COMMIT")?;
-        Ok(WorldSessionState::restore(world_id, manifest, properties))
+        Ok((world_id, manifest, result))
     }
 
     fn initialize_new(

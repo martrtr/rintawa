@@ -102,6 +102,30 @@ struct CreationPermissions {
     secret_read: Vec<SecretPath>,
 }
 
+// Hash and inspect independent archives concurrently for large libraries.
+// Keep descriptor memory bounded and preserve digest order. All workers join
+// before the caller can release publication locks or remove an archive.
+fn scan_archives<T: Send>(
+    digests: &[ArtifactDigest],
+    scan: impl Fn(&[ArtifactDigest]) -> HostResult<T> + Sync,
+) -> HostResult<Vec<T>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    if workers == 1 || digests.len() < 16 {
+        return Ok(vec![scan(digests)?]);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for chunk in digests.chunks(digests.len().div_ceil(workers)) {
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, || scan(chunk))?);
+        }
+        jobs.into_iter()
+            .map(|job| job.join().map_err(|_| invalid("archive scan failed"))?)
+            .collect()
+    })
+}
+
 fn descriptor(archive: &mut RtwArchive) -> HostResult<Descriptor> {
     if archive.manifest().content.to_string() != CONTENT
         || archive.manifest().entry.as_str() != "template.json"
@@ -142,30 +166,19 @@ impl HostHome {
                         .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?;
             }
         }
-        let mut scopes = vec![
-            (
-                RuntimeScopeId::new(crate::HOST_SCOPE),
-                self.profile_path.clone(),
-            ),
-            (
-                RuntimeScopeId::new(crate::DEFAULT_WORLD_SCOPE),
-                self.default_world_profile_path.clone(),
-            ),
-        ];
-        // Lock stable profile paths before reading authoritative selections.
-        for world in self.list_worlds()? {
-            scopes.push((
-                crate::world_runtime_scope_id(world.id),
-                self.world_composition_path(world.id)?,
-            ));
-        }
-        let _locks = scopes
-            .iter()
-            .map(|(_, path)| CompositionProfile::try_lock(path))
-            .collect::<HostResult<Vec<_>>>()
-            .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?;
-        for (scope, _) in &scopes {
-            let profile = self.load_composition_for_scope_locked(scope)?;
+        // Retain the locks until removal. The catalog validates every World
+        // identity once; do not reopen its database for both lock and profile.
+        let mut locks = Vec::new();
+        let mut check = |path: &Path, world: Option<WorldId>| -> HostResult<()> {
+            locks.push(
+                CompositionProfile::try_lock(path)
+                    .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?,
+            );
+            let profile = match world {
+                Some(id) => Self::load_world_profile_at(id, path)?,
+                None if path == self.profile_path => self.load_profile()?,
+                None => self.load_default_world_recipe()?,
+            };
             if profile.activations.iter().any(|a| &a.artifact == digest)
                 || profile
                     .execution_requirements
@@ -174,23 +187,35 @@ impl HostHome {
             {
                 return Err(HostError::ArtifactInUse(digest.to_string()));
             }
+            Ok(())
+        };
+        check(&self.profile_path, None)?;
+        check(&self.default_world_profile_path, None)?;
+        for world in self.list_worlds()? {
+            let path = self
+                .existing_world_directory(world.id)?
+                .join(crate::WORLD_COMPOSITION_FILE);
+            check(&path, Some(world.id))?;
         }
         let _archives = self.store.lock_publication()?;
-        for other in self.store.digests_bounded(10_000)? {
-            if &other == digest {
-                continue;
-            }
-            let archive = self.store.open_inventory_artifact(&other)?;
-            if archive.manifest().content.to_string() == CONTENT {
-                let data = descriptor(&mut self.store.open_artifact(&other)?)?;
-                if data.components.iter().any(|s| &s.artifact == digest)
-                    || data.host_requirements.iter().any(|r| &r.artifact == digest)
-                    || data.artifacts.iter().any(|a| &a.digest == digest)
-                {
-                    return Err(HostError::ArtifactInUse(digest.to_string()));
+        scan_archives(&self.store.digests_bounded(10_000)?, |others| {
+            for other in others {
+                if other == digest {
+                    continue;
+                }
+                let archive = self.store.open_inventory_artifact(other)?;
+                if archive.manifest().content.to_string() == CONTENT {
+                    let data = descriptor(&mut self.store.open_artifact(other)?)?;
+                    if data.components.iter().any(|s| &s.artifact == digest)
+                        || data.host_requirements.iter().any(|r| &r.artifact == digest)
+                        || data.artifacts.iter().any(|a| &a.digest == digest)
+                    {
+                        return Err(HostError::ArtifactInUse(digest.to_string()));
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         if !self.store.remove_unleased(digest)? {
             return Err(HostError::ArtifactInUse(digest.to_string()));
         }
@@ -255,44 +280,49 @@ impl HostHome {
     }
     /// Lists validated installed templates without activating their packages.
     pub fn list_templates(&self) -> HostResult<Vec<TemplateSummary>> {
-        let mut result = Vec::new();
-        for digest in self.store.digests()? {
-            let mut archive = self.store.open_artifact(&digest)?;
-            if archive.manifest().content.to_string() == CONTENT {
-                match descriptor(&mut archive) {
-                    Ok(data) => {
-                        let invalid_reason = self.check_host_requirements(&data).err().map(|_| {
-                            "Required exact Host runtime is not installed or enabled".to_owned()
-                        });
-                        result.push(TemplateSummary {
-                            digest,
-                            name: data.name,
-                            description: data.description,
-                            invalid_reason,
-                        });
-                    }
-                    Err(error) => {
-                        let mut reason = error.to_string();
-                        let boundary = reason
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .take_while(|index| *index <= 2048)
-                            .last()
-                            .unwrap_or(0);
-                        if reason.len() > 2048 {
-                            reason.truncate(boundary);
+        let batches = scan_archives(&self.store.digests()?, |digests| {
+            let mut result = Vec::new();
+            for digest in digests {
+                let mut archive = self.store.open_artifact(digest)?;
+                if archive.manifest().content.to_string() == CONTENT {
+                    match descriptor(&mut archive) {
+                        Ok(data) => {
+                            let invalid_reason =
+                                self.check_host_requirements(&data).err().map(|_| {
+                                    "Required exact Host runtime is not installed or enabled"
+                                        .to_owned()
+                                });
+                            result.push(TemplateSummary {
+                                digest: digest.clone(),
+                                name: data.name,
+                                description: data.description,
+                                invalid_reason,
+                            });
                         }
-                        result.push(TemplateSummary {
-                            digest,
-                            name: "Invalid template".into(),
-                            description: String::new(),
-                            invalid_reason: Some(reason),
-                        });
+                        Err(error) => {
+                            let mut reason = error.to_string();
+                            let boundary = reason
+                                .char_indices()
+                                .map(|(index, _)| index)
+                                .take_while(|index| *index <= 2048)
+                                .last()
+                                .unwrap_or(0);
+                            if reason.len() > 2048 {
+                                reason.truncate(boundary);
+                            }
+                            result.push(TemplateSummary {
+                                digest: digest.clone(),
+                                name: "Invalid template".into(),
+                                description: String::new(),
+                                invalid_reason: Some(reason),
+                            });
+                        }
                     }
                 }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })?;
+        Ok(batches.into_iter().flatten().collect())
     }
     /// Returns validated template metadata, including exact requests for review.
     pub fn template_info(&self, digest: &ArtifactDigest) -> HostResult<String> {
