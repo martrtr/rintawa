@@ -440,12 +440,16 @@ pub trait WorldSessionAccess: Send + Sync {
     /// Lists persistent worlds together with current/pending runtime lifecycle state.
     fn list_worlds(&self) -> HostAccessResult<Vec<WorldSessionSummary>>;
 
-    /// Bounded inert JSON catalog of installed immutable templates.
+    /// Inert JSON catalog of installed immutable templates.
     fn list_templates(&self) -> HostAccessResult<String> {
         Err(HostAccessError::Unavailable)
     }
     /// Exact inert template descriptor JSON for permission review.
     fn template_info(&self, _digest: &str) -> HostAccessResult<String> {
+        Err(HostAccessError::Unavailable)
+    }
+    /// Validated components, requested grants and Host requirements for an exact digest.
+    fn template_review(&self, _digest: &str) -> HostAccessResult<String> {
         Err(HostAccessError::Unavailable)
     }
     /// Atomically creates an independent World from an installed exact template.

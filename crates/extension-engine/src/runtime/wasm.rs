@@ -90,6 +90,10 @@ mod bindings {
         with: {
             "rintawa:engine/execution-targets/artifact-source":
                 crate::artifact_host::OwnedRtwComponentSource,
+            "rintawa:engine/execution-targets/retained-artifact":
+                crate::artifact_host::RetainedArtifact,
+            "rintawa:engine/execution-targets/artifact-reader":
+                rintawa_artifacts::RtwEntryReader,
         },
     });
 }
@@ -104,6 +108,10 @@ mod target_provider_bindings {
         with: {
             "rintawa:engine/execution-targets/artifact-source":
                 crate::artifact_host::OwnedRtwComponentSource,
+            "rintawa:engine/execution-targets/retained-artifact":
+                crate::artifact_host::RetainedArtifact,
+            "rintawa:engine/execution-targets/artifact-reader":
+                rintawa_artifacts::RtwEntryReader,
         },
     });
 }
@@ -151,8 +159,8 @@ use bindings::rintawa::engine::{
         Error as CompositionError, Host as CompositionHost,
     },
     execution_targets::{
-        ArtifactError as TargetArtifactError, Host as ExecutionTargetsHost, HostArtifactSource,
-        RegistrationError as TargetRegistrationError,
+        ArtifactError as TargetArtifactError, Host as ExecutionTargetsHost, HostArtifactReader,
+        HostArtifactSource, HostRetainedArtifact, RegistrationError as TargetRegistrationError,
     },
     host::{ClockError, Host as HostOperations, LogLevel, RandomError},
     http_fetch::{Error as HttpFetchError, Host as HttpFetchHost, Response as WitHttpResponse},
@@ -306,6 +314,7 @@ pub struct WasmHostState {
     world_data_access_active: bool,
     world_data_tickets: HashMap<u64, OwnedWorldDataTicket>,
     resource_limits: budget::LinearMemoryLimiter,
+    target_readers: usize,
     resource_table: ResourceTable,
 }
 
@@ -489,6 +498,7 @@ impl WasmHostState {
             world_data_access_active: false,
             world_data_tickets: HashMap::new(),
             resource_limits: budget::LinearMemoryLimiter::new(budget, pair, memory),
+            target_readers: 0,
             resource_table: ResourceTable::new(),
         }
     }
@@ -1146,7 +1156,98 @@ impl ExecutionTargetsHost for WasmHostState {
     }
 }
 
+impl HostRetainedArtifact for WasmHostState {
+    fn open(
+        &mut self,
+        source: Resource<crate::artifact_host::RetainedArtifact>,
+        path: String,
+    ) -> Result<(Resource<rintawa_artifacts::RtwEntryReader>, u64), TargetArtifactError> {
+        // Bound simultaneous decompressors, independently of file and package sizes.
+        if self.target_readers >= 64 {
+            return Err(TargetArtifactError::Unavailable);
+        }
+        let path =
+            rintawa_artifacts::ArtifactPath::parse(path).map_err(map_target_artifact_error)?;
+        let archive = self
+            .resource_table
+            .get(&source)
+            .ok()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(TargetArtifactError::Unavailable)?;
+        let reader = archive
+            .lock()
+            .map_err(|_| TargetArtifactError::Unavailable)?
+            .open_entry(&path)
+            .map_err(map_target_artifact_error)?;
+        let size = reader.remaining();
+        let handle = self
+            .resource_table
+            .push(reader)
+            .map_err(|_| TargetArtifactError::Unavailable)?;
+        self.target_readers += 1;
+        Ok((handle, size))
+    }
+    fn drop(
+        &mut self,
+        source: Resource<crate::artifact_host::RetainedArtifact>,
+    ) -> wasmtime::Result<()> {
+        self.resource_table.delete(source)?;
+        Ok(())
+    }
+}
+
+impl HostArtifactReader for WasmHostState {
+    fn read(
+        &mut self,
+        reader: Resource<rintawa_artifacts::RtwEntryReader>,
+        maximum_bytes: u32,
+    ) -> Result<Vec<u8>, TargetArtifactError> {
+        let maximum = maximum_bytes as usize;
+        if maximum == 0
+            || maximum
+                > self
+                    .max_host_message_bytes
+                    .min(self.max_artifact_read_bytes)
+        {
+            return Err(TargetArtifactError::MessageTooLarge);
+        }
+        let stream = self
+            .resource_table
+            .get_mut(&reader)
+            .map_err(|_| TargetArtifactError::Unavailable)?;
+        let mut chunk = vec![0; stream.remaining().min(maximum as u64) as usize];
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|_| TargetArtifactError::Unavailable)?;
+        chunk.truncate(n);
+        Ok(chunk)
+    }
+    fn drop(
+        &mut self,
+        reader: Resource<rintawa_artifacts::RtwEntryReader>,
+    ) -> wasmtime::Result<()> {
+        self.resource_table.delete(reader)?;
+        self.target_readers -= 1;
+        Ok(())
+    }
+}
+
 impl HostArtifactSource for WasmHostState {
+    fn retain(
+        &mut self,
+        source: Resource<crate::artifact_host::OwnedRtwComponentSource>,
+    ) -> Result<Resource<crate::artifact_host::RetainedArtifact>, TargetArtifactError> {
+        let lease = self
+            .resource_table
+            .get(&source)
+            .ok()
+            .and_then(crate::artifact_host::OwnedRtwComponentSource::retain)
+            .ok_or(TargetArtifactError::Unavailable)?;
+        self.resource_table
+            .push(lease)
+            .map_err(|_| TargetArtifactError::Unavailable)
+    }
+
     fn paths(
         &mut self,
         source: Resource<crate::artifact_host::OwnedRtwComponentSource>,

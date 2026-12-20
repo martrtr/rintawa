@@ -1107,7 +1107,12 @@ impl ArtifactStoreAccess for LocalHostAccess {
                         }
                         row.content = Some(content.clone());
                         let path = archive.manifest().entry.clone();
-                        let metadata = archive.read_with_limit(&path, 64 * 1024);
+                        let limit = if content == "rintawa.world-template@1" {
+                            crate::templates::descriptor_limit()
+                        } else {
+                            64 * 1024
+                        };
+                        let metadata = archive.read_with_limit(&path, limit);
                         match metadata {
                             Ok(bytes) if content == "rintawa.extension@1" => {
                                 let manifest = std::str::from_utf8(&bytes)
@@ -1157,13 +1162,18 @@ impl ArtifactStoreAccess for LocalHostAccess {
                                 }
                             }
                             Ok(bytes) if content == "rintawa.world-template@1" => {
-                                row.name = serde_json::from_slice::<serde_json::Value>(&bytes)
+                                #[derive(serde::Deserialize)]
+                                struct Title {
+                                    name: String,
+                                }
+                                row.name = serde_json::from_slice::<Title>(&bytes)
                                     .ok()
-                                    .and_then(|v| {
-                                        v["name"]
-                                            .as_str()
-                                            .filter(|s| s.len() <= 128)
-                                            .map(str::to_string)
+                                    .filter(|title| {
+                                        !title.name.is_empty() && title.name.len() <= 256
+                                    })
+                                    .map(|mut title| {
+                                        title.name.truncate(title.name.floor_char_boundary(128));
+                                        title.name
                                     });
                                 if row.name.is_none() {
                                     row.error = Some("invalid template metadata".into());
@@ -1362,25 +1372,19 @@ impl WorldSessionAccess for LocalHostAccess {
             .home()?
             .list_templates()
             .map_err(map_host_access_error)?;
-        let rows: Vec<_> = rows.into_iter().map(|row| serde_json::json!({
-            "digest":row.digest.to_string(),"name":row.name,"description":row.description,"invalidReason":row.invalid_reason
-        })).collect();
-        let text = serde_json::to_string(&rows).map_err(|_| HostAccessError::Unavailable)?;
-        if text.len() > 64 * 1024 {
-            return Err(HostAccessError::MessageTooLarge);
-        }
-        Ok(text)
+        serde_json::to_string(&rows).map_err(|_| HostAccessError::Unavailable)
     }
     fn template_info(&self, digest: &str) -> HostAccessResult<String> {
         let digest = ArtifactDigest::parse(digest).map_err(|_| HostAccessError::InvalidDigest)?;
-        let text = self
-            .home()?
+        self.home()?
             .template_info(&digest)
-            .map_err(map_host_access_error)?;
-        if text.len() > 64 * 1024 {
-            return Err(HostAccessError::MessageTooLarge);
-        }
-        Ok(text)
+            .map_err(map_host_access_error)
+    }
+    fn template_review(&self, digest: &str) -> HostAccessResult<String> {
+        let digest = ArtifactDigest::parse(digest).map_err(|_| HostAccessError::InvalidDigest)?;
+        self.home()?
+            .template_review(&digest)
+            .map_err(map_host_access_error)
     }
     fn create_from_template(
         &self,

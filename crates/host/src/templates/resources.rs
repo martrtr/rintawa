@@ -1,7 +1,7 @@
 //! Exact declared schema ownership and AssetRef closure.
 use crate::templates::{
-    AssetEncoding, Descriptor, JSON_LIMIT, PORTABILITY, Portability, Ref, asset_key, component,
-    invalid, json,
+    AssetEncoding, Descriptor, PORTABILITY, PORTABILITY_LIMIT, Portability, Ref, asset_key,
+    component, invalid,
 };
 use crate::{HostHome, HostResult};
 use rintawa_artifacts::{ArtifactPath, AssetRef};
@@ -23,7 +23,9 @@ impl HostHome {
             if !archive.contains(&path) {
                 continue;
             }
-            let metadata: Portability = json(&archive.read_with_limit(&path, JSON_LIMIT)?)?;
+            let metadata: Portability =
+                Portability::parse(&archive.read_with_limit(&path, PORTABILITY_LIMIT)?)
+                    .map_err(invalid)?;
             metadata.validate().map_err(invalid)?;
             for declaration in metadata.properties {
                 let _ = component(

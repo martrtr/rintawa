@@ -31,6 +31,54 @@ fn test_scope_id() -> RuntimeScopeId {
 }
 
 #[test]
+fn retained_artifact_expires_with_component_even_for_open_readers() {
+    use crate::artifact_host::RtwComponentSource;
+    use rintawa_artifacts::{RtwArchive, RtwLimits};
+    use wasmtime::component::Resource;
+
+    let mut state = WasmHostState::new(ComponentId::new("provider"));
+    let mut archive = RtwArchive::open(
+        "tests/fixtures/transport/documents.rtw",
+        RtwLimits::default(),
+    )
+    .unwrap();
+    let path = archive.manifest().entry.clone();
+    let source = RtwComponentSource::new(&mut archive, &path)
+        .fork_owned()
+        .unwrap();
+    let handle = state.resource_table.push(source).unwrap();
+    let borrow = || Resource::new_borrow(handle.rep());
+    let view = HostArtifactSource::retain(&mut state, borrow()).unwrap();
+    assert!(HostArtifactSource::retain(&mut state, borrow()).is_err());
+    let lease = state
+        .resource_table
+        .delete(handle)
+        .unwrap()
+        .into_lease()
+        .unwrap();
+    let open = |state: &mut WasmHostState, path: &str| {
+        HostRetainedArtifact::open(state, Resource::new_borrow(view.rep()), path.into())
+    };
+    assert!(matches!(
+        open(&mut state, "../notes.txt"),
+        Err(TargetArtifactError::InvalidPath)
+    ));
+    let (reader, len) = open(&mut state, "notes.txt").unwrap();
+    assert_eq!(len, 14);
+    let read = |state: &mut WasmHostState, size| {
+        HostArtifactReader::read(state, Resource::new_borrow(reader.rep()), size)
+    };
+    assert!(read(&mut state, u32::MAX).is_err());
+    assert_eq!(read(&mut state, 3).unwrap().len(), 3);
+    drop(lease);
+    assert!(read(&mut state, 2).is_err());
+    assert!(open(&mut state, "notes.txt").is_err());
+    HostArtifactReader::drop(&mut state, reader).unwrap();
+    HostRetainedArtifact::drop(&mut state, view).unwrap();
+    assert_eq!(state.target_readers, 0);
+}
+
+#[test]
 fn administrative_owner_commands_require_both_capabilities_and_baseline_scope() {
     for scope in ["host", "world:01a22377-6b7a-7230-a4c6-eb013c90ace1"] {
         let secrets = SecretManager::with_vault(Arc::new(InMemorySecretVault::default()));

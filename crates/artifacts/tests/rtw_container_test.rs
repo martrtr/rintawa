@@ -1,6 +1,9 @@
 //! Integration tests for bounded RTW container packing and validation.
 
-use std::{fs, io::Write};
+use std::{
+    fs,
+    io::{Read, Write},
+};
 
 use anyhow::Result;
 use rintawa_artifacts::{
@@ -46,6 +49,65 @@ fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) -> Result<()> {
         writer.write_all(bytes)?;
     }
     writer.finish()?;
+    Ok(())
+}
+
+#[test]
+fn entry_streams_are_independent_and_revoked_with_the_archive() -> Result<()> {
+    let root = TempDir::new()?;
+    let file = root.path().join("stream.rtw");
+    let path = ArtifactPath::parse("assets/data.txt")?;
+    let empty = ArtifactPath::parse("empty")?;
+    for method in [RtwCompression::Stored, RtwCompression::Deflated] {
+        let mut entries = memory_entries()?;
+        entries.push(RtwPackEntry::new(empty.clone(), b""));
+        fs::write(
+            &file,
+            pack_entries_with_compression(
+                &example_manifest("manifest.toml")?,
+                entries,
+                RtwLimits::default(),
+                method,
+            )?,
+        )?;
+        let mut archive = RtwArchive::open(&file, RtwLimits::default())?;
+        assert_eq!(archive.open_entry(&empty)?.read(&mut [0])?, 0);
+        let mut first = archive.open_entry(&path)?;
+        let mut second = archive.open_entry(&path)?;
+        let mut prefix = [0; 4];
+        first.read_exact(&mut prefix)?;
+        assert_eq!(&prefix, b"port");
+        assert_eq!(first.remaining(), 5);
+        assert_eq!(archive.read(&path)?, b"portable\n");
+        let mut data = Vec::new();
+        second.read_to_end(&mut data)?;
+        assert_eq!(data, b"portable\n");
+        drop(archive);
+        assert!(first.read(&mut prefix).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn entry_stream_rejects_corruption_before_returning_the_last_byte() -> Result<()> {
+    let root = TempDir::new()?;
+    let file = root.path().join("corrupt.rtw");
+    let mut bytes = pack_entries_with_compression(
+        &example_manifest("manifest.toml")?,
+        memory_entries()?,
+        RtwLimits::default(),
+        RtwCompression::Stored,
+    )?;
+    let offset = bytes.windows(8).position(|s| s == b"portable").unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&file, bytes)?;
+    let mut archive = RtwArchive::open(&file, RtwLimits::default())?;
+    let mut reader = archive.open_entry(&ArtifactPath::parse("assets/data.txt")?)?;
+    reader.read_exact(&mut [0; 8])?;
+    assert_eq!(
+        reader.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
     Ok(())
 }
 
@@ -113,6 +175,10 @@ fn test_should_pack_and_stream_zip64_entry_larger_than_four_gib() -> Result<()> 
         Err(RtwError::EntryTooLarge { .. })
     ));
     assert_eq!(archive.copy_to(&path, &mut std::io::sink(), size)?, size);
+    assert_eq!(
+        std::io::copy(&mut archive.open_entry(&path)?, &mut std::io::sink())?,
+        size
+    );
     Ok(())
 }
 

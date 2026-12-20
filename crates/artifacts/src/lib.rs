@@ -15,7 +15,7 @@ mod store;
 
 pub use archive::{
     ArtifactEntry, MAX_BUFFERED_ENTRY_BYTES, MAX_RTW_ARCHIVE_BYTES, MAX_RTW_EXPANDED_BYTES,
-    RtwArchive, RtwLimits,
+    RtwArchive, RtwEntryReader, RtwLimits,
 };
 pub use asset::{
     AssetDigest, AssetError, AssetImport, AssetMediaType, AssetRef, AssetResult, AssetStore,

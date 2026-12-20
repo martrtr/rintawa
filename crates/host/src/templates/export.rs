@@ -2,7 +2,7 @@
 use crate::templates::publication::Stage;
 use crate::templates::{
     Asset, Authoritative, Composition, Descriptor, Embedded, Grant, HostRequirement, Preferred,
-    Ref, Slot, invalid, json, recipe,
+    Ref, Slot, descriptor_limit, invalid, recipe,
 };
 use crate::world_runtime_scope_id;
 use crate::{CompositionProfile, HostHome, HostResult, WORLD_COMPOSITION_FILE, WorldMetadata};
@@ -175,10 +175,10 @@ impl HostHome {
             data.artifacts.push(Embedded { digest, path });
         }
         data.validate().map_err(invalid)?;
-        let descriptor =
-            serde_json::to_vec_pretty(&data).map_err(|error| invalid(error.to_string()))?;
-        // Keep output consumable by the same parser; fail before publishing an oversized descriptor.
-        let _: Descriptor = json(&descriptor)?;
+        let descriptor = serde_json::to_vec(&data).map_err(|error| invalid(error.to_string()))?;
+        if descriptor.len() as u64 > descriptor_limit() {
+            return Err(invalid("template descriptor exceeds RTW metadata budget"));
+        }
         std::fs::write(layout.join("template.json"), descriptor)?;
         std::fs::write(
             layout.join("rtw.toml"),

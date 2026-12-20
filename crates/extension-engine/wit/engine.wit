@@ -693,6 +693,11 @@ interface world-sessions {
     append-package-upload: func(handle: u64, offset: u64, bytes: list<u8>) -> result<u64, error>;
     finish-package-upload: func(handle: u64) -> result<_, error>;
     begin-world-export: func(world-id: string) -> result<u64, error>;
+    /// JSON snapshot of the catalog, permission review, or full exact descriptor.
+    /// Review includes components, requestedGrants and hostRequirements.
+    /// Requires world-session-read in Host. Poll, read and close as a package transfer.
+    variant template-metadata { catalog, review(string), descriptor(string) }
+    begin-template-metadata: func(source: template-metadata) -> result<u64, error>;
     poll-package-transfer: func(handle: u64) -> result<transfer-status, error>;
     read-package-transfer: func(handle: u64, offset: u64, maximum-bytes: u32) -> result<list<u8>, error>;
     close-package-transfer: func(handle: u64) -> result<_, error>;
@@ -1022,8 +1027,23 @@ interface execution-targets {
         /// Resolves an entry relative to another file in the same artifact.
         resolve-relative: func(base-file: string, entry: string) -> result<string, artifact-error>;
 
+        /// Retain a read-only view for the lifetime of this loaded component.
+        /// At most one view per source. The borrowed source still expires on return.
+        retain: func() -> result<retained-artifact, artifact-error>;
+
         /// Reads one canonical regular file with host-owned archive limits.
         read: func(path: string) -> result<list<u8>, artifact-error>;
+    }
+
+    /// Revoked when the component is unloaded or loading fails.
+    resource retained-artifact {
+        /// Opens one canonical regular file and returns its uncompressed byte length.
+        open: func(path: string) -> result<tuple<artifact-reader, u64>, artifact-error>;
+    }
+
+    resource artifact-reader {
+        /// Read the next bounded chunk. Empty means EOF. Drop on failure or cancellation.
+        read: func(maximum-bytes: u32) -> result<list<u8>, artifact-error>;
     }
 
     /// Failure while using the bounded artifact view.

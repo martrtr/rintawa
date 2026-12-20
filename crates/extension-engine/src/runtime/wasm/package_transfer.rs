@@ -1,6 +1,8 @@
 //! Bounded, activation-owned RTW staging. Heavy validation/export never runs in guest.
 use crate::execution_context::ExecutionContext;
-use crate::runtime::wasm::bindings::rintawa::engine::world_sessions::TransferStatus;
+use crate::runtime::wasm::bindings::rintawa::engine::world_sessions::{
+    TemplateMetadata, TransferStatus,
+};
 use crate::runtime::wasm::{RuntimeContextError, WasmHostState, WorldSessionError};
 use rintawa_sdk::runtime_permissions::RuntimePermission;
 use std::{
@@ -59,6 +61,7 @@ enum Phase {
 }
 pub(super) struct Transfer {
     pub(super) context: ExecutionContext,
+    permission: RuntimePermission,
     permit: Arc<Permit>,
     touched: Instant,
     phase: Phase,
@@ -79,10 +82,7 @@ fn reason(mut value: String) -> String {
     value
 }
 impl WasmHostState {
-    fn transfer_context(
-        &mut self,
-        permission: bool,
-    ) -> Result<ExecutionContext, WorldSessionError> {
+    fn transfer_context(&mut self) -> Result<ExecutionContext, WorldSessionError> {
         if !self.host_access_active {
             return Err(WorldSessionError::AccessNotActive);
         }
@@ -96,25 +96,27 @@ impl WasmHostState {
         if context.scope.as_str() != "host" {
             return Err(WorldSessionError::PermissionDenied);
         }
-        if permission {
-            match self.runtime_permission_owner(RuntimePermission::WorldSessionWrite) {
-                Ok(_) => {}
-                Err(super::RuntimePermissionCheck::Denied) => {
-                    self.package_transfers.retain(|_, t| t.context != context);
-                    return Err(WorldSessionError::PermissionDenied);
-                }
-                Err(_) => return Err(WorldSessionError::Unavailable),
-            }
-        }
         self.package_transfers.retain(|_, t| !t.expired());
         Ok(context)
     }
     fn transfer_get(&mut self, handle: u64) -> Result<&mut Transfer, WorldSessionError> {
-        let context = self.transfer_context(true)?;
+        let context = self.transfer_context()?;
+        let permission = self
+            .package_transfers
+            .get(&handle)
+            .filter(|t| t.context == context)
+            .ok_or(WorldSessionError::NotFound)?
+            .permission;
+        if let Err(error) = self.require_world_session_permission(permission) {
+            if matches!(error, WorldSessionError::PermissionDenied) {
+                self.package_transfers
+                    .retain(|_, t| t.context != context || t.permission != permission);
+            }
+            return Err(error);
+        }
         let transfer = self
             .package_transfers
             .get_mut(&handle)
-            .filter(|t| t.context == context)
             .ok_or(WorldSessionError::NotFound)?;
         transfer.touched = Instant::now();
         Ok(transfer)
@@ -122,6 +124,7 @@ impl WasmHostState {
     fn transfer_insert(
         &mut self,
         phase: Phase,
+        permission: RuntimePermission,
         permit: Arc<Permit>,
         context: ExecutionContext,
     ) -> Result<u64, WorldSessionError> {
@@ -134,6 +137,7 @@ impl WasmHostState {
             handle,
             Transfer {
                 context,
+                permission,
                 permit,
                 touched: Instant::now(),
                 phase,
@@ -169,7 +173,8 @@ impl WasmHostState {
         Ok(())
     }
     pub(super) fn transfer_upload(&mut self, size: u64) -> Result<u64, WorldSessionError> {
-        let context = self.transfer_context(true)?;
+        let context = self.transfer_context()?;
+        self.require_world_session_permission(RuntimePermission::WorldSessionWrite)?;
         self.consume_world_session_mutation_budget()?;
         if size == 0 || size > rintawa_artifacts::RtwLimits::default().max_archive_bytes {
             return Err(WorldSessionError::MessageTooLarge);
@@ -190,6 +195,7 @@ impl WasmHostState {
                 expected: size,
                 written: 0,
             }),
+            RuntimePermission::WorldSessionWrite,
             permit,
             context,
         )
@@ -245,11 +251,47 @@ impl WasmHostState {
         })
     }
     pub(super) fn transfer_export(&mut self, world_id: String) -> Result<u64, WorldSessionError> {
-        let context = self.transfer_context(true)?;
+        let context = self.transfer_context()?;
+        self.require_world_session_permission(RuntimePermission::WorldSessionWrite)?;
         self.consume_world_session_mutation_budget()?;
         if !uuid::Uuid::parse_str(&world_id).is_ok_and(|id| id.to_string() == world_id) {
             return Err(WorldSessionError::InvalidWorldId);
         }
+        let access = self.host_access.world_sessions.clone();
+        self.transfer_download(context, RuntimePermission::WorldSessionWrite, move |path| {
+            access.export_world_file(&world_id, path)
+        })
+    }
+
+    pub(super) fn transfer_metadata(
+        &mut self,
+        source: TemplateMetadata,
+    ) -> Result<u64, WorldSessionError> {
+        let context = self.transfer_context()?;
+        self.require_world_session_permission(RuntimePermission::WorldSessionRead)?;
+        if let TemplateMetadata::Review(digest) | TemplateMetadata::Descriptor(digest) = &source
+            && rintawa_artifacts::ArtifactDigest::parse(digest).is_err()
+        {
+            return Err(WorldSessionError::Rejected);
+        }
+        let access = self.host_access.world_sessions.clone();
+        self.transfer_download(context, RuntimePermission::WorldSessionRead, move |path| {
+            let snapshot = match source {
+                TemplateMetadata::Catalog => access.list_templates(),
+                TemplateMetadata::Review(digest) => access.template_review(&digest),
+                TemplateMetadata::Descriptor(digest) => access.template_info(&digest),
+            }
+            .map_err(|e| format!("template metadata unavailable: {e:?}"))?;
+            std::fs::write(path, snapshot).map_err(|e| e.to_string())
+        })
+    }
+
+    fn transfer_download(
+        &mut self,
+        context: ExecutionContext,
+        permission: RuntimePermission,
+        write: impl FnOnce(&std::path::Path) -> Result<(), String> + Send + 'static,
+    ) -> Result<u64, WorldSessionError> {
         let permit = Permit::acquire()?;
         let (directory, lease) = self
             .host_access
@@ -258,17 +300,17 @@ impl WasmHostState {
             .map_err(|_| WorldSessionError::Unavailable)?;
         let handle = self.transfer_insert(
             Phase::Failed("package worker unavailable".into()),
+            permission,
             permit,
             context,
         )?;
-        let access = self.host_access.world_sessions.clone();
         let started = self.transfer_spawn(handle, move || {
-            let path = directory.path().join("world.rtw");
-            access.export_world_file(&world_id, &path)?;
+            let path = directory.path().join("download");
+            write(&path)?;
             let file = File::open(path).map_err(|e| e.to_string())?;
             let size = file.metadata().map_err(|e| e.to_string())?.len();
             if size == 0 || size > rintawa_artifacts::RtwLimits::default().max_archive_bytes {
-                return Err("export exceeds RTW archive limit".into());
+                return Err("download exceeds transfer limit".into());
             }
             Ok(Completed::Download {
                 _directory: directory,
@@ -332,7 +374,7 @@ impl WasmHostState {
         Ok(bytes)
     }
     pub(super) fn transfer_close(&mut self, handle: u64) -> Result<(), WorldSessionError> {
-        let context = self.transfer_context(false)?;
+        let context = self.transfer_context()?;
         if !self
             .package_transfers
             .get(&handle)
@@ -369,6 +411,9 @@ mod tests {
         installed: AtomicUsize,
     }
     impl WorldSessionAccess for Files {
+        fn list_templates(&self) -> HostAccessResult<String> {
+            Ok("a".repeat(CHUNK * 3 + 1))
+        }
         fn package_staging(&self) -> Result<(TempDir, File), String> {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let lock = File::create(dir.path().join("owner.lock")).map_err(|e| e.to_string())?;
@@ -431,6 +476,47 @@ mod tests {
         s.begin_guest_execution();
         s
     }
+    // Exercise in the same test as uploads to share the process-wide permit budget.
+    fn check_metadata(s: &mut WasmHostState) {
+        let owner = s.registered_owner().unwrap();
+        assert!(matches!(
+            WorldSessionsHost::begin_template_metadata(s, TemplateMetadata::Catalog),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        s.runtime_permissions
+            .grant(owner.clone(), RuntimePermission::WorldSessionRead)
+            .unwrap();
+        assert!(matches!(
+            WorldSessionsHost::begin_template_metadata(
+                s,
+                TemplateMetadata::Review("invalid".into())
+            ),
+            Err(WorldSessionError::Rejected)
+        ));
+        let id = WorldSessionsHost::begin_template_metadata(s, TemplateMetadata::Catalog).unwrap();
+        assert!(
+            matches!(terminal(s, id), TransferStatus::Download(n) if n == (CHUNK * 3 + 1) as u64)
+        );
+        assert_eq!(
+            WorldSessionsHost::read_package_transfer(s, id, (CHUNK * 3) as u64, 32).unwrap(),
+            b"a"
+        );
+        assert!(matches!(
+            WorldSessionsHost::append_package_upload(s, id, 0, vec![1]),
+            Err(WorldSessionError::Rejected)
+        ));
+        assert!(matches!(
+            WorldSessionsHost::begin_package_upload(s, 1),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        s.runtime_permissions
+            .revoke_component(&owner, &s.transport.contexts);
+        assert!(matches!(
+            WorldSessionsHost::read_package_transfer(s, id, 0, 1),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        assert!(s.package_transfers.is_empty());
+    }
     fn grant(s: &mut WasmHostState) {
         s.runtime_permissions
             .grant(
@@ -467,6 +553,7 @@ mod tests {
             WorldSessionsHost::begin_package_upload(&mut s, 1),
             Err(WorldSessionError::PermissionDenied)
         ));
+        check_metadata(&mut s);
         grant(&mut s);
         let mut other = state(files.clone(), "two", "host");
         grant(&mut other);

@@ -5,10 +5,9 @@ use std::collections::{HashMap, HashSet};
 use rintawa_artifacts::{ArtifactDigest, ArtifactPath, AssetRef};
 use rintawa_extension_engine::validate_transport_point;
 use rintawa_sdk::{runtime_permissions::RuntimePermission, world::SchemaKey};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,35 +136,43 @@ pub(super) enum AssetEncoding {
     BrowserV1,
 }
 
-pub(super) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    if bytes.len() > MAX_JSON_BYTES {
-        return Err("template JSON exceeds 1 MiB".into());
-    }
-    let parsed: Value = rintawa_sdk::json::decode_unique(bytes).map_err(|e| e.to_string())?;
-    fn depth(value: &Value, level: usize) -> Result<(), String> {
-        if level > MAX_DEPTH {
-            return Err("template JSON exceeds nesting depth 32".into());
+impl Portability {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > super::PORTABILITY_LIMIT {
+            return Err("portability metadata exceeds 1 MiB".into());
         }
-        match value {
-            Value::Array(values) => {
-                for value in values {
-                    depth(value, level + 1)?;
-                }
+        let parsed: Value = rintawa_sdk::json::decode_unique(bytes).map_err(|e| e.to_string())?;
+        fn depth(value: &Value, level: usize) -> Result<(), String> {
+            if level > MAX_DEPTH {
+                return Err("template JSON exceeds nesting depth 32".into());
             }
-            Value::Object(values) => {
-                for value in values.values() {
-                    depth(value, level + 1)?;
+            match value {
+                Value::Array(values) => {
+                    for value in values {
+                        depth(value, level + 1)?;
+                    }
                 }
+                Value::Object(values) => {
+                    for value in values.values() {
+                        depth(value, level + 1)?;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            Ok(())
         }
-        Ok(())
+        depth(&parsed, 0)?;
+        serde_json::from_value(parsed).map_err(|e| e.to_string())
     }
-    depth(&parsed, 0)?;
-    serde_json::from_value(parsed).map_err(|e| e.to_string())
 }
 
 impl Descriptor {
+    // All nested records are typed and deny unknown and duplicate fields.
+    // Avoid materializing a second, untyped JSON tree for the entire asset index.
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.format != 1 {
             return Err("unsupported template descriptor format".into());

@@ -161,3 +161,60 @@ runtime = ["composition-read"]
     );
     Ok(())
 }
+
+#[test]
+fn sizable_template_metadata_keeps_inventory_and_permission_review_complete() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let access = LocalHostAccess::new(
+        home.root(),
+        UserResourceRuntimeControl::default(),
+        WorldSessionRuntimeControl::default(),
+        WorldDataRuntimeControl::default(),
+    );
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let assets: Vec<_> = (0..8000).map(|id| serde_json::json!({
+        "reference":{"digest":format!("sha256:{id:064x}"),"size":3,"media_type":"image/png"},
+        "path":format!("assets/{id}.png")
+    })).collect();
+    let grants: Vec<_> = (0..1000).map(|id| serde_json::json!({
+        "slot":"story","componentId":format!("component-{id}"),"permission":"background-task"
+    })).collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "format":1,"name":"Large 世界","components":[{"slot":"story","artifact":digest,"enabled":true}],
+        "composition":{"requestedGrants":grants},"assets":assets,
+        "hostRequirements":[{"artifact":digest,"componentId":"runtime","target":"rintawa.runtime.web-bundle@2"}]
+    }))?;
+    assert!(bytes.len() > 1024 * 1024);
+    let path = ArtifactPath::parse("template.json")?;
+    let package = pack_entries(
+        &RtwManifest {
+            format: 1,
+            content: ContentType::parse("rintawa.world-template@1")?,
+            entry: path.clone(),
+        },
+        vec![RtwPackEntry::new(path, bytes)],
+        RtwLimits::default(),
+    )?;
+    // An inert descriptor read does not install dependencies or create a World.
+    let installed = home.artifact_store().import_bytes(&package)?;
+    let id = installed.digest().to_string();
+    let rows = access.list_rtw(None, 32).unwrap();
+    assert_eq!(rows[0].name.as_deref(), Some("Large 世界"));
+    assert_eq!(rows[0].error, None);
+    let full: serde_json::Value = serde_json::from_str(&access.template_info(&id).unwrap())?;
+    assert_eq!(full["assets"].as_array().unwrap().len(), 8000);
+    let text = access.template_review(&id).unwrap();
+    assert!(text.len() > 64 * 1024);
+    let review: serde_json::Value = serde_json::from_str(&text)?;
+    assert!(review.get("assets").is_none() && review.get("artifacts").is_none());
+    assert_eq!(review["components"], full["components"]);
+    assert_eq!(
+        review["requestedGrants"],
+        full["composition"]["requestedGrants"]
+    );
+    assert_eq!(review["hostRequirements"], full["hostRequirements"]);
+    assert!(home.list_worlds()?.is_empty());
+    Ok(())
+}

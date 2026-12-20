@@ -1,5 +1,5 @@
 //! Explicit owner-declared instance links; no arbitrary UUID/string rewriting.
-use crate::templates::{JSON_LIMIT, PORTABILITY, Portability, invalid, json};
+use crate::templates::{PORTABILITY, PORTABILITY_LIMIT, Portability, invalid};
 use crate::{ActivationRecord, HostHome, HostResult};
 use rintawa_artifacts::ArtifactPath;
 use rintawa_storage::SqliteWorldStorage;
@@ -71,7 +71,9 @@ impl HostHome {
             if !archive.contains(&path) {
                 continue;
             }
-            let metadata: Portability = json(&archive.read_with_limit(&path, JSON_LIMIT)?)?;
+            let metadata: Portability =
+                Portability::parse(&archive.read_with_limit(&path, PORTABILITY_LIMIT)?)
+                    .map_err(invalid)?;
             metadata.validate().map_err(invalid)?;
             for declaration in metadata.properties {
                 declarations.insert(declaration.key, declaration.instance_refs);

@@ -36,16 +36,20 @@ use std::{
 const WEB_TARGET: &str = "rintawa.runtime.web-bundle@2";
 const CONTENT: &str = "rintawa.world-template@1";
 const PORTABILITY: &str = "world-portability.json";
-const JSON_LIMIT: u64 = 1024 * 1024;
+const PORTABILITY_LIMIT: u64 = 1024 * 1024;
+
+// Budget a KiB per possible RTW entry for paths, digests and media metadata.
+// The limit is on the whole descriptor, not on individual rows.
+pub(crate) fn descriptor_limit() -> u64 {
+    RtwLimits::default().max_entries as u64 * 1024
+}
 fn invalid(reason: impl Into<String>) -> HostError {
     HostError::InvalidTemplate(reason.into())
 }
-fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> HostResult<T> {
-    format::parse(bytes).map_err(invalid)
-}
 
 /// An installed template is immutable package metadata, never a running World.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateSummary {
     /// Exact installed template artifact.
     pub digest: ArtifactDigest,
@@ -104,8 +108,9 @@ fn descriptor(archive: &mut RtwArchive) -> HostResult<Descriptor> {
     {
         return Err(invalid("expected rintawa.world-template@1 / template.json"));
     }
-    let data: Descriptor =
-        json(&archive.read_with_limit(&ArtifactPath::parse("template.json")?, JSON_LIMIT)?)?;
+    let bytes =
+        archive.read_with_limit(&ArtifactPath::parse("template.json")?, descriptor_limit())?;
+    let data = Descriptor::parse(&bytes).map_err(invalid)?;
     data.validate().map_err(invalid)?;
     Ok(data)
 }
@@ -293,8 +298,25 @@ impl HostHome {
     pub fn template_info(&self, digest: &ArtifactDigest) -> HostResult<String> {
         let mut archive = self.store.open_artifact(digest)?;
         let data = descriptor(&mut archive)?;
-        serde_json::to_string_pretty(&data).map_err(|error| invalid(error.to_string()))
+        serde_json::to_string(&data).map_err(|error| invalid(error.to_string()))
     }
+    pub(crate) fn template_review(&self, digest: &ArtifactDigest) -> HostResult<String> {
+        let data = descriptor(&mut self.store.open_artifact(digest)?)?;
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Review {
+            components: Vec<Slot>,
+            requested_grants: Vec<Grant>,
+            host_requirements: Vec<HostRequirement>,
+        }
+        serde_json::to_string(&Review {
+            components: data.components,
+            requested_grants: data.composition.requested_grants,
+            host_requirements: data.host_requirements,
+        })
+        .map_err(|error| invalid(error.to_string()))
+    }
+
     /// Creates a new independent World from an installed exact template revision.
     /// The approval flag covers only the listed World grants, never Host providers.
     pub fn create_world_from_template(

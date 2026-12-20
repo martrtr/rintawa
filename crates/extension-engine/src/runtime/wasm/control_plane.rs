@@ -895,6 +895,12 @@ impl WorldSessionsHost for WasmHostState {
     fn begin_world_export(&mut self, world_id: String) -> Result<u64, WorldSessionError> {
         self.transfer_export(world_id)
     }
+    fn begin_template_metadata(
+        &mut self,
+        source: super::bindings::rintawa::engine::world_sessions::TemplateMetadata,
+    ) -> Result<u64, WorldSessionError> {
+        self.transfer_metadata(source)
+    }
     fn poll_package_transfer(
         &mut self,
         handle: u64,
@@ -2192,7 +2198,7 @@ impl ScopedCompositionHost for WasmHostState {
 }
 
 impl WasmHostState {
-    fn require_world_session_permission(
+    pub(super) fn require_world_session_permission(
         &self,
         permission: RuntimePermission,
     ) -> Result<(), WorldSessionError> {
