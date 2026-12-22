@@ -1,0 +1,28 @@
+[package]
+name = "rintawa-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rintawa-artifacts = { path = "../../crates/artifacts" }
+rintawa-host = { path = "../../crates/host" }
+rintawa-sdk = { path = "../../crates/sdk" }
+rintawa-extension-engine = { path = "../../crates/extension-engine" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

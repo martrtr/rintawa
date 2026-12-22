@@ -154,6 +154,18 @@ pub type HostAccessResult<T> = Result<T, HostAccessError>;
 
 /// Administrator-bound operations available independently of a supervisor.
 pub trait NativeActionAccess: Send + Sync {
+    /// Built-in actions the active supervisor supports, independent of user grants.
+    fn builtins(&self) -> &[&str] {
+        &[]
+    }
+    /// Bind a built-in action after exact-target approval by the selected Host shell.
+    fn approve_builtin(
+        &self,
+        _owner: &crate::LivePolicyTarget,
+        _name: &str,
+    ) -> HostAccessResult<()> {
+        Err(HostAccessError::Rejected)
+    }
     /// Current action names and opaque binding fingerprints, without executable paths.
     fn bindings(
         &self,
@@ -186,9 +198,9 @@ pub trait NativeActionAccess: Send + Sync {
 
 /// Current preference and executable choices in this Home.
 pub struct LauncherSettings {
-    /// Headless, terminal or an approved instance/component.
+    /// ID selected for the next launch.
     pub selected: String,
-    /// Names keyed by instance/component.
+    /// All selectable IDs and names, including built-in platform choices.
     pub approved: std::collections::BTreeMap<String, String>,
     /// Approvals whose installed build changed or was disabled.
     pub stale: Vec<String>,

@@ -132,6 +132,32 @@ and [the API guide](docs/engineering/public-api-guide.md) for integration interf
 For development checks and contribution guidelines, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Android preview
+
+The Android launcher runs the Host in a private app process on Android 10 or
+newer. Use Back from the embedded shell or long-press the app icon and choose
+Launcher to enter recovery. Stop Core before importing RTWs, changing permissions
+or disabling extensions. Stopping Core also stops running Worlds. Android can
+reclaim the app in the background.
+
+Build from adjacent Rintawa and rtwKit checkouts with matching WIT. The build
+uses Gradle 8.11.1, JDK 21, Android SDK 36, NDK 28.2.13676358, Python 3.11+
+and the normal rtwKit build dependencies. Set ANDROID_HOME to your SDK.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+(cd ../rtwKit && python3 scripts/recommended.py ../rintawa "$PWD/target/android-assets" --embedded)
+gradle -p apps/android :app:assembleDebug -Pkit="$PWD/../rtwKit/target/android-assets"
+```
+
+The APK is in `apps/android/app/build/outputs/apk/debug/`. Use
+`-Pabi=x86_64` for an Intel emulator. Omit `-Pkit` for an empty installation.
+Both builds take the offline loading artwork and Android frontend sources
+from rtwKit. Use `-PkitSources=/absolute/path/to/rtwKit` for another checkout.
+Only use trusted build sources. The APK installs the bundle on first launch
+and preserves an existing Home when replaced. Upgrading the APK requires
+the same signing key. Debug builds are for testing.
+
 ## Desktop launch
 
 Build both executables and keep them together. Point a desktop shortcut at

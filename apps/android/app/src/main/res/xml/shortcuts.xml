@@ -1,0 +1,7 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="launcher" android:shortcutShortLabel="@string/launcher"
+        android:icon="@drawable/ic_rintawa">
+        <intent android:action="org.rintawa.LAUNCHER"
+            android:targetPackage="@string/application_id" android:targetClass="org.rintawa.app.MainActivity" />
+    </shortcut>
+</shortcuts>

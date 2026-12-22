@@ -95,7 +95,7 @@ impl ArtifactStore {
     /// Imports one RTW file after copying, hashing, and validating the copied bytes.
     ///
     /// The source path is never retained as artifact identity. Publication uses an
-    /// atomic same-filesystem hard-link creation, so concurrent equal imports
+    /// atomic create-if-absent operation, so concurrent equal imports
     /// converge on one immutable digest entry without overwriting it.
     ///
     /// # Errors
@@ -148,7 +148,7 @@ impl ArtifactStore {
 
         let destination = self.path_for(&digest);
         let _publication = self.lock_publication()?;
-        let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
+        let disposition = self.publish_temporary(temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
 
@@ -178,7 +178,7 @@ impl ArtifactStore {
 
         let destination = self.path_for(&digest);
         let _publication = self.lock_publication()?;
-        let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
+        let disposition = self.publish_temporary(temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
 
@@ -190,20 +190,20 @@ impl ArtifactStore {
 
     fn publish_temporary(
         &self,
-        temporary: &NamedTempFile,
+        temporary: NamedTempFile,
         destination: &Path,
         digest: &ArtifactDigest,
     ) -> RtwResult<ImportDisposition> {
-        match fs::hard_link(temporary.path(), destination) {
-            Ok(()) => Ok(ImportDisposition::Imported),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match temporary.persist_noclobber(destination) {
+            Ok(_) => Ok(ImportDisposition::Imported),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.open_artifact(digest)?;
                 Ok(ImportDisposition::AlreadyPresent)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                self.publish_cross_device(temporary, destination, digest)
+            Err(error) if error.error.kind() == std::io::ErrorKind::CrossesDevices => {
+                self.publish_cross_device(&error.file, destination, digest)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error.error.into()),
         }
     }
 
@@ -226,13 +226,13 @@ impl ArtifactStore {
         }
         publication.as_file_mut().sync_all()?;
 
-        match fs::hard_link(publication.path(), destination) {
-            Ok(()) => Ok(ImportDisposition::Imported),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match publication.persist_noclobber(destination) {
+            Ok(_) => Ok(ImportDisposition::Imported),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.open_artifact(digest)?;
                 Ok(ImportDisposition::AlreadyPresent)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error.error.into()),
         }
     }
 

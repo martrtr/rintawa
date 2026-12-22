@@ -228,7 +228,10 @@ pub fn settings(home: &HostHome) -> Result<LauncherSettings> {
     let saved = Startup::load(home.root())?;
     let mut options = LauncherSettings {
         selected: saved.id().into(),
-        approved: BTreeMap::new(),
+        approved: BTreeMap::from([
+            ("headless".into(), "No window".into()),
+            ("terminal".into(), "Terminal".into()),
+        ]),
         stale: Vec::new(),
     };
     for (id, approval) in Trust::load(home.root())?.approved {

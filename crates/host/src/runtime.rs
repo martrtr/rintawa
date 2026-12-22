@@ -1658,10 +1658,15 @@ impl RuntimePolicyAccess for LocalHostAccess {
         let mut value =
             serde_json::to_value(&snapshot).map_err(|_| HostAccessError::Unavailable)?;
         if scope == "host"
-            && snapshot.granted.contains(&RuntimePermission::NativeAction)
+            && snapshot
+                .requested
+                .contains(&RuntimePermission::NativeAction)
             && let Some(actions) = &self.actions
         {
-            value["nativeActions"] = serde_json::json!(actions.bindings(&snapshot.target)?);
+            value["builtinActions"] = serde_json::json!(actions.builtins());
+            if snapshot.granted.contains(&RuntimePermission::NativeAction) {
+                value["nativeActions"] = serde_json::json!(actions.bindings(&snapshot.target)?);
+            }
         }
         value["persisted"] = serde_json::json!({
             "granted":profile.runtime_permissions.iter().filter(|g|g.scope_id==scope_id && g.instance_id.as_str()==instance && g.component_id.as_str()==component).map(|g|g.permission.to_string()).collect::<Vec<_>>(),
@@ -1731,14 +1736,21 @@ impl RuntimePolicyAccess for LocalHostAccess {
             reuse_across_scopes: bool,
         }
         #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Transfer {
-            target: rintawa_extension_engine::LivePolicyTarget,
-            previous_artifact: String,
-            native_actions: BTreeMap<String, String>,
+        #[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+        enum NativeChange {
+            Transfer {
+                target: rintawa_extension_engine::LivePolicyTarget,
+                previous_artifact: String,
+                native_actions: BTreeMap<String, String>,
+            },
+            Approve {
+                target: rintawa_extension_engine::LivePolicyTarget,
+                approve_builtin: String,
+            },
         }
-        if host_shell && let Ok(transfer) = serde_json::from_str::<Transfer>(raw) {
-            let target = &transfer.target;
+        if host_shell && let Ok(change) = serde_json::from_str::<NativeChange>(raw) {
+            let (NativeChange::Transfer { target, .. } | NativeChange::Approve { target, .. }) =
+                &change;
             if target.scope_id != "host" {
                 return Err(HostAccessError::Rejected);
             }
@@ -1768,12 +1780,15 @@ impl RuntimePolicyAccess for LocalHostAccess {
                     target: target.clone(),
                     delta: LivePolicyDelta::default(),
                 },
-                || {
-                    actions.transfer(
-                        target,
-                        &transfer.previous_artifact,
-                        &transfer.native_actions,
-                    )
+                || match &change {
+                    NativeChange::Transfer {
+                        previous_artifact,
+                        native_actions,
+                        ..
+                    } => actions.transfer(target, previous_artifact, native_actions),
+                    NativeChange::Approve {
+                        approve_builtin, ..
+                    } => actions.approve_builtin(target, approve_builtin),
                 },
             );
         }
@@ -2272,7 +2287,7 @@ impl HostHome {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn configure_local_wasm_cache(
     engine: &mut ExtensionEngine,
     home: &HostHome,
@@ -2463,7 +2478,7 @@ impl HostRuntime {
             runtime_policy_access,
             secrets.manager(),
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(error) = configure_local_wasm_cache(&mut engine, home) {
             tracing::warn!(%error, "WASM compilation disk cache unavailable; continuing without it");
         }
@@ -3088,7 +3103,7 @@ pub(crate) fn preflight_world_composition(
 ) -> HostResult<()> {
     #[allow(unused_mut)]
     let mut engine = ExtensionEngine::new();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Err(error) = configure_local_wasm_cache(&mut engine, home) {
         tracing::warn!(%error, "WASM compilation disk cache unavailable during preflight");
     }
@@ -3998,7 +4013,12 @@ runtime = ["http-request", "background-task"]
         let transfer = serde_json::json!({
             "target":target, "previousArtifact":"old", "nativeActions":{"example":"fingerprint"}
         });
+        let approval = serde_json::json!({"target":target,"approveBuiltin":"test"});
         for host_shell in [false, true] {
+            assert!(matches!(
+                access.apply_live_change(&approval.to_string(), host_shell),
+                Err(HostAccessError::Rejected)
+            ));
             assert!(matches!(
                 access.apply_live_change(&transfer.to_string(), host_shell),
                 Err(HostAccessError::Rejected)

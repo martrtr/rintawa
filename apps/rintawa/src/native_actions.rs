@@ -173,17 +173,24 @@ fn grant(
         "component did not request native-action"
     );
     println!("Binding {action} to {instance}/{component} at {digest}");
-    Trust::change(home.root(), |t| {
-        t.grants
-            .retain(|g| !g.matches(&instance, &component, &action));
-        t.grants.push(Binding {
+    save_binding(
+        home.root(),
+        Binding {
             instance,
             component,
             digest,
             action,
             timeout_seconds,
             program,
-        });
+        },
+    )
+}
+
+fn save_binding(home: &Path, binding: Binding) -> Result<()> {
+    Trust::change(home, |t| {
+        t.grants
+            .retain(|g| !g.matches(&binding.instance, &binding.component, &binding.action));
+        t.grants.push(binding);
         Ok(())
     })
 }
@@ -258,9 +265,7 @@ impl Actions {
             return false;
         }
         match &grant.program {
-            Executor::Supervisor => {
-                grant.action == REPLACE_APPLICATION && self.updates.load(Ordering::Acquire)
-            }
+            Executor::Supervisor => self.builtins().contains(&grant.action.as_str()),
             Executor::Program(path) => {
                 grant.action != REPLACE_APPLICATION && path.is_absolute() && path.is_file()
             }
@@ -375,6 +380,32 @@ impl Actions {
     }
 }
 impl NativeActionAccess for Actions {
+    fn builtins(&self) -> &[&str] {
+        if self.updates.load(Ordering::Acquire) {
+            &[REPLACE_APPLICATION]
+        } else {
+            &[]
+        }
+    }
+
+    fn approve_builtin(&self, owner: &LivePolicyTarget, name: &str) -> HostAccessResult<()> {
+        if owner.scope_id != "host" || !self.builtins().contains(&name) {
+            return Err(Error::Rejected);
+        }
+        save_binding(
+            &self.home,
+            Binding {
+                instance: owner.instance_id.clone(),
+                component: owner.component_id.clone(),
+                digest: owner.artifact.parse().map_err(|_| Error::InvalidDigest)?,
+                action: name.into(),
+                program: Executor::Supervisor,
+                timeout_seconds: None,
+            },
+        )
+        .map_err(|_| Error::Unavailable)
+    }
+
     fn bindings(&self, owner: &LivePolicyTarget) -> HostAccessResult<BTreeMap<String, String>> {
         if owner.scope_id != "host" {
             return Err(Error::Rejected);
@@ -544,6 +575,45 @@ mod tests {
     // A concurrently forked handler can hold a duplicate of launcher.lock
     // until exec, making a second try_lock fail even with separate Homes.
     static PROCESS_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn builtin_approval_is_limited_to_managed_host_and_exact_build() -> Result<()> {
+        let _guard = PROCESS_TEST.lock().unwrap();
+        let root = tempfile::tempdir()?;
+        let actions = Actions::new(root.path(), mpsc::sync_channel(1).0);
+        let old = LivePolicyTarget {
+            instance_id: "example".into(),
+            component_id: "backend".into(),
+            scope_id: "host".into(),
+            activation: "1".into(),
+            artifact: ArtifactDigest::sha256(b"old").to_string(),
+        };
+        assert!(actions.builtins().is_empty());
+        assert!(actions.approve_builtin(&old, REPLACE_APPLICATION).is_err());
+        actions.updates.store(true, Ordering::Release);
+        assert!(actions.approve_builtin(&old, "external").is_err());
+        let world = LivePolicyTarget {
+            scope_id: "world:test".into(),
+            ..old.clone()
+        };
+        assert!(
+            actions
+                .approve_builtin(&world, REPLACE_APPLICATION)
+                .is_err()
+        );
+        actions.approve_builtin(&old, REPLACE_APPLICATION).unwrap();
+        let new = LivePolicyTarget {
+            artifact: ArtifactDigest::sha256(b"new").to_string(),
+            ..old.clone()
+        };
+        assert!(!actions.available(&new, REPLACE_APPLICATION));
+        actions.approve_builtin(&new, REPLACE_APPLICATION).unwrap();
+        assert!(actions.available(&new, REPLACE_APPLICATION));
+        assert!(!actions.available(&old, REPLACE_APPLICATION));
+        actions.updates.store(false, Ordering::Release);
+        assert!(!actions.available(&new, REPLACE_APPLICATION));
+        Ok(())
+    }
 
     #[test]
     fn transfer_is_bound_to_build_owner_and_unchanged_executor() -> Result<()> {

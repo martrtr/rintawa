@@ -37,6 +37,29 @@ pub fn is_trusted(home: &Path) -> std::io::Result<bool> {
     {
         use std::os::unix::fs::MetadataExt;
         let uid = rustix::process::geteuid().as_raw();
+        // On Android the private service sets HOME to Context.dataDir.
+        // Its parents belong to Android's system UID. The application directory
+        // itself must be private and every component below it remains checked.
+        #[cfg(target_os = "android")]
+        let ancestors: Vec<_> = {
+            let Some(root) = env::var_os("HOME").map(PathBuf::from) else {
+                return Ok(false);
+            };
+            if !root.is_absolute()
+                || !home.starts_with(&root)
+                || home == root
+                || root.canonicalize()? != root
+                || home.canonicalize()? != home
+            {
+                return Ok(false);
+            }
+            let meta = std::fs::symlink_metadata(&root)?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+                return Ok(false);
+            }
+            home.ancestors().take_while(|path| *path != root).collect()
+        };
+        #[cfg(not(target_os = "android"))]
         let ancestors: Vec<_> = home.ancestors().collect();
         for path in ancestors.into_iter().rev() {
             let meta = std::fs::symlink_metadata(path)?;

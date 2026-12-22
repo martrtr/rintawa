@@ -101,9 +101,11 @@ fresh endpoint. Automatic renewals do not repeatedly launch a UI.
 
 Only the selected shell with `runtime-policy-write` may control startup.
 `runtime-policy.launcher-settings` returns optional typed choices with the current
-selection, approved ID/name pairs and stale IDs. Standalone mode returns none.
-Use `select-launcher(entry, restart)` with `headless`, `terminal` or an approved
-`INSTANCE/COMPONENT`. Use `stop-launcher()` for orderly shutdown.
+selection, all available ID/name pairs in `approved`, and stale IDs.
+Standalone mode returns none. Present the supplied choices and pass one of
+their IDs to `select-launcher(entry, restart)`. Desktop includes `headless`,
+`terminal` and approved `INSTANCE/COMPONENT` entries. Embedded platforms may
+supply different built-ins. Use `stop-launcher()` for orderly shutdown.
 
 ## Native actions
 
@@ -351,6 +353,15 @@ invalid grant rejects the entire group. Matching local permissions and enabled
 states are retained. New selections start enabled. The profile is saved once
 before live reconciliation. Check baseline status for pending restarts.
 This operation cannot create reusable grants, native bindings or secret paths.
+
+For a Host component declaring `native-action`, `builtinActions` lists the
+built-in actions supported by the running supervisor. This is independent of
+approval. To grant one, show the instance, component, exact RTW digest and
+action for explicit confirmation. Only the selected Host shell may then send
+`{target, approveBuiltin}` to `apply-live-change`, with the action name as
+`approveBuiltin`. The exact live target must already hold `native-action`.
+This replaces any older binding for that action on this component. External
+commands remain administrator-only.
 
 For an active Host component with native access, the snapshot also includes
 `nativeActions`, a map of action names to opaque fingerprints of the approved

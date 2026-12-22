@@ -324,14 +324,14 @@ impl AssetStore {
             media_type,
         };
         let destination = self.path_for(&reference.digest);
-        let disposition = match fs::hard_link(temporary.path(), &destination) {
-            Ok(()) => ImportDisposition::Imported,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let disposition = match temporary.persist_noclobber(&destination) {
+            Ok(_) => ImportDisposition::Imported,
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let existing = self.open_asset(&reference)?;
                 drop(existing);
                 ImportDisposition::AlreadyPresent
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error.error.into()),
         };
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
