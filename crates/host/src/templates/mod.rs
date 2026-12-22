@@ -19,7 +19,7 @@ use rintawa_artifacts::{
 use rintawa_extension_engine::{ExtensionEngine, RtwExtensionLoader};
 use rintawa_sdk::{
     contracts::{ComponentRef, ContractKey, ContractVersion},
-    manifest::ExtensionManifest,
+    manifest::{ComponentKind, ExtensionManifest},
     secrets::SecretPath,
     types::{ComponentId, ExtensionInstanceId, RuntimeScopeId},
     world::WorldId,
@@ -33,7 +33,6 @@ use std::{
     path::Path,
 };
 
-const WEB_TARGET: &str = "rintawa.runtime.web-bundle@2";
 const CONTENT: &str = "rintawa.world-template@1";
 const PORTABILITY: &str = "world-portability.json";
 const PORTABILITY_LIMIT: u64 = 1024 * 1024;
@@ -808,8 +807,8 @@ fn recipe(
     }
     if let Some(entry) = &data.entry {
         let descriptor = component(entry, manifests)?;
-        if descriptor.target.as_str() != WEB_TARGET {
-            return Err(invalid("entry is not a web component"));
+        if descriptor.kind != ComponentKind::Ui {
+            return Err(invalid("entry is not a UI component"));
         }
         recipe.entry = Some(CompositionEntry {
             instance_id: ExtensionInstanceId::new(&entry.slot),

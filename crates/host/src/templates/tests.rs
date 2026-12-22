@@ -790,3 +790,41 @@ fn template_catalog_marks_missing_exact_host_runtime_unavailable() -> anyhow::Re
     );
     Ok(())
 }
+
+#[test]
+fn template_entry_requires_ui_kind_independent_of_execution_target() -> anyhow::Result<()> {
+    let target = "example.runtime.scene@1";
+    let mut template: Descriptor = serde_json::from_value(json!({
+        "format": 1, "name": "Gallery", "composition": {},
+        "components": [{"slot":"gallery", "artifact":ArtifactDigest::sha256(b"gallery"), "enabled":true}],
+        "entry": {"slot":"gallery", "componentId":"canvas"},
+        "hostRequirements": [{"artifact":ArtifactDigest::sha256(b"engine"), "componentId":"engine", "target":target}]
+    }))?;
+    let manifest: ExtensionManifest = toml::from_str(&format!(
+        r#"id = "example.gallery"
+name = "Gallery"
+version = "1.0.0"
+sdk = "^0.0"
+[[components]]
+id = "canvas"
+kind = "ui"
+target = "{target}"
+entry = "scene.json"
+"#
+    ))?;
+    let mut manifests = BTreeMap::from([("gallery".to_owned(), manifest)]);
+    let entry = recipe(&template, &manifests)?.entry.unwrap();
+    assert_eq!(entry.instance_id.as_str(), "gallery");
+    assert_eq!(entry.component_id.as_str(), "canvas");
+    manifests.get_mut("gallery").unwrap().components[0].kind = ComponentKind::Runtime;
+    assert!(
+        recipe(&template, &manifests)
+            .unwrap_err()
+            .to_string()
+            .contains("not a UI component")
+    );
+    manifests.get_mut("gallery").unwrap().components[0].kind = ComponentKind::Ui;
+    template.host_requirements.clear();
+    assert!(recipe(&template, &manifests).is_err());
+    Ok(())
+}

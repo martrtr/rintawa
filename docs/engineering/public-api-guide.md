@@ -354,6 +354,17 @@ states are retained. New selections start enabled. The profile is saved once
 before live reconciliation. Check baseline status for pending restarts.
 This operation cannot create reusable grants, native bindings or secret paths.
 
+For a coordinated Host update, include `updateRequirements: true` in the
+`begin-selection` object. Explain the effect on Worlds during review. Stop
+all Worlds and wait for pending transitions before applying. Each World
+that requires an enabled Host build being replaced moves to its new exact
+digest. The provider must retain its component ID, kind and target. The
+required execution target stays pinned and is checked again at World start.
+A busy World or incompatible component rejects the update. The Host writes
+each affected composition atomically and attempts to restore prior writes
+on save failure. After an interrupted process, check both World and Host
+profiles before retrying. Omitting the option leaves World pins unchanged.
+
 For a Host component declaring `native-action`, `builtinActions` lists the
 built-in actions supported by the running supervisor. This is independent of
 approval. To grant one, show the instance, component, exact RTW digest and

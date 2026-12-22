@@ -65,6 +65,9 @@ impl Stage {
     }
 }
 impl HostHome {
+    pub(crate) fn lock_world_publication(&self) -> HostResult<File> {
+        coordination(self)
+    }
     pub(crate) fn lock_world_lifecycle(&self, world: WorldId) -> HostResult<File> {
         let path = self.existing_world_directory(world)?.join("runtime.lock");
         if let Ok(metadata) = fs::symlink_metadata(&path)
@@ -194,6 +197,10 @@ impl HostHome {
         File::options().write(true).open(&database)?.sync_all()?;
         sync_directory(stage.path())?;
         let _coordination = coordination(self)?;
+        // Requirements may have changed while this World was staged.
+        if !profile.execution_requirements.is_empty() {
+            self.resolve_execution_requirements(&profile.execution_requirements)?;
+        }
         // Publication now holds the coordination lock. Close the last handle
         // inside the staging directory before renaming it on Windows.
         drop(stage._ownership);

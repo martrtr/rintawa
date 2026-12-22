@@ -205,8 +205,8 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
         &mut host,
         &home,
         a.id,
-        "rintawa.chat.attributed-append@2",
-        json!({"conversationId":conversation,"messageId":message,"entryId":entry,"expectedConversationRevision":"0","expectedLastEntryId":null,"text":"Hello","attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
+        "rintawa.chat.attributed-append@3",
+        json!({"conversationId":conversation,"messageId":message,"entryId":entry,"expectedConversationRevision":"0","expectedLastEntryId":null,"text":"Hello","attachments":[],"attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
     )?;
     host.deactivate_world(a.id)?;
     host.deactivate_world(b.id)?;
@@ -220,7 +220,7 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     );
     ensure!(
         a_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "real Chat System did not commit"
     );
@@ -276,8 +276,8 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
         &mut fresh,
         &clean,
         c.id,
-        "rintawa.chat.attributed-append@2",
-        json!({"conversationId":conversation,"messageId":extra_message,"entryId":extra_entry,"expectedConversationRevision":"1","expectedLastEntryId":entry,"text":"Only C","attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
+        "rintawa.chat.attributed-append@3",
+        json!({"conversationId":conversation,"messageId":extra_message,"entryId":extra_entry,"expectedConversationRevision":"1","expectedLastEntryId":entry,"text":"Only C","attachments":[],"attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
     )?;
     let extra_character = ItemId::new();
     command(
@@ -293,13 +293,13 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let d_data = storage(&clean, d.id)?;
     ensure!(
         c_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "fork lost original Chat data"
     );
     ensure!(
         d_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "second fork lost original Chat data"
     );
@@ -318,7 +318,7 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     );
     ensure!(
         c_data
-            .load_property(extra_message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(extra_message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "fork C append failed"
     );

@@ -596,6 +596,8 @@ impl UserResourceRuntimeControl {
 struct ReviewedSelections {
     scope_id: RuntimeScopeId,
     selections: Vec<ReviewedSelection>,
+    #[serde(default)]
+    update_requirements: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -606,6 +608,79 @@ struct ReviewedSelection {
     previous: Option<crate::WorldActivationExpectation>,
     artifact: ArtifactDigest,
     grants: Vec<crate::ReviewedGrant>,
+}
+
+// The caller holds World session admission. Keep publication and affected
+// compositions locked until the baseline is saved or earlier writes are undone.
+fn replace_host_dependencies(
+    home: &HostHome,
+    edits: &[(crate::WorldActivationEdit, Vec<crate::ReviewedGrant>)],
+) -> HostResult<()> {
+    let _publication = home.lock_world_publication()?;
+    let mut locks = Vec::new();
+    let mut changes = Vec::new();
+    for world in home.list_worlds()? {
+        let lifecycle = home.lock_world_lifecycle(world.id)?;
+        let lock = home.lock_composition_scope(&world_runtime_scope_id(world.id))?;
+        let original = home.load_world_composition_locked(world.id)?;
+        if original.execution_requirements.is_empty() {
+            continue;
+        }
+        let mut next = original.clone();
+        for requirement in &mut next.execution_requirements {
+            let Some((edit, _)) = edits.iter().find(|(edit, _)| {
+                edit.expected
+                    .as_ref()
+                    .is_some_and(|old| old.enabled && old.artifact == requirement.artifact)
+            }) else {
+                continue;
+            };
+            let Some((digest, true)) = &edit.selection else {
+                return Err(HostError::InvalidTemplate(
+                    "disabled Host prerequisite".into(),
+                ));
+            };
+            let old = home.extension_manifest(&requirement.artifact)?;
+            let new = home.extension_manifest(digest)?;
+            if !old.components.iter().any(|before| {
+                before.id == requirement.component_id
+                    && new.components.iter().any(|after| {
+                        before.id == after.id
+                            && before.kind == after.kind
+                            && before.target == after.target
+                    })
+            }) {
+                return Err(HostError::InvalidTemplate(
+                    "incompatible Host prerequisite".into(),
+                ));
+            }
+            requirement.artifact = digest.clone();
+        }
+        if next.execution_requirements != original.execution_requirements {
+            locks.push((lifecycle, lock));
+            changes.push((world.id, original, next));
+        }
+    }
+    let staged = edits.iter().map(|(edit, grants)| (edit, grants.as_slice()));
+    let mut saved = 0;
+    // Group preflight runs only after all exact previous instances, digests,
+    // enabled states, package identities and requested grants are validated.
+    let result = home.configure_activation_group(RuntimeScopeId::new(HOST_SCOPE), staged, |_| {
+        for (world, _, next) in &changes {
+            home.save_world_composition(*world, next)?;
+            saved += 1;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        for (world, original, _) in changes[..saved].iter().rev() {
+            if let Err(rollback) = home.save_world_composition(*world, original) {
+                tracing::error!(%world, %rollback, "failed to restore World execution requirements");
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 struct SelectionJob {
@@ -689,12 +764,13 @@ impl LocalHostAccess {
         }
     }
 
-    // One reviewed scope, one durable write. No reusable policy, native binding
-    // or secret path can be added through this operation.
+    // Only coordinated Host selections may update dependent World pins.
+    // This cannot add reusable policy, native bindings or secret paths.
     fn apply_selections(&self, request: ReviewedSelections) -> HostAccessResult<()> {
         let scope = request.scope_id;
         let world = canonical_scope_world_id(&scope);
-        if !(1..=64).contains(&request.selections.len())
+        if request.update_requirements && world.is_some()
+            || !(1..=64).contains(&request.selections.len())
             || (world.is_none() && scope.as_str() != HOST_SCOPE)
         {
             return Err(HostAccessError::Rejected);
@@ -735,8 +811,20 @@ impl LocalHostAccess {
             })
             .map_err(map_host_access_error)?;
         } else {
-            home.configure_activation_group(scope, staged, |_| Ok(()))
-                .map_err(map_host_access_error)?;
+            if request.update_requirements {
+                let state = self
+                    .world_sessions
+                    .state
+                    .lock()
+                    .map_err(|_| HostAccessError::Unavailable)?;
+                if !state.active.is_empty() || !state.pending.is_empty() {
+                    return Err(HostAccessError::Rejected);
+                }
+                replace_host_dependencies(&home, &edits).map_err(map_host_access_error)?;
+            } else {
+                home.configure_activation_group(scope, staged, |_| Ok(()))
+                    .map_err(map_host_access_error)?;
+            }
             self.baseline.notify_if_saved(HOST_SCOPE, true);
         }
         Ok(())
@@ -3863,6 +3951,95 @@ runtime = ["http-request", "background-task"]
             rintawa_artifacts::RtwLimits::default(),
         )?;
         Ok(package)
+    }
+
+    #[test]
+    fn reviewed_replacement_updates_only_matching_stopped_world_requirements() -> anyhow::Result<()>
+    {
+        use serde_json::json;
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let installed = home
+            .install_local_rtw(&permission_fixture(&root)?, Some(true))?
+            .activation;
+        let old = installed.digest;
+        let source = root.path().join("source");
+        let pack = |name: &str| -> anyhow::Result<ArtifactDigest> {
+            let path = root.path().join(name);
+            rintawa_artifacts::pack_directory(
+                &source,
+                &path,
+                rintawa_artifacts::RtwLimits::default(),
+            )?;
+            Ok(home
+                .import_rtw_bytes(&std::fs::read(path)?)?
+                .digest()
+                .clone())
+        };
+        let manifest = source.join("manifest.toml");
+        let text = std::fs::read_to_string(&manifest)?.replace("0.0.1", "0.0.2");
+        std::fs::write(&manifest, &text)?;
+        let next = pack("next.rtw")?;
+        std::fs::write(&manifest, text.replace("backend", "renamed"))?;
+        let bad = pack("bad.rtw")?;
+        let worlds = [
+            home.create_world()?.id,
+            home.create_world()?.id,
+            home.create_world()?.id,
+        ];
+        for world in worlds {
+            let mut profile = home.load_world_composition(world)?;
+            profile
+                .execution_requirements
+                .push(crate::HostExecutionRequirement {
+                    component_id: rintawa_sdk::types::ComponentId::new("backend"),
+                    artifact: if world == worlds[2] {
+                        bad.clone()
+                    } else {
+                        old.clone()
+                    },
+                    target: "example.execution@1".into(),
+                });
+            home.save_world_composition(world, &profile)?;
+        }
+        let mut host = HostRuntime::start(&home)?;
+        let access = host.host_access.clone().unwrap();
+        let apply = |scope: &str, from: &ArtifactDigest, to: &ArtifactDigest| {
+            access.apply_selections(serde_json::from_value(json!({
+                "scopeId":scope,"updateRequirements":true,"selections":[{
+                    "subject":"fixture.reusable","previous":{"instanceId":installed.instance_id,"artifact":from,"enabled":true},
+                    "artifact":to,"grants":[]
+                }]
+            })).unwrap())
+        };
+        assert!(apply(world_runtime_scope_id(worlds[0]).as_str(), &old, &next).is_err());
+        assert!(apply("host", &old, &bad).is_err());
+        assert!(apply("host", &next, &old).is_err());
+        let lock = home.lock_world_lifecycle(worlds[1])?;
+        assert!(apply("host", &old, &next).is_err());
+        drop(lock);
+        assert_eq!(home.load_profile()?.activations[0].artifact, old);
+        assert_eq!(
+            home.load_world_composition(worlds[0])?
+                .execution_requirements[0]
+                .artifact,
+            old
+        );
+        assert_eq!(apply("host", &old, &next), Ok(()));
+        assert_eq!(home.load_profile()?.activations[0].artifact, next);
+        for world in &worlds[..2] {
+            let requirements = home.load_world_composition(*world)?.execution_requirements;
+            assert_eq!(requirements[0].artifact, next);
+            assert_eq!(home.resolve_execution_requirements(&requirements)?.len(), 1);
+        }
+        assert_eq!(
+            home.load_world_composition(worlds[2])?
+                .execution_requirements[0]
+                .artifact,
+            bad
+        );
+        host.shutdown()?;
+        Ok(())
     }
 
     #[test]
