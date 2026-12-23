@@ -552,19 +552,38 @@ impl SqliteWorldStorage {
 }
 
 #[cfg(not(windows))]
-type WriterLock = File;
+#[derive(Debug)]
+struct WriterLock(File);
+
+#[cfg(not(windows))]
+impl Deref for WriterLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold an inherited descriptor.
+        // Release the lock explicitly once the storage has closed SQLite.
+        let _ = self.0.unlock();
+    }
+}
 #[cfg(windows)]
 type WriterLock = file_guard::FileGuard<Box<File>>;
 
 fn lock_writer(file: File, path: &Path) -> StorageResult<WriterLock> {
     #[cfg(not(windows))]
-    match file.try_lock() {
-        Ok(()) => {}
+    let file = match file.try_lock() {
+        Ok(()) => WriterLock(file),
         Err(fs::TryLockError::WouldBlock) => {
             return Err(StorageError::WriterBusy(path.to_path_buf()));
         }
         Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-    }
+    };
 
     // Windows enforces byte locks even on our own SQLite connections. Reserve a
     // byte beyond SQLite's largest possible file (2^32 - 2 pages of 64 KiB).
