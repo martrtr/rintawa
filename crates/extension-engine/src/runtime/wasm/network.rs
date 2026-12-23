@@ -39,6 +39,37 @@ pub(super) struct OwnedNetworkHandle {
 }
 
 impl WasmHostState {
+    /// Transfer only an accepted stream, retaining its original admission token.
+    pub(super) fn take_accepted_stream(
+        &mut self,
+        handle: u64,
+        owner: &ComponentRef,
+        activation: u64,
+    ) -> Option<(
+        TcpStream,
+        Arc<crate::runtime_permissions::RuntimeCancellation>,
+    )> {
+        let entry = self.network_handles.get(&handle)?;
+        if &entry.owner != owner
+            || entry.activation != activation
+            || entry.permission != RuntimePermission::LoopbackListen
+            || entry.policy.is_cancelled()
+        {
+            return None;
+        }
+        let stream = {
+            let mut kind = entry.kind.lock().ok()?;
+            if !matches!(kind.as_ref(), Some(NetworkHandleKind::Stream(_))) {
+                return None;
+            }
+            let NetworkHandleKind::Stream(stream) = kind.take()? else {
+                return None;
+            };
+            stream
+        };
+        Some((stream, self.network_handles.remove(&handle)?.policy))
+    }
+
     fn allocate_network_handle(
         &mut self,
         owner: ComponentRef,
@@ -93,6 +124,84 @@ impl WasmHostState {
 }
 
 impl NetworkHost for WasmHostState {
+    fn take_launch_request(&mut self) -> bool {
+        self.network_access_active
+            && self
+                .runtime_permission_owner(RuntimePermission::LoopbackListen)
+                .is_ok()
+            && self.active_execution_context().is_ok_and(|ctx| {
+                self.transport
+                    .contexts
+                    .is_launch_owner(ctx, &self.secrets, true)
+            })
+            && self
+                .host_access
+                .runtime_context
+                .launcher()
+                .is_some_and(|access| access.take_activation())
+    }
+    fn launch_ready(
+        &mut self,
+        listener: u64,
+        fragment: Option<String>,
+    ) -> Result<bool, NetworkError> {
+        if !self.network_access_active {
+            return Err(NetworkError::AccessNotActive);
+        }
+        let Some(access) = self.host_access.runtime_context.launcher() else {
+            return Ok(false);
+        };
+        let context = self
+            .active_execution_context()
+            .map_err(|_| NetworkError::AccessNotActive)?;
+        if !self
+            .transport
+            .contexts
+            .is_launch_owner(context, &self.secrets, true)
+            || self
+                .runtime_permission_owner(RuntimePermission::LoopbackListen)
+                .ok()
+                .as_ref()
+                != Some(&context.principal.component())
+        {
+            return Err(NetworkError::PermissionDenied);
+        }
+        if fragment.as_ref().is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 256
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return Err(NetworkError::MessageTooLarge);
+        }
+        let resource = self
+            .network_handles
+            .get(&listener)
+            .filter(|r| {
+                r.owner == context.principal.component()
+                    && r.activation == context.principal.activation
+            })
+            .ok_or(NetworkError::UnknownHandle)?;
+        let guard = resource
+            .kind
+            .lock()
+            .map_err(|_| NetworkError::Unavailable)?;
+        if resource.policy.revoked.load(Ordering::Acquire) {
+            return Err(NetworkError::PermissionDenied);
+        }
+        let Some(NetworkHandleKind::Listener(socket)) = guard.as_ref() else {
+            return Err(NetworkError::WrongKind);
+        };
+        let port = socket
+            .local_addr()
+            .map_err(|_| NetworkError::Unavailable)?
+            .port();
+        access
+            .ready(port, fragment)
+            .map_err(|_| NetworkError::Unavailable)
+    }
+
     fn listen_loopback(&mut self, port: u16) -> Result<WitNetworkListener, NetworkError> {
         if !self.network_access_active {
             return Err(NetworkError::AccessNotActive);
@@ -476,6 +585,41 @@ pub(super) fn build_bounded_http_client(
     timeout: Duration,
     is_local_origin_approved: bool,
 ) -> Result<HttpClient, HttpFetchError> {
+    let pinned = validated_http_destination(url, is_local_origin_approved)?;
+    let mut builder = HttpClient::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)));
+    if let Some((domain, addresses)) = pinned {
+        builder = builder.resolve_to_addrs(domain, &addresses);
+    }
+    builder.build().map_err(|_| HttpFetchError::Unavailable)
+}
+
+/// The cancellable HTTP worker uses the same destination validation and pinning
+/// as the synchronous fetch capability.
+pub(super) fn build_bounded_async_http_client(
+    url: &Url,
+    timeout: Duration,
+    is_local_origin_approved: bool,
+) -> Result<reqwest::Client, HttpFetchError> {
+    let pinned = validated_http_destination(url, is_local_origin_approved)?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(RedirectPolicy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(5)));
+    if let Some((domain, addresses)) = pinned {
+        builder = builder.resolve_to_addrs(domain, &addresses);
+    }
+    builder.build().map_err(|_| HttpFetchError::Unavailable)
+}
+
+fn validated_http_destination(
+    url: &Url,
+    is_local_origin_approved: bool,
+) -> Result<Option<(&str, Vec<SocketAddr>)>, HttpFetchError> {
     if (url.scheme() != "https" && !(url.scheme() == "http" && is_local_origin_approved))
         || !url.username().is_empty()
         || url.password().is_some()
@@ -487,12 +631,6 @@ pub(super) fn build_bounded_http_client(
         .port_or_known_default()
         .ok_or(HttpFetchError::InvalidUrl)?;
 
-    let mut builder = HttpClient::builder()
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(5)));
-
     match host {
         UrlHost::Domain(domain) => {
             let addresses = (domain, port)
@@ -502,21 +640,21 @@ pub(super) fn build_bounded_http_client(
             select_allowed_destination(&addresses, is_local_origin_approved)?;
             // Retain *all* validated addresses so IPv4-only local runtimes still
             // work when localhost resolves to IPv6 first; never re-resolve DNS.
-            builder = builder.resolve_to_addrs(domain, &addresses);
+            Ok(Some((domain, addresses)))
         }
         UrlHost::Ipv4(address) => {
             if !is_allowed_http_destination(IpAddr::V4(address), is_local_origin_approved) {
                 return Err(HttpFetchError::ForbiddenDestination);
             }
+            Ok(None)
         }
         UrlHost::Ipv6(address) => {
             if !is_allowed_http_destination(IpAddr::V6(address), is_local_origin_approved) {
                 return Err(HttpFetchError::ForbiddenDestination);
             }
+            Ok(None)
         }
     }
-
-    builder.build().map_err(|_| HttpFetchError::Unavailable)
 }
 
 /// Rejects the entire DNS answer if *any* resolved address violates the policy.

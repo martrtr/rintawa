@@ -75,9 +75,9 @@ fn test_should_reject_duplicate_system_registration() -> Result<()> {
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
     let system = RecordingSystem::new(schemas.command.clone());
 
-    builder.register_system(system.clone())?;
+    builder.register_system(common::target(), system.clone())?;
     let error = builder
-        .register_system(system)
+        .register_system(common::target(), system)
         .expect_err("duplicate command ownership must be rejected");
     match error {
         WorldRuntimeError::DuplicateSystem(schema) => {
@@ -96,11 +96,14 @@ fn test_should_report_unavailable_system_without_committing() -> Result<()> {
     let runtime = runtime_builder(storage, &[&schemas.command])?.start()?;
 
     let item = ItemId::new();
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": item.to_string() }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": item.to_string() }),
+        ),
+    )?;
     let error = ticket.wait().expect_err("missing System must not commit");
     match error {
         WorldRuntimeError::SystemUnavailable(schema) => {
@@ -125,15 +128,18 @@ fn test_should_isolate_system_panic_and_continue_worker() -> Result<()> {
         invocations: Arc::clone(&invocations),
     };
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
 
     let panicking_item = ItemId::new();
-    let first = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": panicking_item.to_string() }),
-    ))?;
+    let first = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": panicking_item.to_string() }),
+        ),
+    )?;
     let error = first.wait().expect_err("panicking System must fail closed");
     match error {
         WorldRuntimeError::SystemPanicked(schema) => {
@@ -150,7 +156,7 @@ fn test_should_isolate_system_panic_and_continue_worker() -> Result<()> {
         serde_json::json!({ "item": recovered_item.to_string() }),
     );
     let command_id = submitted.id();
-    let second = runtime.submit(submitted)?;
+    let second = runtime.submit(common::target(), submitted)?;
     assert_eq!(second.wait()?.command_id(), command_id);
     assert!(runtime.snapshot()?.load_item(recovered_item)?.is_some());
 
@@ -170,14 +176,17 @@ fn test_should_preserve_domain_system_error_without_commit() -> Result<()> {
         reason: "test rejection",
     };
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
 
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": item.to_string() }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": item.to_string() }),
+        ),
+    )?;
     let error = ticket.wait().expect_err("domain rejection must not commit");
     match error {
         WorldRuntimeError::SystemFailed { schema, source } => {
@@ -203,14 +212,17 @@ fn test_should_reject_empty_change_set_without_commit() -> Result<()> {
     let principal = PrincipalId::new();
     let system = ScriptedSystem::new(schemas.command.clone(), Vec::new());
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
 
-    let ticket = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "kind": "empty-output" }),
-    ))?;
+    let ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "kind": "empty-output" }),
+        ),
+    )?;
     let error = ticket.wait().expect_err("empty change set must not commit");
     match error {
         WorldRuntimeError::InvalidTransaction { schema, source } => {

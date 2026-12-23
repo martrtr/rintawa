@@ -1,6 +1,9 @@
 //! Integration tests for bounded RTW container packing and validation.
 
-use std::{fs, io::Write};
+use std::{
+    fs,
+    io::{Read, Write},
+};
 
 use anyhow::Result;
 use rintawa_artifacts::{
@@ -50,6 +53,65 @@ fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) -> Result<()> {
 }
 
 #[test]
+fn entry_streams_are_independent_and_revoked_with_the_archive() -> Result<()> {
+    let root = TempDir::new()?;
+    let file = root.path().join("stream.rtw");
+    let path = ArtifactPath::parse("assets/data.txt")?;
+    let empty = ArtifactPath::parse("empty")?;
+    for method in [RtwCompression::Stored, RtwCompression::Deflated] {
+        let mut entries = memory_entries()?;
+        entries.push(RtwPackEntry::new(empty.clone(), b""));
+        fs::write(
+            &file,
+            pack_entries_with_compression(
+                &example_manifest("manifest.toml")?,
+                entries,
+                RtwLimits::default(),
+                method,
+            )?,
+        )?;
+        let mut archive = RtwArchive::open(&file, RtwLimits::default())?;
+        assert_eq!(archive.open_entry(&empty)?.read(&mut [0])?, 0);
+        let mut first = archive.open_entry(&path)?;
+        let mut second = archive.open_entry(&path)?;
+        let mut prefix = [0; 4];
+        first.read_exact(&mut prefix)?;
+        assert_eq!(&prefix, b"port");
+        assert_eq!(first.remaining(), 5);
+        assert_eq!(archive.read(&path)?, b"portable\n");
+        let mut data = Vec::new();
+        second.read_to_end(&mut data)?;
+        assert_eq!(data, b"portable\n");
+        drop(archive);
+        assert!(first.read(&mut prefix).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn entry_stream_rejects_corruption_before_returning_the_last_byte() -> Result<()> {
+    let root = TempDir::new()?;
+    let file = root.path().join("corrupt.rtw");
+    let mut bytes = pack_entries_with_compression(
+        &example_manifest("manifest.toml")?,
+        memory_entries()?,
+        RtwLimits::default(),
+        RtwCompression::Stored,
+    )?;
+    let offset = bytes.windows(8).position(|s| s == b"portable").unwrap();
+    bytes[offset] ^= 1;
+    fs::write(&file, bytes)?;
+    let mut archive = RtwArchive::open(&file, RtwLimits::default())?;
+    let mut reader = archive.open_entry(&ArtifactPath::parse("assets/data.txt")?)?;
+    reader.read_exact(&mut [0; 8])?;
+    assert_eq!(
+        reader.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    Ok(())
+}
+
+#[test]
 fn test_should_pack_deterministically_with_stable_zip_metadata() -> Result<()> {
     let root = TempDir::new()?;
     let source = write_source(&root)?;
@@ -68,6 +130,55 @@ fn test_should_pack_deterministically_with_stable_zip_metadata() -> Result<()> {
         assert_eq!(entry.last_modified(), Some(DateTime::DEFAULT));
         assert_eq!(entry.unix_mode().map(|mode| mode & 0o777), Some(0o644));
     }
+    Ok(())
+}
+
+#[test]
+fn test_default_storage_policy_is_independent_from_buffered_reads() {
+    let limits = RtwLimits::default();
+    assert_eq!(rintawa_artifacts::MAX_ASSET_BYTES, 1_u64 << 40);
+    assert_eq!(limits.max_archive_bytes, 4_u64 << 40);
+    assert_eq!(limits.max_entry_bytes, limits.max_archive_bytes);
+    assert_eq!(limits.max_uncompressed_bytes, 8_u64 << 40);
+    assert_eq!(
+        rintawa_artifacts::MAX_BUFFERED_ENTRY_BYTES,
+        512 * 1024 * 1024
+    );
+}
+
+#[test]
+#[ignore = "explicit ZIP64 streaming acceptance check"]
+fn test_should_pack_and_stream_zip64_entry_larger_than_four_gib() -> Result<()> {
+    let root = TempDir::new()?;
+    let source = write_source(&root)?;
+    let size = 4_u64 * 1024 * 1024 * 1024 + 1;
+    // Sparse source file and compressed output: no multi-GiB RAM or disk allocation.
+    fs::File::create(source.join("assets/large.bin"))?.set_len(size)?;
+    let output = root.path().join("large.rtw");
+    pack_directory(&source, &output, RtwLimits::default())?;
+    let path = ArtifactPath::parse("assets/large.bin")?;
+    let mut archive = RtwArchive::open(&output, RtwLimits::default())?;
+    assert_eq!(
+        archive
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap()
+            .uncompressed_size,
+        size
+    );
+    assert!(matches!(
+        archive.read(&path),
+        Err(RtwError::EntryTooLarge { .. })
+    ));
+    assert!(matches!(
+        archive.read_with_limit(&path, size),
+        Err(RtwError::EntryTooLarge { .. })
+    ));
+    assert_eq!(archive.copy_to(&path, &mut std::io::sink(), size)?, size);
+    assert_eq!(
+        std::io::copy(&mut archive.open_entry(&path)?, &mut std::io::sink())?,
+        size
+    );
     Ok(())
 }
 

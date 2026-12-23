@@ -30,6 +30,181 @@ fn test_scope_id() -> RuntimeScopeId {
     RuntimeScopeId::new("test")
 }
 
+#[test]
+fn retained_artifact_expires_with_component_even_for_open_readers() {
+    use crate::artifact_host::RtwComponentSource;
+    use rintawa_artifacts::{RtwArchive, RtwLimits};
+    use wasmtime::component::Resource;
+
+    let mut state = WasmHostState::new(ComponentId::new("provider"));
+    let mut archive = RtwArchive::open(
+        "tests/fixtures/transport/documents.rtw",
+        RtwLimits::default(),
+    )
+    .unwrap();
+    let path = archive.manifest().entry.clone();
+    let source = RtwComponentSource::new(&mut archive, &path)
+        .fork_owned()
+        .unwrap();
+    let handle = state.resource_table.push(source).unwrap();
+    let borrow = || Resource::new_borrow(handle.rep());
+    let view = HostArtifactSource::retain(&mut state, borrow()).unwrap();
+    assert!(HostArtifactSource::retain(&mut state, borrow()).is_err());
+    let lease = state
+        .resource_table
+        .delete(handle)
+        .unwrap()
+        .into_lease()
+        .unwrap();
+    let open = |state: &mut WasmHostState, path: &str| {
+        HostRetainedArtifact::open(state, Resource::new_borrow(view.rep()), path.into())
+    };
+    assert!(matches!(
+        open(&mut state, "../notes.txt"),
+        Err(TargetArtifactError::InvalidPath)
+    ));
+    let (reader, len) = open(&mut state, "notes.txt").unwrap();
+    assert_eq!(len, 14);
+    let read = |state: &mut WasmHostState, size| {
+        HostArtifactReader::read(state, Resource::new_borrow(reader.rep()), size)
+    };
+    assert!(read(&mut state, u32::MAX).is_err());
+    assert_eq!(read(&mut state, 3).unwrap().len(), 3);
+    drop(lease);
+    assert!(read(&mut state, 2).is_err());
+    assert!(open(&mut state, "notes.txt").is_err());
+    HostArtifactReader::drop(&mut state, reader).unwrap();
+    HostRetainedArtifact::drop(&mut state, view).unwrap();
+    assert_eq!(state.target_readers, 0);
+}
+
+#[test]
+fn administrative_owner_commands_require_both_capabilities_and_baseline_scope() {
+    for scope in ["host", "world:01a22377-6b7a-7230-a4c6-eb013c90ace1"] {
+        let secrets = SecretManager::with_vault(Arc::new(InMemorySecretVault::default()));
+        let mut state = WasmHostState::with_host_services_and_budget(
+            ComponentId::new("admin"),
+            WasmHostServices::standalone(secrets),
+            false,
+            &WasmExecutionBudget::default(),
+        );
+        let owner = rintawa_sdk::contracts::ComponentRef::new(test_instance_id(), "admin");
+        state
+            .transport
+            .contexts
+            .begin(owner.clone(), RuntimeScopeId::new(scope))
+            .unwrap();
+        state
+            .transport
+            .contexts
+            .activate_instance(&owner.instance_id);
+        state
+            .begin_registration(
+                ExtensionId::new("fixture.admin"),
+                test_instance_id(),
+                RuntimeScopeId::new(scope),
+            )
+            .unwrap();
+        state.finish_registration().unwrap();
+        state.begin_guest_execution();
+        let begin = |state: &mut WasmHostState| {
+            WorldSessionsHost::begin_command(
+                state,
+                "01a22377-6b7a-7230-a4c6-eb013c90ace1".into(),
+                WitPrincipal {
+                    instance_id: "fixture".into(),
+                    component_id: "runtime".into(),
+                    activation: 1,
+                },
+                "fixture.configure@1".into(),
+                "{}".into(),
+            )
+        };
+        assert!(matches!(
+            begin(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner.clone(), RuntimePermission::WorldSessionWrite)
+            .unwrap();
+        assert!(matches!(
+            begin(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner, RuntimePermission::RuntimePolicyWrite)
+            .unwrap();
+        if scope == "host" {
+            // The standalone native service rejects the actual command. Reaching
+            // that service requires both capabilities, not a payload role flag.
+            assert!(matches!(
+                begin(&mut state),
+                Err(WorldSessionError::Rejected)
+            ));
+        } else {
+            assert!(matches!(
+                begin(&mut state),
+                Err(WorldSessionError::PermissionDenied)
+            ));
+        }
+        assert!(matches!(
+            WorldSessionsHost::poll_command(&mut state, 0),
+            Err(WorldSessionError::Rejected)
+        ));
+    }
+}
+
+#[test]
+fn reviewed_template_creation_requires_both_runtime_permissions() {
+    for (first, second) in [
+        (
+            RuntimePermission::WorldSessionWrite,
+            RuntimePermission::RuntimePolicyWrite,
+        ),
+        (
+            RuntimePermission::RuntimePolicyWrite,
+            RuntimePermission::WorldSessionWrite,
+        ),
+    ] {
+        let mut state = WasmHostState::new(ComponentId::new("runtime"));
+        begin_test_registration(&mut state, ExtensionId::new("world.manager"));
+        state.finish_registration().unwrap();
+        let create = |state: &mut WasmHostState| {
+            WorldSessionsHost::create_from_template_with_permissions(
+            state,
+            r#"{"worldId":"018f0000-0000-7000-8000-000000000001","digest":"sha256:missing","title":"test","approveRuntimePermissions":true,"permissions":[]}"#.into(),
+        )
+        };
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::AccessNotActive)
+        ));
+        state.begin_guest_execution();
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        let owner = state.registered_owner().unwrap();
+        state
+            .runtime_permissions
+            .grant(owner.clone(), first)
+            .unwrap();
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::PermissionDenied)
+        ));
+        state.runtime_permissions.grant(owner, second).unwrap();
+        // Both grants are required before the standalone native service is
+        // reached; that service deliberately rejects creation.
+        assert!(matches!(
+            create(&mut state),
+            Err(WorldSessionError::Rejected)
+        ));
+    }
+}
+
 fn begin_test_registration(state: &mut WasmHostState, extension_id: ExtensionId) {
     state
         .transport
@@ -94,6 +269,41 @@ impl RuntimeContextAccess for RecordingScopedHostAccess {
 }
 
 impl ArtifactStoreAccess for RecordingScopedHostAccess {
+    fn delete_artifact(&self, digest: &str) -> HostAccessResult<bool> {
+        Ok(digest != format!("sha256:{}", "a".repeat(64)))
+    }
+
+    fn read_rtw_file(
+        &self,
+        _: &str,
+        path: &str,
+        maximum: u32,
+    ) -> Result<Vec<u8>, crate::host_access::RtwFileError> {
+        use crate::host_access::RtwFileError as E;
+        if path == "missing" {
+            return Err(E::NotFound);
+        }
+        if maximum < 4 {
+            return Err(E::MessageTooLarge);
+        }
+        Ok(b"data".to_vec())
+    }
+
+    fn list_rtw(
+        &self,
+        _: Option<&str>,
+        _: u32,
+    ) -> HostAccessResult<Vec<crate::host_access::StoredArtifact>> {
+        Ok(vec![crate::host_access::StoredArtifact {
+            key: format!("sha256:{}", "a".repeat(64)),
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+            content: Some("rintawa.extension@1".into()),
+            name: None,
+            version: None,
+            subject: None,
+            error: None,
+        }])
+    }
     fn import_rtw(&self, _bytes: &[u8]) -> HostAccessResult<ImportedArtifact> {
         Err(HostAccessError::Rejected)
     }
@@ -111,6 +321,18 @@ impl AssetStoreAccess for RecordingScopedHostAccess {
             size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             media_type: media_type.to_ascii_lowercase(),
         })
+    }
+
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        tempfile::NamedTempFile::new().map_err(|_| HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        file: tempfile::NamedTempFile,
+        media_type: &str,
+    ) -> HostAccessResult<ImportedAsset> {
+        let bytes = std::fs::read(file.path()).map_err(|_| HostAccessError::Unavailable)?;
+        self.import_asset(&bytes, media_type)
     }
 
     fn read_asset(
@@ -309,6 +531,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
             .push(scope_id.to_string());
         Ok(vec![CompositionActivation {
             subject: String::from("example.extension"),
+            slot: None,
             content: String::from("rintawa.extension@1"),
             name: String::from("Example"),
             version: Some(String::from("1.0.0")),
@@ -324,6 +547,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
         &self,
         scope_id: &str,
         _digest: &str,
+        _slot: Option<&str>,
         _enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
         self.composition_writes
@@ -332,6 +556,7 @@ impl CompositionAccess for RecordingScopedHostAccess {
             .push(scope_id.to_string());
         Ok(CompositionActivation {
             subject: String::from("example.extension"),
+            slot: None,
             content: String::from("rintawa.extension@1"),
             name: String::from("Example"),
             version: Some(String::from("1.0.0")),
@@ -634,6 +859,7 @@ fn test_should_stage_wasm_world_schema_registration() {
         String::from("example.message"),
         1,
         WitSchemaKind::Command,
+        WitSchemaOwnership::Exclusive,
         String::from(r#"{"type":"object"}"#),
     )
     .unwrap();
@@ -643,6 +869,7 @@ fn test_should_stage_wasm_world_schema_registration() {
             String::from("example.message"),
             1,
             WitSchemaKind::Command,
+            WitSchemaOwnership::Exclusive,
             String::from(r#"{"type":"object"}"#),
         ),
         Err(WorldRegistrationError::DuplicateWorldSchema)
@@ -653,6 +880,7 @@ fn test_should_stage_wasm_world_schema_registration() {
         String::from("example.character-view"),
         1,
         WitSchemaKind::Command,
+        WitSchemaOwnership::Exclusive,
         String::from(r#"{"type":"object"}"#),
     )
     .unwrap();
@@ -843,11 +1071,30 @@ fn test_should_expose_authenticated_runtime_context_only_during_execution() {
         Err(RuntimeContextError::AccessNotActive)
     ));
     state.begin_guest_execution();
+    let info = RuntimeContextHost::build_info(&mut state).expect("active callback");
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        info.platform,
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert_eq!(info.commit.as_deref(), option_env!("RINTAWA_BUILD_COMMIT"));
+    assert_eq!(
+        info.channel.as_deref(),
+        option_env!("RINTAWA_BUILD_CHANNEL")
+    );
+    assert_eq!(
+        info.build,
+        option_env!("RINTAWA_BUILD_NUMBER").and_then(|n| n.parse::<u64>().ok())
+    );
     let context = RuntimeContextHost::current(&mut state)
         .expect("active authenticated callback should expose runtime context");
     assert_eq!(context.scope_id, test_scope_id().to_string());
     assert!(context.world_id.is_some());
     state.discard_guest_execution();
+    assert!(matches!(
+        RuntimeContextHost::build_info(&mut state),
+        Err(RuntimeContextError::AccessNotActive)
+    ));
     assert!(matches!(
         RuntimeContextHost::current(&mut state),
         Err(RuntimeContextError::AccessNotActive)
@@ -869,6 +1116,7 @@ fn test_should_gate_and_bound_generic_asset_import() {
     );
     let budget = WasmExecutionBudget {
         max_asset_import_bytes: 4,
+        max_asset_upload_bytes: 4,
         ..WasmExecutionBudget::default()
     };
     let mut state = WasmHostState::with_host_services_and_budget(
@@ -939,6 +1187,59 @@ fn test_should_gate_and_bound_generic_asset_import() {
     let replacement =
         AssetStoreHost::begin_upload(&mut state, String::from("image/png"), 4).unwrap();
     AssetStoreHost::cancel_upload(&mut state, replacement).unwrap();
+    state.max_asset_upload_bytes = rintawa_artifacts::MAX_ASSET_BYTES;
+    let boundary = AssetStoreHost::begin_upload(
+        &mut state,
+        "application/octet-stream".into(),
+        rintawa_artifacts::MAX_ASSET_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        state.asset_uploads[&boundary]
+            .file
+            .as_file()
+            .metadata()
+            .unwrap()
+            .len(),
+        0
+    );
+    let path = state.asset_uploads[&boundary].file.path().to_owned();
+    assert!(matches!(
+        AssetStoreHost::begin_upload(
+            &mut state,
+            "application/octet-stream".into(),
+            rintawa_artifacts::MAX_ASSET_BYTES + 1
+        ),
+        Err(AssetStoreError::MessageTooLarge)
+    ));
+    AssetStoreHost::cancel_upload(&mut state, boundary).unwrap();
+    assert!(!path.exists());
+    // Exercise real staged I/O beyond the previous 32 MiB boundary.
+    let size = 33 * 1024 * 1024;
+    let large =
+        AssetStoreHost::begin_upload(&mut state, "application/octet-stream".into(), size as u64)
+            .unwrap();
+    let chunk = vec![7; 32 * 1024];
+    for _ in 0..size / chunk.len() {
+        AssetStoreHost::append_upload(&mut state, large, chunk.clone()).unwrap();
+    }
+    assert_eq!(
+        state.asset_uploads[&large]
+            .file
+            .as_file()
+            .metadata()
+            .unwrap()
+            .len(),
+        size as u64
+    );
+    let path = state.asset_uploads[&large].file.path().to_owned();
+    assert_eq!(
+        AssetStoreHost::finish_upload(&mut state, large)
+            .unwrap()
+            .size,
+        size as u64
+    );
+    assert!(!path.exists());
 }
 
 #[test]
@@ -1160,6 +1461,7 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
             &mut state,
             scope.clone(),
             String::from("sha256:example"),
+            None,
             Some(true),
         ),
         Err(CompositionError::PermissionDenied)
@@ -1201,6 +1503,7 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
         &mut state,
         scope.clone(),
         String::from("sha256:example"),
+        None,
         Some(true),
     )
     .unwrap();
@@ -1375,13 +1678,17 @@ fn test_should_require_explicit_runtime_permission_for_background_tasks() {
     begin_test_registration(&mut state, ExtensionId::new("rintawa.chat"));
     state.finish_registration().unwrap();
     state.task_handler_available = true;
-    state.begin_guest_execution();
+    state.begin_start_execution();
 
     assert!(matches!(
         RuntimeTasksHost::spawn_periodic(&mut state, 10),
         Err(RuntimeTaskError::PermissionDenied)
     ));
 
+    assert!(state.task_denied_at_start);
+    state.discard_guest_execution();
+    state.begin_start_execution();
+    assert!(!state.task_denied_at_start);
     let owner = state.registered_owner().unwrap();
     state
         .runtime_permissions
@@ -1647,6 +1954,7 @@ fn test_should_fail_fast_when_target_provider_runtime_is_reentered() {
         instance: None,
         failed_lifecycle_callback: None,
         active: false,
+        world_system_active: Arc::new(AtomicBool::new(false)),
     }));
     let endpoint = WasmTargetProviderEndpoint {
         runtime: runtime.clone(),
@@ -1771,6 +2079,7 @@ fn test_should_revoke_delegated_resources_when_provider_lock_is_poisoned() {
                 owner: owner.clone(),
                 interval: Duration::from_millis(10),
                 next_due: Instant::now(),
+                ready_seen: None,
             },
         );
     }
@@ -2359,6 +2668,16 @@ impl AssetStoreAccess for FileAssetAccess {
     fn import_asset(&self, _: &[u8], _: &str) -> HostAccessResult<ImportedAsset> {
         Err(HostAccessError::Unavailable)
     }
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        Err(HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        _: tempfile::NamedTempFile,
+        _: &str,
+    ) -> HostAccessResult<ImportedAsset> {
+        Err(HostAccessError::Unavailable)
+    }
     fn read_asset(&self, _: &str, _: u64, _: &str, _: usize) -> HostAccessResult<Vec<u8>> {
         Err(HostAccessError::Unavailable)
     }
@@ -2700,20 +3019,37 @@ impl PreferenceAccess for PublishedPreferences {
         }
         Ok(self.value.lock().unwrap().clone())
     }
-    fn set(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> HostAccessResult<()> {
-        Err(HostAccessError::Rejected)
+    fn read_world_publication(
+        &self,
+        world: rintawa_sdk::world::WorldId,
+        digest: &rintawa_artifacts::ArtifactDigest,
+        component: &str,
+        key: &str,
+    ) -> HostAccessResult<Option<String>> {
+        self.get(&world.to_string(), &digest.to_string(), component, key)
     }
-    fn delete(&self, _: &str, _: &str, _: &str, _: &str) -> HostAccessResult<()> {
-        Err(HostAccessError::Rejected)
+    fn set(&self, scope: &str, _: &str, _: &str, key: &str, value: &str) -> HostAccessResult<()> {
+        assert_eq!(scope, test_scope_id().as_str());
+        assert!(key.starts_with("world-publication:"));
+        *self.value.lock().unwrap() = Some(value.into());
+        Ok(())
+    }
+    fn delete(&self, scope: &str, _: &str, _: &str, key: &str) -> HostAccessResult<()> {
+        assert_eq!(scope, test_scope_id().as_str());
+        assert!(key.starts_with("world-publication:"));
+        *self.value.lock().unwrap() = None;
+        Ok(())
     }
     fn compare_exchange_published(
         &self,
+        scope: &RuntimeScopeId,
         owner: &rintawa_sdk::contracts::ComponentRef,
         digest: &rintawa_artifacts::ArtifactDigest,
         key: &str,
         expected: Option<&str>,
         value: Option<&str>,
     ) -> HostAccessResult<bool> {
+        assert_eq!(scope.as_str(), "host");
         assert_eq!(owner.instance_id.as_str(), "baseline-owner");
         assert_eq!(owner.component_id.as_str(), "backend");
         assert_eq!(
@@ -3113,4 +3449,390 @@ fn test_live_revoke_cancels_tasks_and_sockets_without_guest_poll_or_revival() {
     policy.revoke_component(&owner, &state.transport.contexts);
     RuntimeTasksHost::cancel(&mut state, fresh).unwrap();
     NetworkHost::close(&mut state, client).unwrap();
+}
+
+#[test]
+fn test_should_gate_artifact_inventory_to_granted_host_components() {
+    for scope in ["host", "world:test"] {
+        let access = Arc::new(RecordingScopedHostAccess::default());
+        let mut services = WasmHostServices::standalone(SecretManager::with_vault(Arc::new(
+            InMemorySecretVault::default(),
+        )));
+        services.host_access = HostAccessServices::new(
+            access.clone(),
+            access.clone(),
+            access.clone(),
+            access.clone(),
+            access.clone(),
+            access,
+        );
+        let mut state = WasmHostState::with_host_services_and_budget(
+            ComponentId::new("backend"),
+            services,
+            false,
+            &WasmExecutionBudget::default(),
+        );
+        let scope = RuntimeScopeId::new(scope);
+        let owner = rintawa_sdk::contracts::ComponentRef::new(
+            test_instance_id(),
+            ComponentId::new("backend"),
+        );
+        state
+            .transport
+            .contexts
+            .begin(owner.clone(), scope.clone())
+            .unwrap();
+        state
+            .transport
+            .contexts
+            .activate_instance(&test_instance_id());
+        state
+            .begin_registration(
+                ExtensionId::new("inventory"),
+                test_instance_id(),
+                scope.clone(),
+            )
+            .unwrap();
+        state.finish_registration().unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(matches!(
+            ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+            Err(ArtifactFileError::AccessNotActive)
+        ));
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::AccessNotActive)
+        ));
+        state.begin_guest_execution();
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::PermissionDenied)
+        ));
+        assert!(matches!(
+            ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+            Err(ArtifactFileError::PermissionDenied)
+        ));
+        assert!(matches!(
+            ArtifactStoreHost::list_rtw(&mut state, None, 16),
+            Err(ArtifactStoreError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner.clone(), RuntimePermission::CompositionRead)
+            .unwrap();
+        assert!(matches!(
+            ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+            Err(ArtifactDeleteError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner, RuntimePermission::CompositionWrite)
+            .unwrap();
+        if scope.as_str() == "host" {
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+                Err(ArtifactDeleteError::InUse)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, "bad".into()),
+                Err(ArtifactDeleteError::InvalidDigest)
+            ));
+            ArtifactStoreHost::delete_artifact(&mut state, format!("sha256:{}", "b".repeat(64)))
+                .unwrap();
+            assert_eq!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16)
+                    .unwrap(),
+                b"data"
+            );
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "../bad".into(), 16),
+                Err(ArtifactFileError::InvalidRequest)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "missing".into(), 16),
+                Err(ArtifactFileError::NotFound)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 1),
+                Err(ArtifactFileError::MessageTooLarge)
+            ));
+            let dependent = rintawa_sdk::contracts::ComponentRef::new(
+                test_instance_id(),
+                ComponentId::new("iframe"),
+            );
+            state
+                .transport
+                .contexts
+                .begin(dependent.clone(), RuntimeScopeId::new("host"))
+                .unwrap();
+            state
+                .transport
+                .contexts
+                .activate_instance(&dependent.instance_id);
+            state.begin_delegated_guest_execution(dependent.clone());
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
+            state
+                .runtime_permissions
+                .grant(dependent.clone(), RuntimePermission::CompositionRead)
+                .unwrap();
+            assert_eq!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16)
+                    .unwrap(),
+                b"data"
+            );
+            state
+                .runtime_permissions
+                .revoke_component(&dependent, &state.transport.contexts);
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest.clone(), "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
+            state.begin_guest_execution();
+            assert_eq!(
+                ArtifactStoreHost::list_rtw(&mut state, None, 16)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(matches!(
+                ArtifactStoreHost::list_rtw(&mut state, None, 33),
+                Err(ArtifactStoreError::Rejected)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::list_rtw(&mut state, Some("x".repeat(97)), 1),
+                Err(ArtifactStoreError::Rejected)
+            ));
+        } else {
+            assert!(matches!(
+                ArtifactStoreHost::delete_artifact(&mut state, digest.clone()),
+                Err(ArtifactDeleteError::PermissionDenied)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::read_rtw_file(&mut state, digest, "rtw.toml".into(), 16),
+                Err(ArtifactFileError::PermissionDenied)
+            ));
+            assert!(matches!(
+                ArtifactStoreHost::list_rtw(&mut state, None, 16),
+                Err(ArtifactStoreError::PermissionDenied)
+            ));
+        }
+    }
+}
+
+#[test]
+fn transport_pump_is_edge_triggered_and_preserves_periodic_fallback() {
+    let mut state = WasmHostState::new(ComponentId::new("pump-runtime"));
+    begin_test_registration(&mut state, ExtensionId::new("fixture.pump"));
+    state.finish_registration().unwrap();
+    state.task_handler_available = true;
+    state.begin_guest_execution();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000),
+        Err(RuntimeTaskError::PermissionDenied)
+    ));
+    let owner = state.registered_owner().unwrap();
+    state
+        .runtime_permissions
+        .grant(owner.clone(), RuntimePermission::BackgroundTask)
+        .unwrap();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 1),
+        Err(RuntimeTaskError::InvalidInterval)
+    ));
+    state.max_background_tasks = 2;
+    let task = RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000).unwrap();
+    let ordinary = RuntimeTasksHost::spawn_periodic(&mut state, 60_000).unwrap();
+    assert!(matches!(
+        RuntimeTasksHost::spawn_transport_pump(&mut state, 60_000),
+        Err(RuntimeTaskError::LimitExceeded)
+    ));
+    let initial_due = state.active_tasks[&task].next_due;
+    let transport = state.transport.clone();
+    let target = state.active_tasks[&task].context.clone();
+    let peer_ref = ComponentRef::new("pump-peer", "backend");
+    transport
+        .contexts
+        .begin(peer_ref.clone(), target.scope.clone())
+        .unwrap();
+    transport.contexts.activate_instance(&peer_ref.instance_id);
+    let peer = transport.contexts.context(&peer_ref, false).unwrap();
+    let point = "fixture/pump-edge";
+    let until = Instant::now() + Duration::from_secs(2);
+    let declaration = loop {
+        if let Ok(d) = transport.declare_polled(&target, point) {
+            break d;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let send = || {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(h) =
+                transport.begin_query_peer(&peer, point, b"edge", target.principal.clone())
+            {
+                return h;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let _first = send();
+    let wait_edge = |state: &mut WasmHostState| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows = state.due_tasks(Instant::now());
+            if !rows.is_empty() {
+                return rows;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(wait_edge(&mut state), vec![(owner.clone(), task, false)]);
+    assert!(state.due_tasks(Instant::now()).is_empty()); // unchanged queued handle
+    assert_eq!(state.active_tasks[&task].next_due, initial_due);
+    let _second = send();
+    assert_eq!(wait_edge(&mut state), vec![(owner.clone(), task, false)]);
+    assert!(state.due_tasks(Instant::now()).is_empty());
+    let due = state.due_tasks(initial_due + Duration::from_secs(1));
+    assert!(due.contains(&(owner.clone(), task, true)));
+    assert!(due.contains(&(owner.clone(), ordinary, true)));
+    state.reschedule_task(task, initial_due + Duration::from_secs(1));
+    assert!(state.active_tasks[&task].next_due > initial_due);
+    state.runtime_permissions.cancel_resources(
+        &owner,
+        Some(RuntimePermission::BackgroundTask),
+        None,
+    );
+    assert!(
+        state
+            .due_tasks(initial_due + Duration::from_secs(120))
+            .is_empty()
+    );
+    RuntimeTasksHost::cancel(&mut state, task).unwrap();
+    RuntimeTasksHost::cancel(&mut state, ordinary).unwrap();
+    assert!(state.active_tasks.is_empty());
+    let _ = declaration;
+}
+
+#[test]
+fn world_publication_needs_live_world_grants_and_revalidates_the_reader() {
+    use crate::execution_context::VerifiedComponent;
+    use RuntimePermission::{PublishedPreferenceRead, PublishedPreferenceWrite, WorldSessionRead};
+    use rintawa_sdk::contracts::ComponentRef;
+    let prefs = Arc::new(PublishedPreferences::default());
+    let mut services = WasmHostServices::standalone(SecretManager::default());
+    services.host_access.preferences = prefs.clone();
+    services.host_access.runtime_context = Arc::new(RecordingScopedHostAccess::default());
+    let mut state = WasmHostState::with_host_services_and_budget(
+        ComponentId::new("backend"),
+        services,
+        false,
+        &WasmExecutionBudget::default(),
+    );
+    begin_test_registration(&mut state, ExtensionId::new("fixture.peer"));
+    state.finish_registration().unwrap();
+    let mut identity = VerifiedComponent {
+        digest: rintawa_artifacts::ArtifactDigest::sha256(b"peer"),
+        published_key: Some("fixture.published.v1".into()),
+        permissions: Default::default(),
+    };
+    identity.permissions.runtime = vec![
+        PublishedPreferenceRead,
+        PublishedPreferenceWrite,
+        WorldSessionRead,
+    ];
+    let owner = ComponentRef::new(test_instance_id(), "backend");
+    let contexts = state.transport.contexts.clone();
+    contexts
+        .begin_verified(owner.clone(), test_scope_id(), Some(identity))
+        .unwrap();
+    contexts.activate_instance(&owner.instance_id);
+    let world = rintawa_sdk::world::WorldId::new().to_string();
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::AccessNotActive)
+    ));
+    state.begin_guest_execution();
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::PermissionDenied)
+    ));
+    state
+        .runtime_permissions
+        .grant(owner.clone(), PublishedPreferenceWrite)
+        .unwrap();
+    assert!(matches!(
+        state.publish_world_preference(Some("x".repeat(65537))),
+        Err(PublishedPreferenceWriteError::MessageTooLarge)
+    ));
+    state
+        .publish_world_preference(Some("profile".into()))
+        .unwrap();
+    for grant in [PublishedPreferenceRead, WorldSessionRead] {
+        assert!(matches!(
+            state.read_world_publication(world.clone()),
+            Err(PublishedPreferenceError::PermissionDenied)
+        ));
+        state
+            .runtime_permissions
+            .grant(owner.clone(), grant)
+            .unwrap();
+    }
+    assert!(prefs.reads.lock().unwrap().is_empty());
+    assert_eq!(
+        state
+            .read_world_publication(world.clone())
+            .unwrap()
+            .as_deref(),
+        Some("profile")
+    );
+    let slot = prefs.reads.lock().unwrap()[0].3.clone();
+    state
+        .runtime_permissions
+        .revoke_component(&owner, &contexts);
+    assert!(matches!(
+        state.publish_world_preference(None),
+        Err(PublishedPreferenceWriteError::PermissionDenied)
+    ));
+    assert!(matches!(
+        PreferencesHost::set(&mut state, slot.clone(), "replacement".into()),
+        Err(PreferenceError::InvalidPreference)
+    ));
+    assert!(matches!(
+        PreferencesHost::delete(&mut state, slot),
+        Err(PreferenceError::InvalidPreference)
+    ));
+    for grant in [
+        PublishedPreferenceRead,
+        WorldSessionRead,
+        PublishedPreferenceWrite,
+    ] {
+        state
+            .runtime_permissions
+            .grant(owner.clone(), grant)
+            .unwrap();
+    }
+    assert_eq!(
+        state
+            .read_world_publication(world.clone())
+            .unwrap()
+            .as_deref(),
+        Some("profile")
+    );
+    state.publish_world_preference(None).unwrap();
+    assert_eq!(state.read_world_publication(world.clone()).unwrap(), None);
+    *prefs.on_read.lock().unwrap() = Some(Box::new(move || {
+        contexts
+            .revoke_instance_if(&owner.instance_id, None)
+            .dispose()
+    }));
+    assert!(matches!(
+        state.read_world_publication(world),
+        Err(PublishedPreferenceError::AccessNotActive)
+    ));
 }

@@ -120,9 +120,16 @@ pub(super) fn validate_existing(connection: &Connection) -> StorageResult<()> {
 
     // Let SQLite parse the one supported DDL. Compare definitions by name, never
     // sqlite_master row order (which differs after backup/VACUUM).
-    let expected = Connection::open_in_memory()?;
-    expected.execute_batch(FOUR_TABLE_SCHEMA)?;
-    if schema_objects(connection)? != schema_objects(&expected)? {
+    static EXPECTED: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
+    let expected = if let Some(objects) = EXPECTED.get() {
+        objects
+    } else {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(FOUR_TABLE_SCHEMA)?;
+        let objects = schema_objects(&db)?;
+        EXPECTED.get_or_init(|| objects)
+    };
+    if &schema_objects(connection)? != expected {
         return Err(StorageError::CorruptData(
             "unrecognized world schema: definitions differ from current DDL".into(),
         ));
@@ -147,7 +154,9 @@ pub(super) fn validate_existing(connection: &Connection) -> StorageResult<()> {
     Ok(())
 }
 
-fn schema_objects(connection: &Connection) -> StorageResult<Vec<(String, String, String, String)>> {
+type SchemaObject = (String, String, String, String);
+
+fn schema_objects(connection: &Connection) -> StorageResult<Vec<SchemaObject>> {
     let mut statement = connection.prepare(
         "SELECT type, name, tbl_name, sql FROM sqlite_master
          WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",

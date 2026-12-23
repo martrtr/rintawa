@@ -1,9 +1,19 @@
 //! WASM fixture: nested queries run only after activation completes.
 wit_bindgen::generate!({ path: "wit", world: "plugin-transport" });
+thread_local! { static FILE_READS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
 struct Fixture;
 impl exports::rintawa::engine::guest::Guest for Fixture {
     fn register() {}
     fn start() {
+        let mut result = Vec::new();
+        for path in ["notes.txt", "custom.json", "rtw.toml"] {
+            match rintawa::engine::artifact_store::read_rtw_file("sha256:b5c03c7d1d3cf728857e445a1d5f796de4e1b40c25c5a13fabf0f0a4040630f1", path, 1024) {
+                Ok(bytes) => { result.extend(bytes); result.push(b'\n'); }
+                Err(error) => result.extend(format!("error:{error:?}").as_bytes()),
+            }
+        }
+        FILE_READS.with_borrow_mut(|v| *v = result);
+
         assert!(rintawa::engine::runtime_context::current().is_err());
         assert!(rintawa::engine::transport::query("chat/send-controls/v1", b"ping").is_err());
         rintawa::engine::transport::declare("fixture/consumer").expect("consumer callback");
@@ -17,8 +27,13 @@ impl exports::rintawa::engine::transport_handler::Guest for Fixture {
         _: rintawa::engine::runtime_context::Principal,
     ) -> Vec<u8> {
         use rintawa::engine::transport;
+        if payload == b"file-read-probe" { return FILE_READS.with_borrow(|v| v.clone()); }
         let point = "chat/send-controls/v1";
-        if let Some(request) = payload.strip_prefix(b"directed-begin:") {
+        let peer = payload.starts_with(b"peer-begin:");
+        if let Some(request) = payload
+            .strip_prefix(b"directed-begin:")
+            .or_else(|| payload.strip_prefix(b"peer-begin:"))
+        {
             let request = std::str::from_utf8(request).unwrap();
             let (route, payload) = request.split_once('\n').unwrap();
             let mut route = route.split('|');
@@ -28,7 +43,12 @@ impl exports::rintawa::engine::transport_handler::Guest for Fixture {
                 component_id: route.next().unwrap().into(),
                 activation: route.next().unwrap().parse().unwrap(),
             };
-            return transport::begin_query_to(point, payload.as_bytes(), &expected)
+            let result = if peer {
+                transport::begin_query_peer(point, payload.as_bytes(), &expected)
+            } else {
+                transport::begin_query_to(point, payload.as_bytes(), &expected)
+            };
+            return result
                 .map(|handle| handle.to_string().into_bytes())
                 .unwrap_or_else(|error| format!("error:{error:?}").into_bytes());
         }

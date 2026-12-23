@@ -63,7 +63,7 @@ fn test_should_process_commands_in_fifo_order() -> Result<()> {
     let evaluations = system.evaluations();
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
 
     let items: Vec<ItemId> = (0..3).map(|_| ItemId::new()).collect();
@@ -75,7 +75,7 @@ fn test_should_process_commands_in_fifo_order() -> Result<()> {
             serde_json::json!({ "sequence": index + 1, "item": item.to_string() }),
         );
         let command_id = submitted.id();
-        let ticket = runtime.submit(submitted)?;
+        let ticket = runtime.submit(common::target(), submitted)?;
         assert_eq!(ticket.command_id(), command_id);
         tickets.push((command_id, ticket));
     }
@@ -114,27 +114,36 @@ fn test_should_apply_bounded_queue_backpressure() -> Result<()> {
 
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
     builder.set_policy(WorldRuntimePolicy::new(1));
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
 
-    let first = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": ItemId::new().to_string() }),
-    ))?;
+    let first = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": ItemId::new().to_string() }),
+        ),
+    )?;
     started.wait();
 
-    let second = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": ItemId::new().to_string() }),
-    ))?;
+    let second = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": ItemId::new().to_string() }),
+        ),
+    )?;
     // Capacity one means one running evaluation plus one waiting job.
-    let overflow = runtime.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "item": ItemId::new().to_string() }),
-    ));
+    let overflow = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "item": ItemId::new().to_string() }),
+        ),
+    );
 
     release.wait();
     let error = match overflow {
@@ -188,17 +197,20 @@ fn test_should_revoke_cloned_client_before_worker_join() -> Result<()> {
     let principal = PrincipalId::new();
     let system = RecordingSystem::new(schemas.command.clone());
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
-    builder.register_system(system)?;
+    builder.register_system(common::target(), system)?;
     let runtime = builder.start()?;
     let client = runtime.client();
 
     // Leaving a completed-or-pending ticket unconsumed must not retain a sender
     // clone and prevent shutdown from joining the authoritative worker.
-    let unused_ticket = client.submit(command(
-        &schemas.command,
-        principal,
-        serde_json::json!({ "sequence": 1, "item": ItemId::new().to_string() }),
-    ))?;
+    let unused_ticket = client.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            principal,
+            serde_json::json!({ "sequence": 1, "item": ItemId::new().to_string() }),
+        ),
+    )?;
     runtime.shutdown()?;
 
     assert!(matches!(
@@ -208,11 +220,14 @@ fn test_should_revoke_cloned_client_before_worker_join() -> Result<()> {
         Err(WorldRuntimeError::RuntimeStopped)
     ));
     assert!(matches!(
-        client.submit(command(
-            &schemas.command,
-            PrincipalId::new(),
-            serde_json::json!({ "sequence": 2, "item": ItemId::new().to_string() }),
-        )),
+        client.submit(
+            common::target(),
+            command(
+                &schemas.command,
+                PrincipalId::new(),
+                serde_json::json!({ "sequence": 2, "item": ItemId::new().to_string() }),
+            )
+        ),
         Err(WorldRuntimeError::RuntimeStopped)
     ));
     drop(unused_ticket);
@@ -253,18 +268,24 @@ fn test_should_serialize_metadata_behind_system_evaluation() -> Result<()> {
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
     let started = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
-    builder.register_system(BlockingFirstSystem {
-        command_schema: schemas.command.clone(),
-        invocations: Arc::new(AtomicUsize::new(0)),
-        started: started.clone(),
-        release: release.clone(),
-    })?;
+    builder.register_system(
+        common::target(),
+        BlockingFirstSystem {
+            command_schema: schemas.command.clone(),
+            invocations: Arc::new(AtomicUsize::new(0)),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    )?;
     let runtime = builder.start()?;
-    let command_ticket = runtime.submit(command(
-        &schemas.command,
-        PrincipalId::new(),
-        serde_json::json!({"item": ItemId::new().to_string()}),
-    ))?;
+    let command_ticket = runtime.submit(
+        common::target(),
+        command(
+            &schemas.command,
+            PrincipalId::new(),
+            serde_json::json!({"item": ItemId::new().to_string()}),
+        ),
+    )?;
     started.wait();
     let client = runtime.client();
     let (result_tx, result_rx) = mpsc::channel();
@@ -295,17 +316,21 @@ fn test_pending_command_bytes_include_evaluation_and_release_after_completion() 
         PrincipalId::new(),
         serde_json::json!({"item":ItemId::new().to_string(),"padding":"x".repeat(4096)}),
     );
-    let bytes = serde_json::to_vec(&first_command)?.len();
+    let bytes =
+        serde_json::to_vec(&common::target())?.len() + serde_json::to_vec(&first_command)?.len();
     let mut builder = runtime_builder(storage, &[&schemas.command])?;
     builder.set_policy(WorldRuntimePolicy::new(128).with_pending_command_bytes(bytes));
-    builder.register_system(BlockingFirstSystem {
-        command_schema: schemas.command.clone(),
-        invocations: Arc::new(AtomicUsize::new(0)),
-        started: started.clone(),
-        release: release.clone(),
-    })?;
+    builder.register_system(
+        common::target(),
+        BlockingFirstSystem {
+            command_schema: schemas.command.clone(),
+            invocations: Arc::new(AtomicUsize::new(0)),
+            started: started.clone(),
+            release: release.clone(),
+        },
+    )?;
     let runtime = builder.start()?;
-    let first = runtime.submit(first_command)?;
+    let first = runtime.submit(common::target(), first_command)?;
     started.wait();
     let request = || {
         command(
@@ -314,7 +339,7 @@ fn test_pending_command_bytes_include_evaluation_and_release_after_completion() 
             serde_json::json!({"item":ItemId::new().to_string()}),
         )
     };
-    let rejected = runtime.client().submit(request());
+    let rejected = runtime.client().submit(common::target(), request());
     // Always release before asserting: failed assertions cannot strand a worker.
     release.wait();
     assert!(matches!(
@@ -322,18 +347,21 @@ fn test_pending_command_bytes_include_evaluation_and_release_after_completion() 
         Err(WorldRuntimeError::PendingCommandBytesExceeded)
     ));
     first.wait()?;
-    runtime.client().submit(request())?.wait()?;
+    runtime
+        .client()
+        .submit(common::target(), request())?
+        .wait()?;
     // A rejected command also frees its serialized reservation.
     assert!(
         runtime
-            .submit(WorldCommand::system(
-                schemas.command.clone(),
-                serde_json::json!({})
-            ))?
+            .submit(
+                common::target(),
+                WorldCommand::system(schemas.command.clone(), serde_json::json!({}))
+            )?
             .wait()
             .is_err()
     );
-    runtime.submit(request())?.wait()?;
+    runtime.submit(common::target(), request())?.wait()?;
     runtime.shutdown()?;
     Ok(())
 }

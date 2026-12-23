@@ -42,3 +42,6 @@ pub mod types;
 pub mod world;
 
 pub mod prelude;
+
+/// Strict JSON decoding for protocol admission.
+pub mod json;

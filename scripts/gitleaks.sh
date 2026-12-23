@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Fetch and verify the project's pinned Gitleaks scanner so everyone uses the same version.
+# Pass Gitleaks arguments directly, for example `bash scripts/gitleaks.sh version`.
 
 set -euo pipefail
 

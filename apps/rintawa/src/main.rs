@@ -1,18 +1,25 @@
 //! Command-line entry point for running and managing a local Rintawa host.
 
+mod launcher;
+mod native_actions;
 mod secret_cli;
+mod startup;
 
 use std::{
-    env,
     path::PathBuf,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use launcher::{Exit, emit};
 use rintawa_artifacts::ArtifactDigest;
 use rintawa_host::{HOST_SCOPE, HostHome, HostRuntime};
+use rintawa_launch::{Command, Presentation};
 use rintawa_sdk::{
     contracts::ComponentRef, runtime_permissions::RuntimePermission, types::RuntimeScopeId,
     world::WorldId,
@@ -46,6 +53,8 @@ enum Commands {
     TemplateInfo { digest: ArtifactDigest },
     /// Export a stopped supported World, including committed data, as a template.
     WorldExport { id: WorldId, path: PathBuf },
+    /// Delete one unreferenced exact RTW archive.
+    DeleteArtifact { digest: ArtifactDigest },
     /// Show baseline extension activations.
     List,
     /// Enable one baseline activation by extension ID.
@@ -84,6 +93,13 @@ enum Commands {
         #[arg(long, default_value = HOST_SCOPE)]
         scope: String,
     },
+    /// List explicitly reusable runtime policies across Home and Worlds.
+    ListReusablePermissions,
+    /// Remove an exact reusable policy while the Host is stopped.
+    RevokeReusablePermissions {
+        artifact: ArtifactDigest,
+        component: String,
+    },
     /// List explicitly approved local HTTP origins for one composition scope.
     ListHttpOrigins {
         /// Baseline, default-world recipe or exact World runtime scope.
@@ -118,28 +134,17 @@ enum Commands {
     SecretSet { path: String },
     /// Delete a credential without reading it back.
     SecretDelete { path: String },
-    /// Inspect or explicitly select the home-local secret backend (no migration).
-    SecretBackend {
-        backend: Option<rintawa_host::SecretBackend>,
-    },
     /// Create a shared secret from bounded UTF-8 stdin, without granting any reader.
-    #[cfg(target_os = "linux")]
     SecretCreate { label: String },
-    /// Explicitly import a legacy system path into a new managed system entry.
-    #[cfg(target_os = "linux")]
-    SecretImport { path: String, label: String },
     /// List shared metadata and persisted consumers; never print secret values.
-    #[cfg(target_os = "linux")]
     SecretList,
     /// Rename an entry, requiring its current revision from secret-list.
-    #[cfg(target_os = "linux")]
     SecretRename {
         id: String,
         revision: u64,
         label: String,
     },
     /// Replace a shared value from stdin for all readers, with explicit confirmation.
-    #[cfg(target_os = "linux")]
     SecretReplace {
         id: String,
         revision: u64,
@@ -147,7 +152,6 @@ enum Commands {
         confirm: bool,
     },
     /// Delete a shared entry; consumers keep a missing reference until disconnected.
-    #[cfg(target_os = "linux")]
     SecretRemove {
         id: String,
         revision: u64,
@@ -189,18 +193,50 @@ enum Commands {
         /// Stable world identifier.
         id: WorldId,
     },
+    /// Configure optional desktop launcher choices.
+    Launcher {
+        #[command(subcommand)]
+        action: startup::LauncherCommand,
+    },
+    /// Administrator bindings for Host component actions.
+    Native {
+        #[command(subcommand)]
+        action: native_actions::NativeCommand,
+    },
     /// Start the pre-world baseline composition from persisted exact digests.
     Run {
         /// Start the composition once, then shut down.
         #[arg(long)]
         once: bool,
+        #[arg(long, hide = true, conflicts_with = "once")]
+        managed: bool,
+        #[arg(long, hide = true, requires = "managed")]
+        entry: Option<String>,
     },
 }
 
 fn main() -> Result<()> {
-    init_tracing();
+    if rintawa_launch::report_build("rintawa", cfg!(feature = "self-update"))? {
+        return Ok(());
+    }
+    let policy = rintawa_launch::policy(cfg!(feature = "self-update"));
     let cli = Cli::parse();
-    let home = HostHome::open(resolve_home(cli.home)?)?;
+    let managed = matches!(cli.command, Commands::Run { managed: true, .. });
+    let _installation = if policy.is_some() {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().context("missing installation directory")?;
+        let lease =
+            rintawa_launch::Installation::enter(root).context("application update in progress")?;
+        anyhow::ensure!(
+            !root.join(rintawa_launch::PENDING).try_exists()?,
+            "incomplete application update, run rintawa-launcher to finish it"
+        );
+        (!managed).then_some(lease)
+    } else {
+        None
+    };
+    init_tracing(managed);
+    let home = HostHome::open(rintawa_home::resolve(cli.home)?)?;
     match cli.command {
         Commands::Install { path, disabled } => install(&home, path, disabled),
         Commands::PackageInstall { path } => {
@@ -231,6 +267,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Commands::DeleteArtifact { digest } => Ok(home.delete_artifact(&digest)?),
         Commands::List => list(&home),
         Commands::Enable { id } => set_enabled(&home, id, true),
         Commands::Disable { id } => set_enabled(&home, id, false),
@@ -247,6 +284,31 @@ fn main() -> Result<()> {
             permission,
             scope,
         } => revoke_runtime_permission(&home, instance, component, permission, scope),
+        Commands::ListReusablePermissions => {
+            for rule in home.list_reusable_permissions()? {
+                println!("{} {}:", rule.artifact, rule.component);
+                for permission in rule.rights.granted {
+                    println!("  {}", permission);
+                }
+                for origin in rule.rights.http_origins {
+                    println!("  {}", origin);
+                }
+            }
+            Ok(())
+        }
+        Commands::RevokeReusablePermissions {
+            artifact,
+            component,
+        } => {
+            home.revoke_reusable_permissions(
+                &artifact,
+                &rintawa_sdk::types::ComponentId::new(component),
+            )?;
+            println!(
+                "Reusable policy removed; independent local approvals are unchanged. Restart any running Host."
+            );
+            Ok(())
+        }
         Commands::ListHttpOrigins { scope } => list_http_origins(&home, scope),
         Commands::GrantHttpOrigin {
             instance,
@@ -262,22 +324,8 @@ fn main() -> Result<()> {
         } => revoke_http_origin(&home, instance, component, origin, scope),
         Commands::SecretSet { path } => secret_cli::store(&home, &path),
         Commands::SecretDelete { path } => secret_cli::delete(&home, &path),
-        Commands::SecretBackend { backend } => secret_cli::backend(&home, backend),
-        #[cfg(target_os = "linux")]
         Commands::SecretCreate { label } => secret_cli::create(&home, &label),
-        #[cfg(target_os = "linux")]
-        Commands::SecretImport { path, label } => {
-            let entry =
-                home.import_legacy_secret(&rintawa_sdk::secrets::SecretPath::parse(path)?, &label)?;
-            println!(
-                "{} revision={} {:?}; original legacy value retained.",
-                entry.id, entry.revision, entry.label
-            );
-            Ok(())
-        }
-        #[cfg(target_os = "linux")]
         Commands::SecretList => secret_cli::list(&home),
-        #[cfg(target_os = "linux")]
         Commands::SecretRename {
             id,
             revision,
@@ -287,13 +335,11 @@ fn main() -> Result<()> {
             println!("{} revision={} {:?}", entry.id, entry.revision, entry.label);
             Ok(())
         }
-        #[cfg(target_os = "linux")]
         Commands::SecretReplace {
             id,
             revision,
             confirm: _,
         } => secret_cli::replace(&home, &id, revision),
-        #[cfg(target_os = "linux")]
         Commands::SecretRemove {
             id,
             revision,
@@ -354,17 +400,27 @@ fn main() -> Result<()> {
         }
         Commands::WorldList => world_list(&home),
         Commands::WorldInfo { id } => world_info(&home, id),
-        Commands::Run { once } => run(&home, once),
+        Commands::Launcher { action } => startup::configure(&home, action),
+        Commands::Native { action } => native_actions::configure(&home, action),
+        Commands::Run {
+            once,
+            managed,
+            entry,
+        } => run(&home, once, managed, entry),
     }
 }
 
-fn init_tracing() {
+fn init_tracing(managed: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+        .with_target(false);
+    if managed {
+        let _ = builder.with_writer(std::io::stderr).try_init();
+    } else {
+        let _ = builder.try_init();
+    }
 }
 
 fn install(home: &HostHome, path: PathBuf, disabled: bool) -> Result<()> {
@@ -538,67 +594,69 @@ fn world_info(home: &HostHome, world_id: WorldId) -> Result<()> {
     Ok(())
 }
 
-fn run(home: &HostHome, once: bool) -> Result<()> {
-    let mut runtime = HostRuntime::start(home)?;
-    let operation_result = if once {
-        Ok(())
-    } else {
-        run_until_interrupt(&mut runtime)
-    };
-    let shutdown_result = runtime.shutdown().map_err(anyhow::Error::from);
-
-    match (operation_result, shutdown_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(operation_error), Err(shutdown_error)) => {
-            Err(operation_error.context(format!("runtime shutdown also failed: {shutdown_error}")))
-        }
-    }
-}
-
-fn run_until_interrupt(runtime: &mut HostRuntime) -> Result<()> {
-    println!("running; press Ctrl+C to stop");
-    let receiver = interrupt_receiver()?;
-    let maximum_idle_wait = Duration::from_millis(250);
-    loop {
-        let wait = runtime
-            .poll_runtime()?
-            .map_or(maximum_idle_wait, |delay| delay.min(maximum_idle_wait));
-        match receiver.recv_timeout(wait) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-    }
-}
-
-fn resolve_home(override_home: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(path) = override_home {
-        return Ok(path);
-    }
-    if let Some(path) = env::var_os("RINTAWA_HOME") {
-        return Ok(PathBuf::from(path));
-    }
-    #[cfg(windows)]
-    if let Some(path) = env::var_os("LOCALAPPDATA") {
-        return Ok(PathBuf::from(path).join("Rintawa"));
-    }
-    #[cfg(not(windows))]
-    if let Some(path) = env::var_os("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(path).join("rintawa"));
-    }
-    if let Some(path) = env::var_os("HOME") {
-        return Ok(PathBuf::from(path).join(".local/share/rintawa"));
-    }
-    bail!("cannot resolve Rintawa home; pass --home or set RINTAWA_HOME")
-}
-
-fn interrupt_receiver() -> Result<mpsc::Receiver<()>> {
-    let (sender, receiver) = mpsc::channel();
+fn run(home: &HostHome, once: bool, managed: bool, entry: Option<String>) -> Result<()> {
+    let (exit, receiver) = mpsc::sync_channel(1);
+    let signal = exit.clone();
     ctrlc::set_handler(move || {
-        let _ = sender.send(());
+        let _ = signal.try_send(Exit::Stop);
     })
     .context("failed to install Ctrl+C handler")?;
-    Ok(receiver)
+    let actions = Arc::new(native_actions::Actions::new(home.root(), exit.clone()));
+    let control = if managed {
+        anyhow::ensure!(
+            rintawa_home::is_trusted(home.root())?,
+            "unsafe launcher Home"
+        );
+        Some(Arc::new(launcher::Managed::new(
+            HostHome::open(home.root())?,
+            entry,
+            exit,
+            Arc::downgrade(&actions),
+        ))
+            as Arc<dyn rintawa_extension_engine::LauncherAccess>)
+    } else {
+        None
+    };
+    let mut runtime = HostRuntime::start_with_services(home, control, Some(actions.clone()))?;
+    let result = (|| -> Result<Exit> {
+        if once {
+            return Ok(Exit::Stop);
+        }
+        if managed {
+            emit(Command::Present(Presentation::Started {
+                shell: runtime.host_shell_provider().is_some(),
+            }))?;
+        } else {
+            println!("running; press Ctrl+C to stop");
+        }
+        let maximum = Duration::from_millis(250);
+        let mut last = std::time::Instant::now();
+        loop {
+            let delay = runtime.poll_runtime()?.unwrap_or(maximum).min(maximum);
+            if last.elapsed() >= maximum {
+                actions.maintain();
+                last = std::time::Instant::now();
+            }
+            match receiver.recv_timeout(delay) {
+                Ok(request) => return Ok(request),
+                Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    })();
+    let shutdown = runtime.shutdown();
+    if let Err(error) = shutdown {
+        return match result {
+            Err(cause) => Err(cause.context(format!("runtime shutdown also failed: {error}"))),
+            Ok(_) => Err(error.into()),
+        };
+    }
+    match result? {
+        Exit::Stop => {}
+        Exit::Restart => emit(Command::Restart)?,
+        Exit::Install(ticket) => emit(Command::Install { ticket })?,
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -141,8 +141,15 @@ impl RtwExtensionLoader {
         instance_id: ExtensionInstanceId,
         scope_id: RuntimeScopeId,
     ) -> EngineResult<RtwExtensionLoadOutcome> {
+        let lease = store.lease(digest)?;
         let archive = store.open_artifact(digest)?;
-        self.try_load_archive(engine, archive, digest.clone(), instance_id, scope_id)
+        self.try_load_archive(
+            engine,
+            archive,
+            (digest.clone(), lease),
+            instance_id,
+            scope_id,
+        )
     }
 
     /// Reads and validates the extension manifest from one exact stored artifact.
@@ -151,19 +158,16 @@ impl RtwExtensionLoader {
     /// used by runtime loading without registering or starting the extension.
     pub fn read_stored_manifest(
         &self,
-        engine: &ExtensionEngine,
+        _engine: &ExtensionEngine,
         store: &ArtifactStore,
         digest: &ArtifactDigest,
     ) -> EngineResult<ExtensionManifest> {
         let mut archive = store.open_artifact(digest)?;
-        self.read_manifest(engine, &mut archive)
+        self.read_manifest(&mut archive)
     }
 
-    fn read_manifest(
-        &self,
-        engine: &ExtensionEngine,
-        archive: &mut RtwArchive,
-    ) -> EngineResult<ExtensionManifest> {
+    /// Validate an already opened extension without activating any component.
+    pub fn read_manifest(&self, archive: &mut RtwArchive) -> EngineResult<ExtensionManifest> {
         let content = &archive.manifest().content;
         if content.id() != EXTENSION_CONTENT_ID || content.major() != EXTENSION_CONTENT_MAJOR {
             return Err(EngineError::UnsupportedExtensionArtifactContent(
@@ -186,19 +190,42 @@ impl RtwExtensionLoader {
         let manifest_bytes = archive.read(&manifest_path)?;
         let raw_manifest = std::str::from_utf8(&manifest_bytes)
             .map_err(|_| EngineError::ExtensionManifestEncoding(manifest_path.to_string()))?;
-        engine.parse_manifest(raw_manifest)
+        let manifest: ExtensionManifest = toml::from_str(raw_manifest)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub(crate) fn precompile_stored_extension(
+        &self,
+        compiler: &crate::runtime::WasmCompiler,
+        store: &ArtifactStore,
+        digest: &ArtifactDigest,
+    ) -> EngineResult<()> {
+        let mut archive = store.open_artifact(digest)?;
+        let manifest_path = archive.manifest().entry.clone();
+        let manifest = self.read_manifest(&mut archive)?;
+        for descriptor in &manifest.components {
+            if descriptor.target.as_str() == WASM_COMPONENT_TARGET_V1 {
+                let entry = descriptor.entry.as_deref().unwrap_or(DEFAULT_WASM_ENTRY);
+                let mut source = RtwComponentSource::new(&mut archive, &manifest_path);
+                let artifact_path = source.resolve_component_entry(entry)?;
+                let bytes = source.read(&artifact_path)?;
+                compiler.precompile(&descriptor.id, &bytes)?;
+            }
+        }
+        Ok(())
     }
 
     fn try_load_archive(
         &self,
         engine: &mut ExtensionEngine,
         mut archive: RtwArchive,
-        digest: ArtifactDigest,
+        artifact: (ArtifactDigest, std::fs::File),
         instance_id: ExtensionInstanceId,
         scope_id: RuntimeScopeId,
     ) -> EngineResult<RtwExtensionLoadOutcome> {
         let manifest_path = archive.manifest().entry.clone();
-        let manifest = self.read_manifest(engine, &mut archive)?;
+        let manifest = self.read_manifest(&mut archive)?;
         let extension_id = manifest.id.clone();
 
         let mut resolved_hosts = BTreeMap::new();
@@ -283,7 +310,7 @@ impl RtwExtensionLoader {
             manifest,
             components,
             execution_target_dependencies,
-            Some(digest),
+            Some(artifact),
         )?;
         Ok(RtwExtensionLoadOutcome::Loaded(RegisteredExtensionLoad {
             extension_id,

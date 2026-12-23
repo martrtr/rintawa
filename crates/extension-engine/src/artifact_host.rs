@@ -2,6 +2,7 @@
 
 use rintawa_artifacts::{ArtifactPath, RtwArchive, RtwError};
 use rintawa_sdk::{manifest::ComponentDescriptor, traits::Component};
+use std::sync::{Arc, Mutex, Weak};
 use thiserror::Error;
 
 /// Failure returned by an RTW component target host while creating a component.
@@ -88,7 +89,7 @@ impl<'a> RtwComponentSource<'a> {
 
     pub(crate) fn fork_owned(&self) -> Result<OwnedRtwComponentSource, RtwError> {
         Ok(OwnedRtwComponentSource {
-            archive: self.archive.fork()?,
+            archive: Arc::new(Mutex::new(self.archive.fork()?)),
             extension_manifest_path: self.extension_manifest_path.clone(),
         })
     }
@@ -96,11 +97,22 @@ impl<'a> RtwComponentSource<'a> {
 
 /// Owned validated RTW view used by bounded guest artifact resources.
 pub struct OwnedRtwComponentSource {
-    archive: RtwArchive,
+    archive: Arc<Mutex<RtwArchive>>,
     extension_manifest_path: ArtifactPath,
 }
 
+/// A provider-side reference that cannot prolong the component lifetime.
+pub type RetainedArtifact = Weak<Mutex<RtwArchive>>;
+
 impl OwnedRtwComponentSource {
+    pub(crate) fn retain(&self) -> Option<RetainedArtifact> {
+        (Arc::weak_count(&self.archive) == 0).then(|| Arc::downgrade(&self.archive))
+    }
+
+    pub(crate) fn into_lease(self) -> Option<Arc<Mutex<RtwArchive>>> {
+        (Arc::weak_count(&self.archive) != 0).then_some(self.archive)
+    }
+
     pub(crate) fn resolve_component_entry(&self, entry: &str) -> Result<ArtifactPath, RtwError> {
         resolve_relative_entry(&self.extension_manifest_path, entry)
     }
@@ -115,7 +127,11 @@ impl OwnedRtwComponentSource {
 
     pub(crate) fn path_strings_with_limit(&self, maximum_bytes: usize) -> Option<Vec<String>> {
         collect_path_strings_with_limit(
-            self.archive.entries().map(|entry| entry.path.as_str()),
+            self.archive
+                .lock()
+                .ok()?
+                .entries()
+                .map(|entry| entry.path.as_str()),
             maximum_bytes,
         )
     }
@@ -125,7 +141,10 @@ impl OwnedRtwComponentSource {
         path: &ArtifactPath,
         maximum_bytes: u64,
     ) -> Result<Vec<u8>, RtwError> {
-        self.archive.read_with_limit(path, maximum_bytes)
+        self.archive
+            .lock()
+            .map_err(|_| std::io::Error::other("RTW unavailable"))?
+            .read_with_limit(path, maximum_bytes)
     }
 }
 
@@ -150,7 +169,8 @@ pub trait RtwComponentHost: Send + Sync {
     ) -> RtwComponentHostResult<Box<dyn Component>>;
 }
 
-pub(crate) fn resolve_relative_entry(
+/// Resolve a descriptor relative to its declaring file inside an RTW.
+pub fn resolve_relative_entry(
     base_file: &ArtifactPath,
     entry: &str,
 ) -> Result<ArtifactPath, RtwError> {

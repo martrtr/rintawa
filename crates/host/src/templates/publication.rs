@@ -14,10 +14,11 @@ use std::{
 use tempfile::TempDir;
 
 pub(super) struct Stage {
-    pub directory: TempDir,
+    // Drop the inner handle before TempDir removes its parent on Windows.
     pub(super) _ownership: File,
+    pub directory: TempDir,
 }
-fn coordination(home: &HostHome) -> HostResult<File> {
+pub(super) fn coordination(home: &HostHome) -> HostResult<File> {
     let path = home.root.join("world-staging.lock");
     if let Ok(metadata) = fs::symlink_metadata(&path)
         && (!metadata.is_file() || metadata.file_type().is_symlink())
@@ -64,6 +65,9 @@ impl Stage {
     }
 }
 impl HostHome {
+    pub(crate) fn lock_world_publication(&self) -> HostResult<File> {
+        coordination(self)
+    }
     pub(crate) fn lock_world_lifecycle(&self, world: WorldId) -> HostResult<File> {
         let path = self.existing_world_directory(world)?.join("runtime.lock");
         if let Ok(metadata) = fs::symlink_metadata(&path)
@@ -122,6 +126,8 @@ impl HostHome {
                 .open(lock_path)?;
             match lock.try_lock() {
                 Ok(()) => {
+                    // The coordination lock excludes new owners during removal.
+                    drop(lock);
                     fs::remove_dir_all(entry.path())?;
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -136,25 +142,42 @@ impl HostHome {
         seed: Option<&Path>,
         manifest: &WorldManifest,
     ) -> HostResult<crate::CreatedTemplateWorld> {
-        self.publish_world_with_profile(recipe, seed, manifest, |_| {})
+        self.publish_world_with_profile(WorldId::new(), recipe, seed, manifest, |_| {})
     }
 
     pub(super) fn publish_world_with_profile(
         &self,
+        world: WorldId,
         recipe: &CompositionProfile,
         seed: Option<&Path>,
         manifest: &WorldManifest,
         configure: impl FnOnce(&mut CompositionProfile),
     ) -> HostResult<crate::CreatedTemplateWorld> {
         let stage = Stage::new(self)?;
-        let world = WorldId::new();
         let database = stage.path().join(WORLD_DATABASE_FILE);
         let storage = match seed {
             Some(seed) => SqliteWorldStorage::create_from_seed(seed, &database, world, manifest)?,
             None => SqliteWorldStorage::create_with_manifest(&database, world, manifest)?,
         };
         let mut profile = recipe.materialize_all(world_runtime_scope_id(world));
+        if seed.is_some() {
+            let mapping = recipe
+                .activations
+                .iter()
+                .zip(&profile.activations)
+                .map(|(source, target)| {
+                    (
+                        source.instance_id.to_string(),
+                        target.instance_id.to_string(),
+                    )
+                })
+                .collect();
+            self.rewrite_portable_instances(&storage, &recipe.activations, &mapping)?;
+        }
         configure(&mut profile);
+        // A recipe may have been read before staging began. Verify its exact
+        // references while deletion is excluded by this stage's ownership.
+        self.verify_composition_artifacts(&profile)?;
         #[cfg(test)]
         crate::BEFORE_INITIAL_COMPOSITION.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -170,14 +193,43 @@ impl HostHome {
             )
         });
         drop(storage); // Close/checkpoint SQLite before moving its containing directory.
-        File::open(&database)?.sync_all()?;
+        // FlushFileBuffers on Windows requires a writable handle.
+        File::options().write(true).open(&database)?.sync_all()?;
         sync_directory(stage.path())?;
         let _coordination = coordination(self)?;
-        let destination = self.worlds_directory.join(world.to_string());
-        if destination.try_exists()? {
-            return Err(HostError::WorldIdCollision);
+        // Requirements may have changed while this World was staged.
+        if !profile.execution_requirements.is_empty() {
+            self.resolve_execution_requirements(&profile.execution_requirements)?;
         }
-        fs::rename(stage.path(), destination)?;
+        // Publication now holds the coordination lock. Close the last handle
+        // inside the staging directory before renaming it on Windows.
+        drop(stage._ownership);
+        let destination = self.worlds_directory.join(world.to_string());
+        // Never adopt or replace an occupied identity, including a dangling link.
+        // The coordination lock serializes Host publications. On Linux the
+        // rename itself also refuses replacement atomically.
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => return Err(HostError::WorldIdCollision),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            match renameat_with(
+                CWD,
+                stage.directory.path(),
+                CWD,
+                &destination,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => return Err(HostError::WorldIdCollision),
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        fs::rename(stage.directory.path(), destination)?;
         let _ = stage.directory.keep();
         // Failure here is an unknown publication outcome. Never delete a published World.
         sync_directory(&self.worlds_directory)?;

@@ -182,6 +182,7 @@ fn manifest(id: &str) -> ExtensionManifest {
 fn install_overlay(
     root: &std::path::Path,
     home: &HostHome,
+    host: &mut HostRuntime,
     world: WorldId,
     name: &str,
     components: &[&str],
@@ -205,9 +206,17 @@ fn install_overlay(
         .import_rtw_bytes(&std::fs::read(archive)?)?
         .digest()
         .clone();
-    Ok(home
-        .select_world_stored_rtw(world, &digest, Some(true))?
-        .instance_id)
+    let selected = host.configure_world_activation_group(
+        home,
+        world,
+        &[crate::WorldActivationEdit {
+            subject: name.into(),
+            slot: None,
+            expected: None,
+            selection: Some((digest, true)),
+        }],
+    )?;
+    Ok(selected.last().expect("new activation").instance_id.clone())
 }
 
 struct Harness {
@@ -253,10 +262,12 @@ impl Harness {
                 probe: probe.clone(),
             }),
         )?;
-        let completed = install_overlay(root.path(), &home, world, "r1.done", &["done"])?;
+        let completed =
+            install_overlay(root.path(), &home, &mut host, world, "r1.done", &["done"])?;
         let instance = install_overlay(
             root.path(),
             &home,
+            &mut host,
             world,
             "r1.overlay",
             &["completed", "busy", "fail"],
@@ -561,7 +572,8 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     let mut fixture = Harness::new(false)?;
     fixture.host.activate_world(&fixture.home, fixture.world)?;
     fixture.probe.release();
-    let replacement = HostRuntime::start(&fixture.home)?;
+    let independent = HostHome::open(fixture._root.path().join("independent"))?;
+    let replacement = HostRuntime::start(&independent)?;
     let active = std::mem::replace(&mut fixture.host, replacement);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -572,6 +584,10 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     let worker = std::thread::spawn(move || drop(active));
     let dropped_component = ready_rx.recv_timeout(Duration::from_secs(5))?;
     assert!(!dropped_component.is_empty());
+    assert!(matches!(
+        HostRuntime::start(&fixture.home),
+        Err(HostError::HomeRuntimeBusy)
+    ));
     // HostRuntime::drop has already released WorldRuntime's writer before
     // entering the Engine component destructor barrier.
     drop(fixture.home.open_world_storage(fixture.world)?);
@@ -588,7 +604,54 @@ fn test_implicit_host_drop_keeps_world_locked_through_component_teardown() -> an
     fixture.home.load_world_state(fixture.world)?;
     release_tx.send(())?;
     worker.join().unwrap();
+    HostRuntime::start(&fixture.home)?.shutdown()?;
     drop(fixture.home.lock_world_lifecycle(fixture.world)?);
+    fixture.host.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn live_baseline_retries_busy_teardown_without_another_profile_write() -> anyhow::Result<()> {
+    let mut fixture = Harness::new(false)?;
+    for activation in fixture
+        .home
+        .load_world_composition(fixture.world)?
+        .activations
+    {
+        fixture
+            .home
+            .select_stored_rtw(&activation.artifact, Some(true))?;
+    }
+    fixture.host.poll_baseline();
+    let id = ExtensionInstanceId::new("r1.overlay");
+    assert!(fixture.host.active_baseline_artifact(&id).is_some());
+
+    fixture
+        .host
+        .host_access
+        .as_ref()
+        .unwrap()
+        .set_enabled("r1.overlay", false)
+        .unwrap();
+    fixture.host.poll_baseline();
+    assert_eq!(
+        fixture.host.engine.extension_instance_state(&id),
+        Some(ExtensionState::Stopping)
+    );
+    assert!(fixture.host.baseline_status().is_some());
+
+    fixture.probe.release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while fixture.host.engine.extension_instance_state(&id).is_some() {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "teardown was never retried"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        fixture.host.poll_baseline();
+    }
+    assert!(fixture.host.baseline_status().is_none());
+    assert_eq!(fixture.probe.stops("busy"), 1);
     fixture.host.shutdown()?;
     Ok(())
 }

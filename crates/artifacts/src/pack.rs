@@ -133,7 +133,10 @@ pub fn pack_entries_with_compression(
     writer.start_file(RTW_MANIFEST_PATH, options)?;
     writer.write_all(&manifest_bytes)?;
     for entry in &entries {
-        writer.start_file(entry.path.as_str(), options)?;
+        writer.start_file(
+            entry.path.as_str(),
+            options.large_file(needs_zip64(entry.bytes.len() as u64)),
+        )?;
         writer.write_all(&entry.bytes)?;
     }
     let bytes = writer.finish()?.into_inner();
@@ -409,12 +412,22 @@ fn archive_options(compression: RtwCompression) -> SimpleFileOptions {
         .unix_permissions(0o644)
 }
 
+// Reserve ZIP64 headers before writing potentially large compressed entries.
+// Deflate can slightly expand incompressible data; 2 GiB is conservatively
+// below the 32-bit ZIP size boundary and preserves small-entry encoding.
+fn needs_zip64(size: u64) -> bool {
+    size >= 2 * 1024 * 1024 * 1024
+}
+
 fn write_source_file(
     writer: &mut ZipWriter<File>,
     source: &SourceFile,
     options: SimpleFileOptions,
 ) -> RtwResult<()> {
-    writer.start_file(source.artifact_path.as_str(), options)?;
+    writer.start_file(
+        source.artifact_path.as_str(),
+        options.large_file(needs_zip64(source.size)),
+    )?;
     let mut input = File::open(&source.filesystem_path)?;
     std::io::copy(&mut input, writer)?;
     Ok(())

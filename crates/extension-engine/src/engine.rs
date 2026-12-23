@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rintawa_sdk::{
@@ -100,7 +100,6 @@ impl From<&OwnedWorldSchemaContribution> for RegisteredWorldSchema {
 }
 
 struct ManagedExtension {
-    verified_artifact: Option<rintawa_artifacts::ArtifactDigest>,
     instance_id: ExtensionInstanceId,
     scope_id: RuntimeScopeId,
     manifest: ExtensionManifest,
@@ -113,6 +112,7 @@ struct ManagedExtension {
     contract_providers: Vec<OwnedContractProvider>,
     contract_consumers: Vec<OwnedContractConsumer>,
     execution_target_dependencies: Vec<ExecutionTargetDependency>,
+    verified_artifact: Option<(rintawa_artifacts::ArtifactDigest, std::fs::File)>,
 }
 
 struct ManagedComponent {
@@ -153,7 +153,7 @@ struct OwnedContribution {
 /// The core engine managing extensions, native components, and contributions.
 pub struct ExtensionEngine {
     extensions: HashMap<ExtensionInstanceId, ManagedExtension>,
-    active_contributions: HashSet<(RuntimeScopeId, ContributionId)>,
+    active_contributions: HashSet<(RuntimeScopeId, ExtensionInstanceId, ContributionId)>,
     runtime_permissions: RuntimePermissionManager,
     secrets: SecretManager,
     transport: Transport,
@@ -163,6 +163,7 @@ pub struct ExtensionEngine {
     execution_targets: ExecutionTargetRegistry,
     host_access: HostAccessServices,
     memory: Arc<crate::runtime::MemoryBudget>,
+    wasm_compiler: Arc<Mutex<Option<Arc<crate::runtime::WasmCompiler>>>>,
 }
 
 /// Runtime scope used by legacy convenience APIs that do not specify one.
@@ -197,6 +198,7 @@ impl Default for ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
+            wasm_compiler: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -213,6 +215,29 @@ impl Drop for ExtensionEngine {
 }
 
 impl ExtensionEngine {
+    /// Creates an isolated registration stage with the currently live component
+    /// hosts and immutable compiled WASM code. It never owns or revokes the
+    /// source Engine's target registry or shares guest Stores.
+    pub fn registration_preflight_engine(&self) -> Self {
+        let mut stage = Self::new();
+        stage.execution_targets = self.execution_targets.snapshot_for_registration();
+        stage.wasm_compiler = self.wasm_compiler.clone();
+        stage
+    }
+
+    /// Returns a factory that snapshots live execution-target hosts at each use.
+    /// The factory captures the target registry and compiler, not guest Stores. Retirement removes
+    /// source hosts; each invocation owns a separate temporary registration map.
+    pub fn registration_preflight_factory(&self) -> Arc<dyn Fn() -> Self + Send + Sync> {
+        let targets = self.execution_targets.clone();
+        let compiler = self.wasm_compiler.clone();
+        Arc::new(move || {
+            let mut stage = Self::new();
+            stage.execution_targets = targets.snapshot_for_registration();
+            stage.wasm_compiler = compiler.clone();
+            stage
+        })
+    }
     /// Creates a new, empty [`ExtensionEngine`].
     pub fn new() -> Self {
         Self::default()
@@ -302,6 +327,7 @@ impl ExtensionEngine {
             execution_targets: ExecutionTargetRegistry::default(),
             host_access: HostAccessServices::unavailable(),
             memory: Arc::new(crate::runtime::MemoryBudget::new(512 * 1024 * 1024)),
+            wasm_compiler: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -363,6 +389,12 @@ impl ExtensionEngine {
                 component_id: owner.component_id.to_string(),
             });
         }
+        let execution_context = self.transport.contexts.context(owner, false).map_err(|_| {
+            EngineError::WorldSystemUnavailable {
+                instance_id: owner.instance_id.to_string(),
+                component_id: owner.component_id.to_string(),
+            }
+        })?;
         let component = extension
             .components
             .iter()
@@ -382,7 +414,7 @@ impl ExtensionEngine {
         component
             .as_any()
             .downcast_ref::<crate::runtime::WasmComponent>()
-            .and_then(crate::runtime::WasmComponent::world_system_endpoint)
+            .and_then(|component| component.world_system_endpoint(execution_context))
             .ok_or_else(|| EngineError::WorldSystemUnavailable {
                 instance_id: owner.instance_id.to_string(),
                 component_id: owner.component_id.to_string(),
@@ -417,6 +449,37 @@ impl ExtensionEngine {
         dependents
     }
 
+    /// Lists surviving consumers that would lose an execution target or a
+    /// currently satisfied required contract if these instances were unloaded.
+    pub fn surviving_dependents(
+        &self,
+        scope: &RuntimeScopeId,
+        removing: &HashSet<ExtensionInstanceId>,
+        preferred: &HashMap<ContractKey, ComponentRef>,
+    ) -> Vec<ExtensionInstanceId> {
+        let mut dependents: Vec<_> = removing
+            .iter()
+            .flat_map(|id| self.execution_target_dependents_of(id))
+            .filter(|id| !removing.contains(id))
+            .collect();
+        let before = self.composition_snapshot_for_scope(scope);
+        let after = self.resolve_with_preferences(
+            scope,
+            |ext| ext.state == ExtensionState::Active && !removing.contains(&ext.instance_id),
+            preferred,
+        );
+        for missing in after.unresolved.iter().filter(|binding| binding.required) {
+            if before.bindings.iter().any(|binding| {
+                binding.consumer == missing.consumer && binding.contract == missing.contract
+            }) {
+                dependents.push(missing.consumer.instance_id.clone());
+            }
+        }
+        dependents.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        dependents.dedup();
+        dependents
+    }
+
     fn ensure_execution_target_provider_not_in_use(
         &self,
         provider_instance_id: &ExtensionInstanceId,
@@ -442,6 +505,63 @@ impl ExtensionEngine {
         &self.secrets
     }
 
+    /// Configure Wasmtime's native compilation cache before loading components.
+    /// Only trusted native Host code may supply a private configuration file.
+    /// This does not share Store state or host bindings.
+    /// # Errors
+    /// Returns an error if the configuration or compiler cannot be initialized.
+    pub fn configure_wasm_compilation_cache(
+        &mut self,
+        config: &std::path::Path,
+    ) -> EngineResult<()> {
+        self.wasm_compiler = Arc::new(Mutex::new(Some(Arc::new(
+            crate::runtime::WasmCompiler::with_cache_config(Some(config))?,
+        ))));
+        Ok(())
+    }
+
+    fn wasm_compiler(&self) -> EngineResult<Arc<crate::runtime::WasmCompiler>> {
+        let compiler = {
+            let mut slot = self
+                .wasm_compiler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*slot {
+                Some(compiler) => compiler.clone(),
+                None => {
+                    let compiler = Arc::new(crate::runtime::WasmCompiler::new()?);
+                    *slot = Some(compiler.clone());
+                    compiler
+                }
+            }
+        };
+        Ok(compiler)
+    }
+
+    /// Prepare immutable compiled code for exact stored extension artifacts.
+    /// The returned native job owns no guest state, permission grants, or World
+    /// resources and can run outside the cooperative runtime pump.
+    /// # Errors
+    /// Returns compiler initialization errors; the job returns artifact or compilation errors.
+    pub fn wasm_precompile_job(
+        &self,
+        store_root: std::path::PathBuf,
+        digests: Vec<rintawa_artifacts::ArtifactDigest>,
+    ) -> EngineResult<Box<dyn FnOnce() -> EngineResult<()> + Send>> {
+        let compiler = self.wasm_compiler()?;
+        Ok(Box::new(move || {
+            let store = rintawa_artifacts::ArtifactStore::open(
+                store_root,
+                rintawa_artifacts::RtwLimits::default(),
+            )?;
+            let loader = crate::artifact_loader::RtwExtensionLoader::new();
+            for digest in digests {
+                loader.precompile_stored_extension(&compiler, &store, &digest)?;
+            }
+            Ok(())
+        }))
+    }
+
     /// Creates a WASM runtime bound to this engine's secret policy.
     ///
     /// Use this factory for components that may request `secret-read`. Creating
@@ -453,6 +573,7 @@ impl ExtensionEngine {
     /// Returns [`EngineError::WasmRuntime`] when Wasmtime cannot create the
     /// configured Component Model engine.
     pub fn wasm_runtime_engine(&self) -> EngineResult<WasmRuntimeEngine> {
+        let compiler = self.wasm_compiler()?;
         WasmRuntimeEngine::with_host_services(
             self.secrets.clone(),
             self.transport.clone(),
@@ -460,6 +581,7 @@ impl ExtensionEngine {
             self.runtime_permissions.clone(),
             self.host_access.clone(),
             self.memory.clone(),
+            compiler,
         )
     }
 
@@ -478,6 +600,16 @@ impl ExtensionEngine {
         provider: &ComponentRef,
     ) -> Result<(), TransportError> {
         self.transport.select_authoritative(scope, point, provider)
+    }
+
+    /// Replaces scoped point ownership atomically, preserving the previous
+    /// restrictions if any new owner conflicts with a live declaration.
+    pub fn replace_authoritative_transport_providers_in_scope(
+        &self,
+        scope: &RuntimeScopeId,
+        choices: &[(String, ComponentRef)],
+    ) -> Result<(), TransportError> {
+        self.transport.replace_authoritative(scope, choices)
     }
 
     /// Clears Host-selected transport providers when a composition is removed.
@@ -603,6 +735,19 @@ impl ExtensionEngine {
         owner: &ComponentRef,
     ) -> Result<ComponentPrincipal, TransportError> {
         Ok(self.transport.contexts.context(owner, false)?.principal)
+    }
+
+    /// Returns verified immutable provenance for an installed RTW instance.
+    /// Native instances without verified RTW bytes return `None`.
+    pub fn verified_artifact_digest(
+        &self,
+        instance_id: &ExtensionInstanceId,
+    ) -> Option<&rintawa_artifacts::ArtifactDigest> {
+        self.extensions
+            .get(instance_id)?
+            .verified_artifact
+            .as_ref()
+            .map(|(digest, _)| digest)
     }
 
     fn transport_context(
@@ -807,7 +952,7 @@ impl ExtensionEngine {
         manifest: ExtensionManifest,
         mut components: Vec<Box<dyn Component>>,
         execution_target_dependencies: Vec<ExecutionTargetDependency>,
-        verified_artifact: Option<rintawa_artifacts::ArtifactDigest>,
+        verified_artifact: Option<(rintawa_artifacts::ArtifactDigest, std::fs::File)>,
     ) -> EngineResult<()> {
         manifest.validate()?;
 
@@ -875,8 +1020,11 @@ impl ExtensionEngine {
             .collect();
 
         for contrib in &extension_contributions {
-            self.active_contributions
-                .insert((scope_id.clone(), contrib.descriptor.id.clone()));
+            self.active_contributions.insert((
+                scope_id.clone(),
+                instance_id.clone(),
+                contrib.descriptor.id.clone(),
+            ));
         }
 
         let managed = ManagedExtension {
@@ -1054,6 +1202,51 @@ impl ExtensionEngine {
             .map_err(|()| EngineError::RuntimePermissionUnavailable)
     }
 
+    /// Restores exact reusable rights for a registered, not yet started component.
+    /// The Host must hold its reusable policy lock through registration and start.
+    pub fn restore_reusable_runtime_rights(
+        &self,
+        instance_id: &ExtensionInstanceId,
+        component_id: &ComponentId,
+        rights: &crate::ReusableRuntimeRights,
+    ) -> EngineResult<()> {
+        let extension = self
+            .extensions
+            .get(instance_id)
+            .ok_or_else(|| EngineError::ExtensionInstanceNotFound(instance_id.to_string()))?;
+        let component = extension
+            .manifest
+            .components
+            .iter()
+            .find(|c| &c.id == component_id)
+            .ok_or_else(|| EngineError::RuntimePermissionComponentNotFound {
+                extension_id: extension.manifest.id.to_string(),
+                component_id: component_id.to_string(),
+            })?;
+        if rights
+            .granted
+            .iter()
+            .any(|g| !component.permissions.runtime.contains(g))
+            || (!rights.http_origins.is_empty()
+                && !rights.granted.contains(&RuntimePermission::HttpRequest))
+        {
+            return Err(EngineError::RuntimePermissionUnavailable);
+        }
+        if rights
+            .http_origins
+            .iter()
+            .any(|o| crate::canonical_http_loopback_origin(o).as_deref() != Some(o.as_str()))
+        {
+            return Err(EngineError::InvalidHttpLoopbackOrigin);
+        }
+        self.runtime_permissions
+            .install_reusable(
+                ComponentRef::new(instance_id.clone(), component_id.clone()),
+                rights,
+            )
+            .map_err(|()| EngineError::RuntimePermissionUnavailable)
+    }
+
     /// Grants one exact local HTTP origin to a manifest-authorized component.
     ///
     /// This Host-controlled capability is distinct from enabling generic HTTPS.
@@ -1186,7 +1379,11 @@ impl ExtensionEngine {
 
         if ext.state == ExtensionState::Stopped {
             for contrib in &ext.contributions {
-                let key = (ext.scope_id.clone(), contrib.descriptor.id.clone());
+                let key = (
+                    ext.scope_id.clone(),
+                    instance_id.clone(),
+                    contrib.descriptor.id.clone(),
+                );
                 if self.active_contributions.contains(&key) {
                     return Err(EngineError::LifecycleFailed {
                         extension_id: ext.manifest.id.to_string(),
@@ -1200,7 +1397,7 @@ impl ExtensionEngine {
             }
         }
         for component in &ext.components {
-            let verified = ext.verified_artifact.as_ref().and_then(|digest| {
+            let verified = ext.verified_artifact.as_ref().and_then(|(digest, _)| {
                 ext.manifest
                     .components
                     .iter()
@@ -1222,8 +1419,11 @@ impl ExtensionEngine {
         }
         if ext.state == ExtensionState::Stopped {
             for contribution in &ext.contributions {
-                self.active_contributions
-                    .insert((ext.scope_id.clone(), contribution.descriptor.id.clone()));
+                self.active_contributions.insert((
+                    ext.scope_id.clone(),
+                    instance_id.clone(),
+                    contribution.descriptor.id.clone(),
+                ));
             }
         }
 
@@ -1292,8 +1492,11 @@ impl ExtensionEngine {
 
                 if ext.state == ExtensionState::Stopped {
                     for contrib in &ext.contributions {
-                        self.active_contributions
-                            .remove(&(scope_id.clone(), contrib.descriptor.id.clone()));
+                        self.active_contributions.remove(&(
+                            scope_id.clone(),
+                            concrete_instance_id.clone(),
+                            contrib.descriptor.id.clone(),
+                        ));
                     }
                 }
 
@@ -1464,8 +1667,11 @@ impl ExtensionEngine {
         }
 
         for contrib in &ext.contributions {
-            self.active_contributions
-                .remove(&(scope_id.clone(), contrib.descriptor.id.clone()));
+            self.active_contributions.remove(&(
+                scope_id.clone(),
+                concrete_instance_id.clone(),
+                contrib.descriptor.id.clone(),
+            ));
         }
 
         self.execution_targets
@@ -1527,6 +1733,7 @@ impl ExtensionEngine {
             for contribution in &extension.contributions {
                 self.active_contributions.remove(&(
                     extension.scope_id.clone(),
+                    instance_id.clone(),
                     contribution.descriptor.id.clone(),
                 ));
             }
@@ -1658,6 +1865,10 @@ impl ExtensionEngine {
     /// Returns an error only when host-owned runtime infrastructure cannot be
     /// pumped safely. Extension callback failures are logged and contained.
     pub fn poll_runtime(&mut self) -> EngineResult<Option<Duration>> {
+        let sweep_started =
+            tracing::enabled!(target: "rintawa_runtime_timing", tracing::Level::TRACE)
+                .then(Instant::now);
+        tracing::trace!(target: "rintawa_runtime_timing", stage = "sweep_start");
         let mut components = Vec::new();
         for extension in self
             .extensions
@@ -1681,7 +1892,10 @@ impl ExtensionEngine {
                 .then_with(|| left.3.as_str().cmp(right.3.as_str()))
         });
 
-        let mut next_wake = None;
+        // Anchor each relative delay at callback completion, rather than at the
+        // end of the serial sweep. The pair represents an absolute due time
+        // even for Duration values too large to add to Instant.
+        let mut next_wake: Option<(Instant, Duration)> = None;
         for (extension_id, instance_id, scope_id, component_id, handle) in components {
             if !self
                 .extensions
@@ -1691,6 +1905,7 @@ impl ExtensionEngine {
                 continue;
             }
 
+            let component_started = sweep_started.map(|_| Instant::now());
             let poll_result = {
                 let identity = ComponentIdentity::new(
                     extension_id.clone(),
@@ -1707,10 +1922,25 @@ impl ExtensionEngine {
                 }
             };
 
+            let completed = Instant::now();
+            if let Some(started) = component_started {
+                tracing::trace!(
+                    target: "rintawa_runtime_timing",
+                    stage = "component_poll",
+                    extension = %extension_id, instance = %instance_id, component = %component_id,
+                    elapsed_us = started.elapsed().as_micros() as u64,
+                    next_delay_us = ?poll_result.as_ref().ok().copied().flatten().map(|d| d.as_micros() as u64),
+                    success = poll_result.is_ok(),
+                );
+            }
             match poll_result {
                 Ok(Some(delay)) => {
-                    next_wake =
-                        Some(next_wake.map_or(delay, |current: Duration| current.min(delay)));
+                    if next_wake.is_none_or(|(observed, earlier)| {
+                        earlier.saturating_sub(completed.saturating_duration_since(observed))
+                            > delay
+                    }) {
+                        next_wake = Some((completed, delay));
+                    }
                 }
                 Ok(None) => {}
                 Err(reason) => {
@@ -1726,7 +1956,16 @@ impl ExtensionEngine {
             }
         }
 
-        Ok(next_wake)
+        let remaining =
+            || next_wake.map(|(observed, delay)| delay.saturating_sub(observed.elapsed()));
+        if let Some(started) = sweep_started {
+            tracing::trace!(
+                target: "rintawa_runtime_timing",
+                stage = "sweep_finish", elapsed_us = started.elapsed().as_micros() as u64,
+                next_delay_us = ?remaining().map(|d| d.as_micros() as u64),
+            );
+        }
+        Ok(remaining())
     }
 
     /// Builds a deterministic provider-before-consumer plan for registered instances.
@@ -1963,6 +2202,20 @@ impl ExtensionEngine {
         scope_id: &RuntimeScopeId,
         include: impl Fn(&ManagedExtension) -> bool,
     ) -> CompositionSnapshot {
+        let empty = HashMap::new();
+        let preferred = self
+            .preferred_contract_providers
+            .get(scope_id)
+            .unwrap_or(&empty);
+        self.resolve_with_preferences(scope_id, include, preferred)
+    }
+
+    fn resolve_with_preferences(
+        &self,
+        scope_id: &RuntimeScopeId,
+        include: impl Fn(&ManagedExtension) -> bool,
+        preferred: &HashMap<ContractKey, ComponentRef>,
+    ) -> CompositionSnapshot {
         let mut definitions: Vec<_> = self
             .platform_contract_definitions
             .get(scope_id)
@@ -1987,11 +2240,6 @@ impl ExtensionEngine {
             consumers.extend(extension.contract_consumers.iter().cloned());
         }
 
-        let empty_preferences = HashMap::new();
-        let preferred = self
-            .preferred_contract_providers
-            .get(scope_id)
-            .unwrap_or(&empty_preferences);
         resolve_contracts(
             &definitions,
             &providers,
@@ -2050,5 +2298,23 @@ impl ExtensionEngine {
         instance_id: &ExtensionInstanceId,
     ) -> Option<ExtensionState> {
         self.extensions.get(instance_id).map(|ext| ext.state)
+    }
+}
+
+#[cfg(test)]
+mod compilation_stage_tests {
+    use super::*;
+
+    #[test]
+    fn registration_stages_and_factory_share_only_the_compiler() {
+        let engine = ExtensionEngine::new();
+        let factory = engine.registration_preflight_factory();
+        let stage = factory();
+        let nested = stage.registration_preflight_engine();
+        let compiler = engine.wasm_compiler().unwrap();
+        assert!(Arc::ptr_eq(&compiler, &stage.wasm_compiler().unwrap()));
+        assert!(Arc::ptr_eq(&compiler, &nested.wasm_compiler().unwrap()));
+        assert!(!Arc::ptr_eq(&engine.memory, &stage.memory));
+        assert!(!Arc::ptr_eq(&stage.memory, &nested.memory));
     }
 }

@@ -45,8 +45,18 @@ wit-component = "=0.221.3"
 # builds and test runs compact on machines with limited SSD capacity.
 [profile.dev]
 debug = 0
-incremental = false
+# Reuse compiler work between local source edits.
+incremental = true
 
 [profile.test]
 debug = 0
 incremental = false
+
+# Interactive app builds keep local code incremental, while optimizing the
+# Wasmtime/Cranelift dependency graph so guest execution remains practical.
+[profile.app-dev]
+inherits = "dev"
+opt-level = 1
+
+[profile.app-dev.package."*"]
+opt-level = 2

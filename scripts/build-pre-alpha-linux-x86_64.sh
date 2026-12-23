@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build a local, offline-installable Linux x86_64 pre-alpha archive from Core and rtwKit.
+# Build and test an archive of Core and rtwKit for offline installation on Linux x86_64.
+# From the Core repository root on Linux x86_64, run
+#   bash scripts/build-pre-alpha-linux-x86_64.sh /path/to/rtwKit /path/to/output
 set -euo pipefail
 
 core_root="$(git rev-parse --show-toplevel)"
@@ -71,9 +73,7 @@ Secrets
 Use Settings → Secrets to manage local credentials, or Select API key in AI
 Provider settings. The selected shell is explicitly granted secret-manage by
 start.sh; requesting settings receive secret-prompt. Values are write-only.
-The default backend is system credentials. To explicitly select local files:
-  ./bin/rintawa --home PATH secret-backend local-file
-Restart the Host after changing backends. CLI stdin commands remain available.
+Credentials are stored in the home-local SQLite database, protected by OS permissions. CLI stdin commands remain available.
 
 Quick start
 -----------
@@ -99,8 +99,8 @@ add Ollama or an OpenAI-compatible server, and approve the explicit local origin
 Select API key opens the shell-owned picker, where you can create a credential or
 reuse one and approve its use. Manage shared values and consumers in Settings →
 Secrets. CLI stdin commands remain available; credentials are never bundled.
-The default backend remains system credentials. local-file is an explicit choice,
-not encrypted at rest, protected by OS permissions; switching never migrates keys.
+The SQLite credential database is not application-encrypted. Existing credentials
+from older stores are not migrated; re-enter and select your keys.
 
 This is an experimental pre-alpha build, not a signed release.
 EOF

@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{Cursor, Read, Seek, Write},
     path::Path,
+    sync::{Arc, Weak},
 };
 
 use zip::{CompressionMethod, ZipArchive};
@@ -13,6 +14,12 @@ use crate::{
     ArtifactPath, RTW_MANIFEST_PATH, RtwError, RtwManifest, RtwResult,
     path::{parent_paths, validate_archive_name},
 };
+
+/// Default physical and expanded storage policies, not ZIP format limits.
+pub const MAX_RTW_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024 * 1024;
+pub const MAX_RTW_EXPANDED_BYTES: u64 = 8 * 1024 * 1024 * 1024 * 1024;
+/// Preserve the former bound for APIs returning a complete in-memory entry.
+pub const MAX_BUFFERED_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Host policy limits applied while opening an RTW artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,10 +39,10 @@ pub struct RtwLimits {
 impl Default for RtwLimits {
     fn default() -> Self {
         Self {
-            max_archive_bytes: 1024 * 1024 * 1024,
+            max_archive_bytes: MAX_RTW_ARCHIVE_BYTES,
             max_entries: 100_000,
-            max_entry_bytes: 256 * 1024 * 1024,
-            max_uncompressed_bytes: 2 * 1024 * 1024 * 1024,
+            max_entry_bytes: MAX_RTW_ARCHIVE_BYTES,
+            max_uncompressed_bytes: MAX_RTW_EXPANDED_BYTES,
             max_manifest_bytes: 64 * 1024,
         }
     }
@@ -53,7 +60,7 @@ pub struct ArtifactEntry {
 
 /// A validated RTW ZIP archive backed by a file.
 pub struct RtwArchive {
-    source_file: File,
+    source_file: Arc<File>,
     archive: ZipArchive<File>,
     manifest: RtwManifest,
     entries: BTreeMap<ArtifactPath, ArtifactEntry>,
@@ -77,7 +84,7 @@ impl RtwArchive {
 
     pub(crate) fn from_file(file: File, limits: RtwLimits) -> RtwResult<Self> {
         let archive_bytes = file.metadata()?.len();
-        let source_file = file.try_clone()?;
+        let source_file = Arc::new(file.try_clone()?);
         let validated = validate_reader(file, archive_bytes, limits)?;
         Ok(Self {
             source_file,
@@ -123,20 +130,20 @@ impl RtwArchive {
         self.entries.contains_key(path)
     }
 
-    /// Reads one regular file while enforcing the configured per-entry limit.
+    /// Reads one regular file within the buffered-read and configured entry limits.
     ///
     /// # Errors
     ///
     /// Returns [`RtwError::EntryNotFound`] for an unknown path, or another RTW
     /// error if decompression or bounded reading fails.
     pub fn read(&mut self, path: &ArtifactPath) -> RtwResult<Vec<u8>> {
-        self.read_with_limit(path, self.limits.max_entry_bytes)
+        self.read_with_limit(path, MAX_BUFFERED_ENTRY_BYTES)
     }
 
     /// Reads one regular file with an additional caller-provided byte limit.
     ///
-    /// The effective limit never exceeds the archive policy configured at open
-    /// time. Declared uncompressed size is checked before allocating or
+    /// The effective limit never exceeds the archive policy or the buffered-read
+    /// ceiling. Use copy_to for larger entries. Declared size is checked before allocating or
     /// decompressing the entry.
     ///
     /// # Errors
@@ -163,8 +170,47 @@ impl RtwArchive {
             index,
             path.as_str(),
             entry.uncompressed_size,
-            maximum_bytes.min(self.limits.max_entry_bytes),
+            maximum_bytes
+                .min(self.limits.max_entry_bytes)
+                .min(MAX_BUFFERED_ENTRY_BYTES),
         )
+    }
+
+    /// Opens an independent sequential reader for a validated regular entry.
+    /// The archive must outlive its readers. Dropping it revokes all outstanding reads.
+    /// Size and CRC are checked before returning the last chunk.
+    ///
+    /// # Errors
+    /// Returns an error for a missing path, invalid ZIP record or corrupt empty file.
+    pub fn open_entry(&mut self, path: &ArtifactPath) -> RtwResult<RtwEntryReader> {
+        let index = self
+            .entry_indices
+            .get(path)
+            .ok_or_else(|| RtwError::EntryNotFound(path.to_string()))?;
+        let file = self.archive.by_index(*index)?;
+        let offset = file
+            .data_start()
+            .ok_or_else(|| std::io::Error::other("missing entry offset"))?;
+        let input = EntryInput {
+            file: Arc::downgrade(&self.source_file),
+            offset,
+        }
+        .take(file.compressed_size());
+        let stream: Box<dyn Read + Send> = match file.compression() {
+            CompressionMethod::Stored => Box::new(input),
+            CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(input)),
+            _ => return Err(RtwError::UnsupportedCompression(path.to_string())),
+        };
+        let mut reader = RtwEntryReader {
+            file: Arc::downgrade(&self.source_file),
+            stream: flate2::CrcReader::new(stream),
+            crc: file.crc32(),
+            remaining: file.size(),
+        };
+        if reader.remaining == 0 {
+            reader.finish()?;
+        }
+        Ok(reader)
     }
 
     /// Streams one regular entry to a caller-owned writer within existing limits.
@@ -198,6 +244,81 @@ impl RtwArchive {
             maximum_bytes.min(self.limits.max_entry_bytes),
             writer,
         )
+    }
+}
+
+// Cloned file handles share a cursor. Use independent offsets for interleaved
+// readers, including readers owned by different components of the same RTW.
+struct EntryInput {
+    file: Weak<File>,
+    offset: u64,
+}
+
+impl Read for EntryInput {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let file = self
+            .file
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("archive closed"))?;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&*file, bytes, self.offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&*file, bytes, self.offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            let mut handle = &*file;
+            handle.seek(std::io::SeekFrom::Start(self.offset))?;
+            handle.read(bytes)?
+        };
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+/// An RTW entry streamed from its exact open archive without extracting it.
+pub struct RtwEntryReader {
+    file: Weak<File>,
+    stream: flate2::CrcReader<Box<dyn Read + Send>>,
+    crc: u32,
+    remaining: u64,
+}
+
+impl RtwEntryReader {
+    /// Declared uncompressed bytes not yet read.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        if self.stream.read(&mut [0])? != 0 || self.stream.crc().sum() != self.crc {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "RTW entry size or CRC mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for RtwEntryReader {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let _lease = self
+            .file
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("archive closed"))?;
+        let len = self.remaining.min(bytes.len() as u64) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let n = self.stream.read(&mut bytes[..len])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= n as u64;
+        if self.remaining == 0 {
+            self.finish()?;
+        }
+        Ok(n)
     }
 }
 
@@ -429,11 +550,11 @@ fn copy_zip_entry<R: Read + Seek>(
             break;
         }
         total = total.saturating_add(read as u64);
-        if total > maximum {
+        if total > maximum.min(declared_size) {
             return Err(RtwError::EntryTooLarge {
                 path: path.to_string(),
                 actual: total,
-                maximum,
+                maximum: maximum.min(declared_size),
             });
         }
         writer.write_all(&buffer[..read])?;

@@ -1,5 +1,6 @@
 //! WASM adapters for host-owned artifact, preference, policy, and composition access.
 
+use crate::LivePolicyTarget;
 use rintawa_sdk::{
     contracts::ComponentRef, runtime_permissions::RuntimePermission, types::RuntimeScopeId,
 };
@@ -14,16 +15,152 @@ use crate::{
         CompositionHost, PreferenceError, PreferencesHost, PublishedPreferenceError,
         PublishedPreferenceWriteError, RuntimePermissionCheck, RuntimePolicyError,
         RuntimePolicyHost, ScopedCompositionHost, ScopedRuntimePolicyHost, UserResourceError,
-        UserResourcesHost, WasmHostState, WitAssetRef, WitCompositionActivation,
+        UserResourcesHost, WasmHostState, WitAssetRef, WitBaselineChange, WitCompositionActivation,
         WitImportedArtifact, WitRuntimeArtifactPolicy, WitRuntimeHttpOriginGrant,
         WitRuntimePolicyComponent, WitRuntimePolicyRequest, WitUserResourceRef, WitWorldSummary,
         WorldSessionError, WorldSessionsHost,
     },
 };
 
+const WORLD_PUBLICATION_PREFIX: &str = "world-publication:";
 const MAX_PUBLISHED_PREFERENCE_BYTES: usize = 64 * 1024;
 
 impl ArtifactStoreHost for WasmHostState {
+    fn delete_artifact(&mut self, digest: String) -> Result<(), super::ArtifactDeleteError> {
+        use super::ArtifactDeleteError as E;
+        if !self.host_access_active {
+            return Err(E::AccessNotActive);
+        }
+        if self
+            .execution_context
+            .as_ref()
+            .is_none_or(|c| c.scope.as_str() != "host")
+        {
+            return Err(E::PermissionDenied);
+        }
+        self.runtime_permission_owner(RuntimePermission::CompositionWrite)
+            .map_err(|error| match error {
+                RuntimePermissionCheck::Denied => E::PermissionDenied,
+                RuntimePermissionCheck::Unavailable => E::Unavailable,
+            })?;
+        self.consume_world_session_mutation_budget()
+            .map_err(|_| E::Rejected)?;
+        rintawa_artifacts::ArtifactDigest::parse(&digest).map_err(|_| E::InvalidDigest)?;
+        match self.host_access.artifact_store.delete_artifact(&digest) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(E::InUse),
+            Err(HostAccessError::NotFound) => Err(E::NotFound),
+            Err(HostAccessError::InvalidDigest) => Err(E::InvalidDigest),
+            Err(HostAccessError::Unavailable) => Err(E::Unavailable),
+            Err(_) => Err(E::Rejected),
+        }
+    }
+
+    fn read_rtw_file(
+        &mut self,
+        digest: String,
+        path: String,
+        maximum_bytes: u32,
+    ) -> Result<Vec<u8>, super::ArtifactFileError> {
+        use super::ArtifactFileError as E;
+        use crate::host_access::RtwFileError as N;
+        if !self.host_access_active {
+            return Err(E::AccessNotActive);
+        }
+        let context = self.execution_context.as_ref().ok_or(E::AccessNotActive)?;
+        if context.scope.as_str() != "host" {
+            return Err(E::PermissionDenied);
+        }
+        self.runtime_permission_owner(RuntimePermission::CompositionRead)
+            .map_err(|e| match e {
+                RuntimePermissionCheck::Denied => E::PermissionDenied,
+                RuntimePermissionCheck::Unavailable => E::Unavailable,
+            })?;
+        if maximum_bytes == 0
+            || digest.len().saturating_add(path.len()) > self.max_host_message_bytes
+        {
+            return Err(E::InvalidRequest);
+        }
+        // Reuse the exact canonical identifiers accepted by archive access.
+        rintawa_artifacts::ArtifactDigest::parse(&digest).map_err(|_| E::InvalidRequest)?;
+        rintawa_artifacts::ArtifactPath::parse(&path).map_err(|_| E::InvalidRequest)?;
+        let cap = (maximum_bytes as usize)
+            .min(self.max_artifact_read_bytes)
+            .min(self.max_host_message_bytes);
+        let cap = u32::try_from(cap).map_err(|_| E::InvalidRequest)?;
+        if cap == 0 {
+            return Err(E::MessageTooLarge);
+        }
+        let bytes = self
+            .host_access
+            .artifact_store
+            .read_rtw_file(&digest, &path, cap)
+            .map_err(|e| match e {
+                N::InvalidRequest => E::InvalidRequest,
+                N::NotFound => E::NotFound,
+                N::MessageTooLarge => E::MessageTooLarge,
+                N::InvalidArtifact => E::InvalidArtifact,
+                N::Unavailable => E::Unavailable,
+            })?;
+        if bytes.len() > cap as usize {
+            return Err(E::MessageTooLarge);
+        }
+        Ok(bytes)
+    }
+
+    fn list_rtw(
+        &mut self,
+        after: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<super::WitStoredArtifact>, ArtifactStoreError> {
+        if !self.host_access_active {
+            return Err(ArtifactStoreError::AccessNotActive);
+        }
+        let context = self
+            .execution_context
+            .as_ref()
+            .ok_or(ArtifactStoreError::AccessNotActive)?;
+        if context.scope.as_str() != "host" {
+            return Err(ArtifactStoreError::PermissionDenied);
+        }
+        self.runtime_permission_owner(RuntimePermission::CompositionRead)
+            .map_err(|error| match error {
+                RuntimePermissionCheck::Denied => ArtifactStoreError::PermissionDenied,
+                RuntimePermissionCheck::Unavailable => ArtifactStoreError::Unavailable,
+            })?;
+        if !(1..=32).contains(&limit) || after.as_ref().is_some_and(|s| s.len() > 96) {
+            return Err(ArtifactStoreError::Rejected);
+        }
+        let rows = self
+            .host_access
+            .artifact_store
+            .list_rtw(after.as_deref(), limit)
+            .map_err(map_artifact_store_access_error)?;
+        let bytes = rows.iter().fold(0usize, |n, r| {
+            n.saturating_add(r.key.len())
+                .saturating_add(r.digest.as_ref().map_or(0, String::len))
+                .saturating_add(r.content.as_ref().map_or(0, String::len))
+                .saturating_add(r.name.as_ref().map_or(0, String::len))
+                .saturating_add(r.version.as_ref().map_or(0, String::len))
+                .saturating_add(r.subject.as_ref().map_or(0, String::len))
+                .saturating_add(r.error.as_ref().map_or(0, String::len))
+        });
+        if rows.len() > limit as usize || bytes > self.max_host_message_bytes {
+            return Err(ArtifactStoreError::MessageTooLarge);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|r| super::WitStoredArtifact {
+                key: r.key,
+                digest: r.digest,
+                content: r.content,
+                name: r.name,
+                version: r.version,
+                subject: r.subject,
+                error: r.error,
+            })
+            .collect())
+    }
     fn import_rtw(&mut self, bytes: Vec<u8>) -> Result<WitImportedArtifact, ArtifactStoreError> {
         if !self.host_access_active {
             return Err(ArtifactStoreError::AccessNotActive);
@@ -79,10 +216,8 @@ impl AssetStoreHost for WasmHostState {
         expected_size: u64,
     ) -> Result<u64, AssetStoreError> {
         self.require_asset_import_access()?;
-        let expected_size =
-            usize::try_from(expected_size).map_err(|_| AssetStoreError::MessageTooLarge)?;
         if expected_size == 0
-            || expected_size > self.max_asset_import_bytes
+            || expected_size > self.max_asset_upload_bytes
             || media_type.is_empty()
             || media_type.len() > self.max_host_message_bytes
         {
@@ -91,11 +226,11 @@ impl AssetStoreHost for WasmHostState {
         let reserved = self
             .asset_uploads
             .values()
-            .try_fold(0_usize, |total, upload| {
+            .try_fold(0_u64, |total, upload| {
                 total.checked_add(upload.expected_size)
             })
             .ok_or(AssetStoreError::Rejected)?;
-        if reserved.saturating_add(expected_size) > self.max_asset_import_bytes {
+        if reserved.saturating_add(expected_size) > self.max_asset_upload_bytes {
             return Err(AssetStoreError::Rejected);
         }
         let handle = self
@@ -114,7 +249,12 @@ impl AssetStoreHost for WasmHostState {
                     .clone(),
                 expected_size,
                 media_type,
-                bytes: Vec::new(),
+                file: self
+                    .host_access
+                    .asset_store
+                    .stage_asset()
+                    .map_err(map_asset_store_access_error)?,
+                written: 0,
             },
         );
         Ok(handle)
@@ -142,14 +282,17 @@ impl AssetStoreHost for WasmHostState {
             .get_mut(&handle)
             .ok_or(AssetStoreError::Rejected)?;
         let next_len = upload
-            .bytes
-            .len()
-            .checked_add(bytes.len())
+            .written
+            .checked_add(bytes.len() as u64)
             .ok_or(AssetStoreError::MessageTooLarge)?;
         if next_len > upload.expected_size {
             return Err(AssetStoreError::MessageTooLarge);
         }
-        upload.bytes.extend_from_slice(&bytes);
+        if std::io::Write::write_all(upload.file.as_file_mut(), &bytes).is_err() {
+            self.asset_uploads.remove(&handle);
+            return Err(AssetStoreError::Unavailable);
+        }
+        upload.written = next_len;
         Ok(())
     }
 
@@ -170,7 +313,7 @@ impl AssetStoreHost for WasmHostState {
         let complete = self
             .asset_uploads
             .get(&handle)
-            .is_some_and(|upload| upload.bytes.len() == upload.expected_size);
+            .is_some_and(|upload| upload.written == upload.expected_size);
         if !complete {
             return Err(AssetStoreError::Rejected);
         }
@@ -178,7 +321,16 @@ impl AssetStoreHost for WasmHostState {
             .asset_uploads
             .remove(&handle)
             .ok_or(AssetStoreError::Rejected)?;
-        self.publish_asset(&upload.bytes, &upload.media_type)
+        let imported = self
+            .host_access
+            .asset_store
+            .import_staged_asset(upload.file, &upload.media_type)
+            .map_err(map_asset_store_access_error)?;
+        Ok(WitAssetRef {
+            digest: imported.digest,
+            size: imported.size,
+            media_type: imported.media_type,
+        })
     }
 
     fn cancel_upload(&mut self, handle: u64) -> Result<(), AssetStoreError> {
@@ -260,6 +412,64 @@ impl UserResourcesHost for WasmHostState {
             return Err(UserResourceError::MessageTooLarge);
         }
         self.publish_user_resource(&bytes, &media_type, name.as_deref())
+    }
+
+    fn import_transient_resource(
+        &mut self,
+        bytes: Vec<u8>,
+        media_type: String,
+        name: Option<String>,
+    ) -> Result<WitUserResourceRef, UserResourceError> {
+        self.require_user_resource_import_access()?;
+        if bytes.is_empty()
+            || bytes.len() > self.max_artifact_import_bytes
+            || media_type.len() > self.max_host_message_bytes
+            || name
+                .as_ref()
+                .is_some_and(|value| value.len() > self.max_host_message_bytes)
+        {
+            return Err(UserResourceError::MessageTooLarge);
+        }
+        let context = self
+            .active_execution_context()
+            .map_err(|error| match error {
+                crate::runtime::wasm::RuntimeContextError::Unavailable => {
+                    UserResourceError::Unavailable
+                }
+                _ => UserResourceError::AccessNotActive,
+            })?
+            .clone();
+        // Prepare entropy and move the already allocated payload before any lock.
+        let mut entropy = [0u8; 32];
+        getrandom::fill(&mut entropy).map_err(|_| UserResourceError::Unavailable)?;
+        let reference = UserResourceRef {
+            id: entropy.iter().map(|byte| format!("{byte:02x}")).collect(),
+            size: bytes.len() as u64,
+            media_type,
+            name,
+        };
+        let bytes = std::sync::Arc::new(bytes);
+        let access = self.host_access.user_resources.clone();
+        let transition = self.runtime_permissions.while_granted(
+            &context.principal.component(),
+            RuntimePermission::UserResourceImport,
+            || {
+                self.transport
+                    .contexts
+                    .import_transient_resource(&context, access, &reference, &bytes)
+            },
+        );
+        match transition {
+            Err(()) => Err(UserResourceError::Unavailable),
+            Ok(None) => Err(UserResourceError::PermissionDenied),
+            Ok(Some(Err(crate::transport::TransportError::Unavailable))) => {
+                Err(UserResourceError::Unavailable)
+            }
+            Ok(Some(Err(_))) => Err(UserResourceError::AccessNotActive),
+            Ok(Some(Ok(result))) => result
+                .map(to_wit_user_resource_ref)
+                .map_err(map_user_resource_access_error),
+        }
     }
 
     fn begin_upload(
@@ -577,6 +787,97 @@ fn map_user_resource_access_error(error: HostAccessError) -> UserResourceError {
 }
 
 impl WorldSessionsHost for WasmHostState {
+    fn begin_command(
+        &mut self,
+        world_id: String,
+        owner: super::WitPrincipal,
+        schema: String,
+        payload_json: String,
+    ) -> Result<u64, WorldSessionError> {
+        self.require_world_session_permission(RuntimePermission::WorldSessionWrite)?;
+        self.require_world_session_permission(RuntimePermission::RuntimePolicyWrite)?;
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?
+            .clone();
+        if context.scope.as_str() != "host" {
+            return Err(WorldSessionError::PermissionDenied);
+        }
+        self.consume_world_session_mutation_budget()?;
+        if world_id.len()
+            + owner.instance_id.len()
+            + owner.component_id.len()
+            + schema.len()
+            + payload_json.len()
+            > self.max_host_message_bytes
+        {
+            return Err(WorldSessionError::MessageTooLarge);
+        }
+        if self.world_data_tickets.len() >= 16 {
+            return Err(WorldSessionError::QueueFull);
+        }
+        let schema = schema.parse().map_err(|_| WorldSessionError::Rejected)?;
+        let payload = rintawa_sdk::json::decode_unique(payload_json.as_bytes())
+            .map_err(|_| WorldSessionError::Rejected)?;
+        let target = rintawa_sdk::contracts::ComponentPrincipal {
+            instance_id: owner.instance_id.into(),
+            component_id: owner.component_id.into(),
+            activation: owner.activation,
+        };
+        if target.activation == 0 {
+            return Err(WorldSessionError::Rejected);
+        }
+        let handle = super::NEXT_WORLD_DATA_TICKET
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_add(1),
+            )
+            .map_err(|_| WorldSessionError::Unavailable)?;
+        let ticket = self
+            .host_access
+            .world_data
+            .submit_administrative(&world_id, &target, schema, payload)
+            .map_err(map_world_session_access_error)?;
+        self.world_data_tickets
+            .insert(handle, super::OwnedWorldDataTicket { context, ticket });
+        Ok(handle)
+    }
+    fn poll_command(&mut self, handle: u64) -> Result<super::WitTicketStatus, WorldSessionError> {
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?;
+        let ticket = self
+            .world_data_tickets
+            .get(&handle)
+            .filter(|t| t.context == *context)
+            .ok_or(WorldSessionError::Rejected)?;
+        match ticket.ticket.try_wait() {
+            Ok(None) => Ok(super::WitTicketStatus::Pending),
+            Ok(Some(_)) => {
+                self.world_data_tickets.remove(&handle);
+                Ok(super::WitTicketStatus::Committed)
+            }
+            Err(error) => {
+                self.world_data_tickets.remove(&handle);
+                super::world_command_failure(error).map_err(|_| WorldSessionError::Unavailable)
+            }
+        }
+    }
+    fn close_command(&mut self, handle: u64) -> Result<(), WorldSessionError> {
+        let context = self
+            .active_execution_context()
+            .map_err(|_| WorldSessionError::AccessNotActive)?;
+        if !self
+            .world_data_tickets
+            .get(&handle)
+            .is_some_and(|t| t.context == *context)
+        {
+            return Err(WorldSessionError::Rejected);
+        }
+        self.world_data_tickets.remove(&handle);
+        Ok(())
+    }
     fn begin_package_upload(&mut self, size: u64) -> Result<u64, WorldSessionError> {
         self.transfer_upload(size)
     }
@@ -593,6 +894,12 @@ impl WorldSessionsHost for WasmHostState {
     }
     fn begin_world_export(&mut self, world_id: String) -> Result<u64, WorldSessionError> {
         self.transfer_export(world_id)
+    }
+    fn begin_template_metadata(
+        &mut self,
+        source: super::bindings::rintawa::engine::world_sessions::TemplateMetadata,
+    ) -> Result<u64, WorldSessionError> {
+        self.transfer_metadata(source)
     }
     fn poll_package_transfer(
         &mut self,
@@ -782,28 +1089,94 @@ impl WorldSessionsHost for WasmHostState {
     }
 }
 
-impl PreferencesHost for WasmHostState {
-    fn read_published_preference(&mut self) -> Result<Option<String>, PublishedPreferenceError> {
+impl WasmHostState {
+    fn world_publication_owner(
+        &self,
+        permissions: &[RuntimePermission],
+    ) -> Result<
+        (
+            RuntimeScopeId,
+            ComponentRef,
+            rintawa_artifacts::ArtifactDigest,
+            String,
+        ),
+        PublishedPreferenceError,
+    > {
+        use PublishedPreferenceError as Error;
+        if self.world_system_snapshot.is_some() {
+            return Err(Error::AccessNotActive);
+        }
+        let (scope, owner) = self
+            .preference_owner()
+            .map_err(|_| Error::AccessNotActive)?;
+        let context = self
+            .execution_context
+            .as_ref()
+            .ok_or(Error::AccessNotActive)?;
+        if self.registered_owner() != Some(owner.clone())
+            || self
+                .host_access
+                .runtime_context
+                .world_id_for_scope(&scope)
+                .map_err(|_| Error::Unavailable)?
+                .is_none()
+        {
+            return Err(Error::AccessNotActive);
+        }
+        let identity = self
+            .transport
+            .contexts
+            .world_publisher(context)
+            .map_err(|_| Error::AccessNotActive)?;
+        for &permission in permissions {
+            if !identity.permissions.runtime.contains(&permission) {
+                return Err(Error::PermissionDenied);
+            }
+            self.runtime_permission_owner(permission)
+                .map_err(|e| match e {
+                    RuntimePermissionCheck::Denied => Error::PermissionDenied,
+                    RuntimePermissionCheck::Unavailable => Error::Unavailable,
+                })?;
+        }
+        let declared = identity.published_key.ok_or(Error::AccessNotActive)?;
+        let key = format!(
+            "{WORLD_PUBLICATION_PREFIX}{}",
+            rintawa_artifacts::ArtifactDigest::sha256(declared.as_bytes())
+        );
+        Ok((scope, owner, identity.digest, key))
+    }
+
+    fn read_shared_preference(
+        &mut self,
+        local: bool,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
         if !self.host_access_active || self.world_system_snapshot.is_some() {
             return Err(PublishedPreferenceError::AccessNotActive);
         }
         let (scope, owner) = self
             .preference_owner()
             .map_err(|_| PublishedPreferenceError::AccessNotActive)?;
-        if self
-            .host_access
-            .runtime_context
-            .world_id_for_scope(&scope)
-            .map_err(|_| PublishedPreferenceError::Unavailable)?
-            .is_none()
-        {
-            return Err(PublishedPreferenceError::AccessNotActive);
+        let baseline = scope.as_str() == "host";
+        if !baseline {
+            if self
+                .host_access
+                .runtime_context
+                .world_id_for_scope(&scope)
+                .map_err(|_| PublishedPreferenceError::Unavailable)?
+                .is_none()
+            {
+                return Err(PublishedPreferenceError::AccessNotActive);
+            }
+            self.runtime_permission_owner(RuntimePermission::PublishedPreferenceRead)
+                .map_err(|e| match e {
+                    super::RuntimePermissionCheck::Denied => {
+                        PublishedPreferenceError::PermissionDenied
+                    }
+                    super::RuntimePermissionCheck::Unavailable => {
+                        PublishedPreferenceError::Unavailable
+                    }
+                })?;
         }
-        self.runtime_permission_owner(RuntimePermission::PublishedPreferenceRead)
-            .map_err(|e| match e {
-                super::RuntimePermissionCheck::Denied => PublishedPreferenceError::PermissionDenied,
-                super::RuntimePermissionCheck::Unavailable => PublishedPreferenceError::Unavailable,
-            })?;
         let context = self
             .execution_context
             .as_ref()
@@ -818,14 +1191,19 @@ impl PreferencesHost for WasmHostState {
                 }
                 _ => PublishedPreferenceError::Unavailable,
             })?;
+        if self.registered_owner() != Some(context.principal.component())
+            || (baseline && read.source != *context)
+        {
+            return Err(PublishedPreferenceError::AccessNotActive);
+        }
         let value = self
             .host_access
             .preferences
             .get(
-                read.source.scope.as_str(),
+                read.partition_scope(local).as_str(),
                 read.source.principal.instance_id.as_str(),
                 read.source.principal.component_id.as_str(),
-                &read.key,
+                &read.partition_key(local),
             )
             .map_err(|_| PublishedPreferenceError::Unavailable)?;
         if value
@@ -834,18 +1212,26 @@ impl PreferencesHost for WasmHostState {
         {
             return Err(PublishedPreferenceError::MessageTooLarge);
         }
-        self.runtime_permissions
-            .while_granted(&owner, RuntimePermission::PublishedPreferenceRead, || {
-                self.transport.contexts.validate_published_read(&read)
-            })
-            .map_err(|_| PublishedPreferenceError::Unavailable)?
-            .ok_or(PublishedPreferenceError::PermissionDenied)?
-            .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        if baseline {
+            self.transport
+                .contexts
+                .validate_published_read(&read)
+                .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        } else {
+            self.runtime_permissions
+                .while_granted(&owner, RuntimePermission::PublishedPreferenceRead, || {
+                    self.transport.contexts.validate_published_read(&read)
+                })
+                .map_err(|_| PublishedPreferenceError::Unavailable)?
+                .ok_or(PublishedPreferenceError::PermissionDenied)?
+                .map_err(|_| PublishedPreferenceError::Unavailable)?;
+        }
         Ok(value)
     }
 
-    fn compare_exchange_published_preference(
+    fn exchange_shared_preference(
         &mut self,
+        local: bool,
         expected: Option<String>,
         value: Option<String>,
     ) -> Result<(), PublishedPreferenceWriteError> {
@@ -914,9 +1300,10 @@ impl PreferencesHost for WasmHostState {
             .host_access
             .preferences
             .compare_exchange_published(
+                source.partition_scope(local),
                 &source.source.principal.component(),
                 &source.digest,
-                &source.key,
+                &source.partition_key(local),
                 expected.as_deref(),
                 value.as_deref(),
             )
@@ -930,7 +1317,93 @@ impl PreferencesHost for WasmHostState {
             Err(Error::Conflict)
         }
     }
+}
 
+impl PreferencesHost for WasmHostState {
+    fn publish_world_preference(
+        &mut self,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        use PublishedPreferenceWriteError as Error;
+        let (scope, owner, _, key) = self
+            .world_publication_owner(&[RuntimePermission::PublishedPreferenceWrite])
+            .map_err(|e| match e {
+                PublishedPreferenceError::AccessNotActive => Error::AccessNotActive,
+                PublishedPreferenceError::PermissionDenied => Error::PermissionDenied,
+                _ => Error::Unavailable,
+            })?;
+        let prefs = &self.host_access.preferences;
+        let instance = owner.instance_id.as_str();
+        let component = owner.component_id.as_str();
+        match value {
+            Some(text) if text.len() > MAX_PUBLISHED_PREFERENCE_BYTES => {
+                return Err(Error::MessageTooLarge);
+            }
+            Some(text) => prefs.set(scope.as_str(), instance, component, &key, &text),
+            None => prefs.delete(scope.as_str(), instance, component, &key),
+        }
+        .map_err(|e| match e {
+            HostAccessError::PreferenceQuotaExceeded => Error::QuotaExceeded,
+            _ => Error::Unavailable,
+        })
+    }
+
+    fn read_world_publication(
+        &mut self,
+        world_id: String,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
+        use PublishedPreferenceError as Error;
+        let grants = [
+            RuntimePermission::WorldSessionRead,
+            RuntimePermission::PublishedPreferenceRead,
+        ];
+        let reader = self.world_publication_owner(&grants)?;
+        let world = world_id
+            .parse::<rintawa_sdk::world::WorldId>()
+            .map_err(|_| Error::Unavailable)?;
+        if world.to_string() != world_id {
+            return Err(Error::Unavailable);
+        }
+        let (_, owner, digest, key) = &reader;
+        let value = self
+            .host_access
+            .preferences
+            .read_world_publication(world, digest, owner.component_id.as_str(), key)
+            .map_err(|_| Error::Unavailable)?;
+        if self.world_publication_owner(&grants)? != reader {
+            return Err(Error::AccessNotActive);
+        }
+        if value
+            .as_ref()
+            .is_some_and(|v| v.len() > MAX_PUBLISHED_PREFERENCE_BYTES)
+        {
+            return Err(Error::MessageTooLarge);
+        }
+        Ok(value)
+    }
+
+    fn read_published_preference(&mut self) -> Result<Option<String>, PublishedPreferenceError> {
+        self.read_shared_preference(false)
+    }
+    fn read_local_published_preference(
+        &mut self,
+    ) -> Result<Option<String>, PublishedPreferenceError> {
+        self.read_shared_preference(true)
+    }
+    fn compare_exchange_published_preference(
+        &mut self,
+        expected: Option<String>,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        self.exchange_shared_preference(false, expected, value)
+    }
+    fn compare_exchange_local_published_preference(
+        &mut self,
+        expected: Option<String>,
+        value: Option<String>,
+    ) -> Result<(), PublishedPreferenceWriteError> {
+        self.exchange_shared_preference(true, expected, value)
+    }
     fn get(&mut self, key: String) -> Result<Option<String>, PreferenceError> {
         let (scope_id, owner) = self.preference_owner()?;
         if key.len() > self.max_host_message_bytes {
@@ -948,12 +1421,7 @@ impl PreferencesHost for WasmHostState {
     }
 
     fn set(&mut self, key: String, value: String) -> Result<(), PreferenceError> {
-        // Durable effect service callbacks are read-only: they may inspect
-        // their own controller revision, never change it while executing.
-        if !self.host_access_active {
-            return Err(PreferenceError::AccessNotActive);
-        }
-        let (scope_id, owner) = self.preference_owner()?;
+        let (scope_id, owner) = self.preference_mutation_owner(&key)?;
         if key.len().saturating_add(value.len()) > self.max_host_message_bytes {
             return Err(PreferenceError::MessageTooLarge);
         }
@@ -970,10 +1438,7 @@ impl PreferencesHost for WasmHostState {
     }
 
     fn delete(&mut self, key: String) -> Result<(), PreferenceError> {
-        if !self.host_access_active {
-            return Err(PreferenceError::AccessNotActive);
-        }
-        let (scope_id, owner) = self.preference_owner()?;
+        let (scope_id, owner) = self.preference_mutation_owner(&key)?;
         if key.len() > self.max_host_message_bytes {
             return Err(PreferenceError::MessageTooLarge);
         }
@@ -990,6 +1455,18 @@ impl PreferencesHost for WasmHostState {
 }
 
 impl WasmHostState {
+    fn preference_mutation_owner(
+        &self,
+        key: &str,
+    ) -> Result<(RuntimeScopeId, ComponentRef), PreferenceError> {
+        let (scope, owner) = self.preference_owner()?;
+        // Only publish-world-preference checks the publisher's live write grant.
+        if scope.as_str() != "host" && key.starts_with(WORLD_PUBLICATION_PREFIX) {
+            return Err(PreferenceError::InvalidPreference);
+        }
+        Ok((scope, owner))
+    }
+
     fn preference_owner(&self) -> Result<(RuntimeScopeId, ComponentRef), PreferenceError> {
         if !self.host_access_active {
             return Err(PreferenceError::AccessNotActive);
@@ -1008,7 +1485,163 @@ impl WasmHostState {
     }
 }
 
+impl WasmHostState {
+    pub(super) fn verified_target(&self) -> Result<LivePolicyTarget, crate::HostAccessError> {
+        if !self.host_access_active {
+            return Err(crate::HostAccessError::Rejected);
+        }
+        let ctx = self.active_execution_context().map_err(|e| match e {
+            crate::runtime::wasm::RuntimeContextError::Unavailable => {
+                crate::HostAccessError::Unavailable
+            }
+            _ => crate::HostAccessError::Rejected,
+        })?;
+        let (verified_ctx, verified) = self
+            .transport
+            .contexts
+            .policy_identity(&ctx.principal.component())
+            .map_err(|e| match e {
+                crate::transport::TransportError::Unavailable => {
+                    crate::HostAccessError::Unavailable
+                }
+                _ => crate::HostAccessError::Rejected,
+            })?;
+        if verified_ctx != *ctx {
+            return Err(crate::HostAccessError::Rejected);
+        }
+        Ok(LivePolicyTarget {
+            scope_id: ctx.scope.to_string(),
+            instance_id: ctx.principal.instance_id.to_string(),
+            component_id: ctx.principal.component_id.to_string(),
+            activation: ctx.principal.activation.to_string(),
+            artifact: verified.digest.to_string(),
+        })
+    }
+
+    fn native_caller(
+        &self,
+    ) -> Result<(&dyn crate::NativeActionAccess, crate::LivePolicyTarget), RuntimePolicyError> {
+        self.runtime_permission_owner(RuntimePermission::NativeAction)
+            .map_err(|_| RuntimePolicyError::PermissionDenied)?;
+        let target = self
+            .verified_target()
+            .map_err(map_runtime_policy_access_error)?;
+        if target.scope_id != "host" {
+            return Err(RuntimePolicyError::PermissionDenied);
+        }
+        let access = self
+            .host_access
+            .runtime_context
+            .native_actions()
+            .ok_or(RuntimePolicyError::Unavailable)?;
+        Ok((access, target))
+    }
+    fn policy_shell(
+        &self,
+    ) -> Result<&rintawa_sdk::contracts::ComponentPrincipal, RuntimePolicyError> {
+        self.require_runtime_policy_write()?;
+        let context = self
+            .active_execution_context()
+            .map_err(|_| RuntimePolicyError::AccessNotActive)?;
+        if !self
+            .transport
+            .contexts
+            .is_launch_owner(context, &self.secrets, false)
+        {
+            return Err(RuntimePolicyError::PermissionDenied);
+        }
+        Ok(&context.principal)
+    }
+
+    fn launch_controls(&self) -> Result<&dyn crate::LauncherAccess, RuntimePolicyError> {
+        self.policy_shell()?;
+        self.host_access
+            .runtime_context
+            .launcher()
+            .ok_or(RuntimePolicyError::Unavailable)
+    }
+}
+
 impl RuntimePolicyHost for WasmHostState {
+    fn native_action_available(&mut self, name: String) -> bool {
+        name.len() <= 128
+            && self
+                .native_caller()
+                .is_ok_and(|(access, owner)| access.available(&owner, &name))
+    }
+    fn begin_native_action(
+        &mut self,
+        name: String,
+        input: String,
+    ) -> Result<u64, RuntimePolicyError> {
+        if name.len() > 128 || input.len() > 16384 {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        let (access, owner) = self.native_caller()?;
+        let ctx = self
+            .active_execution_context()
+            .map_err(|_| RuntimePolicyError::AccessNotActive)?;
+        let cancel = self
+            .runtime_permissions
+            .register_resource(
+                &ctx.principal.component(),
+                ctx.principal.activation,
+                RuntimePermission::NativeAction,
+                None,
+            )
+            .map_err(|_| RuntimePolicyError::PermissionDenied)?;
+        access
+            .begin(&owner, &name, input, cancel)
+            .map_err(map_runtime_policy_access_error)
+    }
+    fn poll_native_action(&mut self, ticket: u64) -> Result<Option<String>, RuntimePolicyError> {
+        let (access, owner) = self.native_caller()?;
+        let result = access
+            .poll(&owner, ticket)
+            .map_err(map_runtime_policy_access_error)?;
+        if result.as_ref().is_some_and(|s| s.len() > 16384) {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        Ok(result)
+    }
+
+    fn launcher_settings(
+        &mut self,
+    ) -> Result<
+        Option<super::bindings::rintawa::engine::runtime_policy::StartupOptions>,
+        RuntimePolicyError,
+    > {
+        if self.host_access.runtime_context.launcher().is_none() {
+            return Ok(None);
+        }
+        let settings = self
+            .launch_controls()?
+            .settings()
+            .map_err(map_runtime_policy_access_error)?;
+        Ok(Some(
+            super::bindings::rintawa::engine::runtime_policy::StartupOptions {
+                selected: settings.selected,
+                approved: settings.approved.into_iter().collect(),
+                stale: settings.stale,
+            },
+        ))
+    }
+
+    fn select_launcher(&mut self, entry: String, restart: bool) -> Result<(), RuntimePolicyError> {
+        if entry.len() > 128 {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.launch_controls()?
+            .select(&entry, restart)
+            .map_err(map_runtime_policy_access_error)
+    }
+
+    fn stop_launcher(&mut self) -> Result<(), RuntimePolicyError> {
+        self.launch_controls()?
+            .stop()
+            .map_err(map_runtime_policy_access_error)
+    }
+
     fn live_component_policy(
         &mut self,
         scope_id: String,
@@ -1029,6 +1662,24 @@ impl RuntimePolicyHost for WasmHostState {
         }
         Ok(result)
     }
+    fn begin_selection(&mut self, change: String) -> Result<u64, RuntimePolicyError> {
+        let shell = self.policy_shell()?;
+        if change.len() > self.max_host_message_bytes {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.host_access
+            .runtime_policy
+            .begin_selection(shell, &change)
+            .map_err(map_runtime_policy_access_error)
+    }
+
+    fn poll_selection(&mut self, ticket: u64) -> Result<bool, RuntimePolicyError> {
+        self.host_access
+            .runtime_policy
+            .poll_selection(self.policy_shell()?, ticket)
+            .map_err(map_runtime_policy_access_error)
+    }
+
     fn apply_live_change(&mut self, change: String) -> Result<(), RuntimePolicyError> {
         self.require_runtime_policy_write()?;
         if change.len() > self.max_host_message_bytes {
@@ -1036,7 +1687,14 @@ impl RuntimePolicyHost for WasmHostState {
         }
         self.host_access
             .runtime_policy
-            .apply_live_change(&change)
+            .apply_live_change(
+                &change,
+                self.active_execution_context().is_ok_and(|context| {
+                    self.transport
+                        .contexts
+                        .is_launch_owner(context, &self.secrets, false)
+                }),
+            )
             .map_err(map_runtime_policy_access_error)
     }
 
@@ -1312,6 +1970,39 @@ impl CompositionHost for WasmHostState {
         self.bound_composition_activations(activations)
     }
 
+    fn baseline_status(&mut self) -> Result<Option<WitBaselineChange>, CompositionError> {
+        self.require_composition_read()?;
+        let status = self
+            .host_access
+            .composition
+            .baseline_status()
+            .map_err(map_composition_access_error)?;
+        if status.as_ref().is_some_and(|change| {
+            change.message.len() > self.max_host_message_bytes
+                || change
+                    .restart_token
+                    .as_ref()
+                    .is_some_and(|token| token.len() > 256)
+        }) {
+            return Err(CompositionError::Rejected);
+        }
+        Ok(status.map(|change| WitBaselineChange {
+            message: change.message,
+            restart_token: change.restart_token,
+        }))
+    }
+
+    fn confirm_baseline_restart(&mut self, token: String) -> Result<(), CompositionError> {
+        self.require_composition_write()?;
+        if token.len() > 256 {
+            return Err(CompositionError::Rejected);
+        }
+        self.host_access
+            .composition
+            .confirm_baseline_restart(&token)
+            .map_err(map_composition_access_error)
+    }
+
     fn select_artifact(
         &mut self,
         digest: String,
@@ -1388,15 +2079,21 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         digest: String,
+        slot: Option<String>,
         enabled: Option<bool>,
     ) -> Result<WitCompositionActivation, CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(digest.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(digest.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .select_artifact_in_scope(&scope_id, &digest, enabled)
+            .select_artifact_in_scope(&scope_id, &digest, slot.as_deref(), enabled)
             .map(to_wit_composition_activation)
             .map_err(map_composition_access_error)
     }
@@ -1405,15 +2102,21 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         subject: String,
+        slot: Option<String>,
         enabled: bool,
     ) -> Result<(), CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(subject.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(subject.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .set_enabled_in_scope(&scope_id, &subject, enabled)
+            .set_enabled_in_scope(&scope_id, &subject, slot.as_deref(), enabled)
             .map_err(map_composition_access_error)
     }
 
@@ -1476,20 +2179,26 @@ impl ScopedCompositionHost for WasmHostState {
         &mut self,
         scope_id: String,
         subject: String,
+        slot: Option<String>,
     ) -> Result<(), CompositionError> {
         self.require_composition_write()?;
-        if scope_id.len().saturating_add(subject.len()) > self.max_host_message_bytes {
+        if scope_id
+            .len()
+            .saturating_add(subject.len())
+            .saturating_add(slot.as_ref().map_or(0, String::len))
+            > self.max_host_message_bytes
+        {
             return Err(CompositionError::Rejected);
         }
         self.host_access
             .composition
-            .remove_activation_in_scope(&scope_id, &subject)
+            .remove_activation_in_scope(&scope_id, &subject, slot.as_deref())
             .map_err(map_composition_access_error)
     }
 }
 
 impl WasmHostState {
-    fn require_world_session_permission(
+    pub(super) fn require_world_session_permission(
         &self,
         permission: RuntimePermission,
     ) -> Result<(), WorldSessionError> {
@@ -1637,6 +2346,7 @@ fn to_wit_world_summary(world: WorldSessionSummary) -> WitWorldSummary {
 fn to_wit_composition_activation(activation: CompositionActivation) -> WitCompositionActivation {
     WitCompositionActivation {
         subject: activation.subject,
+        slot: activation.slot,
         content: activation.content,
         name: activation.name,
         version: activation.version,

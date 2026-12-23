@@ -1,7 +1,7 @@
 //! Persisted and live secret binding fences shared by native administration operations.
 use crate::SecretReadGrant;
 use crate::runtime::{LocalHostAccess, map_host_access_error};
-use rintawa_extension_engine::{HostAccessError, LivePolicyTarget, SecretPromptAuthority};
+use rintawa_extension_engine::{HostAccessError, LivePolicyTarget, SecretSlotAuthority};
 use rintawa_sdk::{contracts::ComponentRef, secrets::SecretPath, types::RuntimeScopeId};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -12,14 +12,31 @@ impl LocalHostAccess {
         target: &LivePolicyTarget,
         slot: SecretPath,
         entry: Uuid,
-        prompt: Option<&SecretPromptAuthority>,
+        prompt: Option<&SecretSlotAuthority>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(), HostAccessError> {
+        if slot.as_str().starts_with("shared.global.") || slot.as_str().starts_with("shared.local.")
+        {
+            return Err(HostAccessError::Rejected);
+        }
         let home = self.home()?;
         let scope = RuntimeScopeId::new(target.scope_id.as_str());
-        let _lock = home
-            .lock_composition_scope(&scope)
-            .map_err(map_host_access_error)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let _lock = loop {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(HostAccessError::Rejected);
+            }
+            match home.lock_composition_scope(&scope) {
+                Ok(lock) => break lock,
+                Err(crate::HostError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(map_host_access_error(error)),
+            }
+        };
         let mut profile = home
             .load_composition_for_scope_locked(&scope)
             .map_err(map_host_access_error)?;
@@ -37,8 +54,7 @@ impl LocalHostAccess {
                 grant.scope_id == scope
                     && grant.instance_id.as_str() == requester.instance_id
                     && grant.component_id.as_str() == requester.component_id
-                    && grant.permission
-                        == rintawa_sdk::runtime_permissions::RuntimePermission::SecretPrompt
+                    && grant.permission == prompt.required_permission()
             }) {
                 return Err(HostAccessError::Rejected);
             }
@@ -100,6 +116,19 @@ impl LocalHostAccess {
         expected: &SecretReadGrant,
         cancelled: &AtomicBool,
     ) -> Result<(), HostAccessError> {
+        if expected.path.as_str().starts_with("shared.global.")
+            || expected.path.as_str().starts_with("shared.local.")
+        {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(HostAccessError::Rejected);
+            }
+            return self
+                .secrets
+                .as_ref()
+                .ok_or(HostAccessError::Unavailable)?
+                .disconnect_shared(expected)
+                .map_err(|_| HostAccessError::Rejected);
+        }
         let home = self.home()?;
         let scope = &expected.scope_id;
         let owner = ComponentRef::new(expected.instance_id.clone(), expected.component_id.clone());

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Check that Gitleaks accepts clean input and detects a fake secret in a temporary Git repository.
+# From the repository root, run `bash scripts/test-secret-scan.sh`.
 
 set -euo pipefail
 

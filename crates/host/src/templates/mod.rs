@@ -1,6 +1,7 @@
 //! Offline immutable World templates, with no guest installer or implicit grants.
 mod export;
 mod format;
+mod instance_refs;
 mod publication;
 mod resources;
 
@@ -18,9 +19,10 @@ use rintawa_artifacts::{
 use rintawa_extension_engine::{ExtensionEngine, RtwExtensionLoader};
 use rintawa_sdk::{
     contracts::{ComponentRef, ContractKey, ContractVersion},
-    manifest::ExtensionManifest,
+    manifest::{ComponentKind, ExtensionManifest},
     secrets::SecretPath,
     types::{ComponentId, ExtensionInstanceId, RuntimeScopeId},
+    world::WorldId,
 };
 use rintawa_storage::SqliteWorldStorage;
 use rintawa_world::WorldManifest;
@@ -31,19 +33,22 @@ use std::{
     path::Path,
 };
 
-const WEB_TARGET: &str = "rintawa.runtime.web-bundle@2";
 const CONTENT: &str = "rintawa.world-template@1";
 const PORTABILITY: &str = "world-portability.json";
-const JSON_LIMIT: u64 = 1024 * 1024;
+const PORTABILITY_LIMIT: u64 = 1024 * 1024;
+
+// Budget a KiB per possible RTW entry for paths, digests and media metadata.
+// The limit is on the whole descriptor, not on individual rows.
+pub(crate) fn descriptor_limit() -> u64 {
+    RtwLimits::default().max_entries as u64 * 1024
+}
 fn invalid(reason: impl Into<String>) -> HostError {
     HostError::InvalidTemplate(reason.into())
 }
-fn json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> HostResult<T> {
-    format::parse(bytes).map_err(invalid)
-}
 
 /// An installed template is immutable package metadata, never a running World.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateSummary {
     /// Exact installed template artifact.
     pub digest: ArtifactDigest,
@@ -51,7 +56,7 @@ pub struct TemplateSummary {
     pub name: String,
     /// Bounded description.
     pub description: String,
-    /// A malformed generic CAS import is visible but cannot be selected as a template.
+    /// Malformed templates or unmet exact Host prerequisites prevent selection.
     pub invalid_reason: Option<String>,
 }
 /// A generic RTW installation changes no composition or permission policy.
@@ -79,6 +84,7 @@ struct Prepared {
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreationRequest {
+    world_id: String,
     digest: ArtifactDigest,
     title: String,
     approve_runtime_permissions: bool,
@@ -95,24 +101,134 @@ struct CreationPermissions {
     secret_read: Vec<SecretPath>,
 }
 
+// Hash and inspect independent archives concurrently for large libraries.
+// Keep descriptor memory bounded and preserve digest order. All workers join
+// before the caller can release publication locks or remove an archive.
+fn scan_archives<T: Send>(
+    digests: &[ArtifactDigest],
+    scan: impl Fn(&[ArtifactDigest]) -> HostResult<T> + Sync,
+) -> HostResult<Vec<T>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    if workers == 1 || digests.len() < 16 {
+        return Ok(vec![scan(digests)?]);
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for chunk in digests.chunks(digests.len().div_ceil(workers)) {
+            jobs.push(std::thread::Builder::new().spawn_scoped(scope, || scan(chunk))?);
+        }
+        jobs.into_iter()
+            .map(|job| job.join().map_err(|_| invalid("archive scan failed"))?)
+            .collect()
+    })
+}
+
 fn descriptor(archive: &mut RtwArchive) -> HostResult<Descriptor> {
     if archive.manifest().content.to_string() != CONTENT
         || archive.manifest().entry.as_str() != "template.json"
     {
         return Err(invalid("expected rintawa.world-template@1 / template.json"));
     }
-    let data: Descriptor =
-        json(&archive.read_with_limit(&ArtifactPath::parse("template.json")?, JSON_LIMIT)?)?;
+    let bytes =
+        archive.read_with_limit(&ArtifactPath::parse("template.json")?, descriptor_limit())?;
+    let data = Descriptor::parse(&bytes).map_err(invalid)?;
     data.validate().map_err(invalid)?;
     Ok(data)
 }
 impl HostHome {
+    pub(crate) fn verify_composition_artifacts(
+        &self,
+        profile: &CompositionProfile,
+    ) -> HostResult<()> {
+        for digest in profile
+            .activations
+            .iter()
+            .map(|a| &a.artifact)
+            .chain(profile.execution_requirements.iter().map(|r| &r.artifact))
+        {
+            self.store.open_artifact(digest)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one verified RTW if no durable or registered runtime consumer uses it.
+    pub fn delete_artifact(&self, digest: &ArtifactDigest) -> HostResult<()> {
+        let _publication = publication::coordination(self)?;
+        let staging = self.root.join("world-staging");
+        if staging.exists() {
+            for entry in std::fs::read_dir(staging)? {
+                let entry = entry?;
+                let _stage =
+                    CompositionProfile::try_lock(&entry.path().join(crate::WORLD_COMPOSITION_FILE))
+                        .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?;
+            }
+        }
+        // Retain the locks until removal. The catalog validates every World
+        // identity once; do not reopen its database for both lock and profile.
+        let mut locks = Vec::new();
+        let mut check = |path: &Path, world: Option<WorldId>| -> HostResult<()> {
+            locks.push(
+                CompositionProfile::try_lock(path)
+                    .map_err(|_| HostError::ArtifactInUse(digest.to_string()))?,
+            );
+            let profile = match world {
+                Some(id) => Self::load_world_profile_at(id, path)?,
+                None if path == self.profile_path => self.load_profile()?,
+                None => self.load_default_world_recipe()?,
+            };
+            if profile.activations.iter().any(|a| &a.artifact == digest)
+                || profile
+                    .execution_requirements
+                    .iter()
+                    .any(|r| &r.artifact == digest)
+            {
+                return Err(HostError::ArtifactInUse(digest.to_string()));
+            }
+            Ok(())
+        };
+        check(&self.profile_path, None)?;
+        check(&self.default_world_profile_path, None)?;
+        for world in self.list_worlds()? {
+            let path = self
+                .existing_world_directory(world.id)?
+                .join(crate::WORLD_COMPOSITION_FILE);
+            check(&path, Some(world.id))?;
+        }
+        let _archives = self.store.lock_publication()?;
+        scan_archives(&self.store.digests_bounded(10_000)?, |others| {
+            for other in others {
+                if other == digest {
+                    continue;
+                }
+                let archive = self.store.open_inventory_artifact(other)?;
+                if archive.manifest().content.to_string() == CONTENT {
+                    let data = descriptor(&mut self.store.open_artifact(other)?)?;
+                    if data.components.iter().any(|s| &s.artifact == digest)
+                        || data.host_requirements.iter().any(|r| &r.artifact == digest)
+                        || data.artifacts.iter().any(|a| &a.digest == digest)
+                    {
+                        return Err(HostError::ArtifactInUse(digest.to_string()));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if !self.store.remove_unleased(digest)? {
+            return Err(HostError::ArtifactInUse(digest.to_string()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn package_transfer_staging(&self) -> HostResult<(tempfile::TempDir, File)> {
         let stage = Stage::new(self)?;
         Ok((stage.directory, stage._ownership))
     }
 
     /// Validates/stores a local RTW without selecting or starting any activation.
+    /// On Linux, best-effort compilation populates the private local WASM cache
+    /// from verified extension bytes; cache failures do not invalidate installation.
     pub fn install_package(&self, source: impl AsRef<Path>) -> HostResult<PackageInstallResult> {
         let stage = Stage::new(self)?;
         let copy = stage.path().join("package.rtw");
@@ -133,10 +249,29 @@ impl HostHome {
         for path in paths {
             archive.copy_to(&path, &mut std::io::sink(), u64::MAX)?;
         }
+        let mut wasm_packages = BTreeSet::new();
         if content.to_string() == CONTENT {
-            self.prepare(&mut archive, &stage)?;
+            let prepared = self.prepare(&mut archive, &stage)?;
+            wasm_packages.extend(
+                prepared
+                    .data
+                    .components
+                    .into_iter()
+                    .map(|slot| slot.artifact),
+            );
+            wasm_packages.extend(
+                prepared
+                    .data
+                    .host_requirements
+                    .into_iter()
+                    .map(|requirement| requirement.artifact),
+            );
         }
         let imported = self.store.import(&copy)?;
+        if content.to_string() == "rintawa.extension@1" {
+            wasm_packages.insert(imported.digest().clone());
+        }
+        self.prepare_wasm_artifacts(wasm_packages);
         Ok(PackageInstallResult {
             digest: imported.digest().clone(),
             content,
@@ -144,46 +279,73 @@ impl HostHome {
     }
     /// Lists validated installed templates without activating their packages.
     pub fn list_templates(&self) -> HostResult<Vec<TemplateSummary>> {
-        let mut result = Vec::new();
-        for digest in self.store.digests()? {
-            let mut archive = self.store.open_artifact(&digest)?;
-            if archive.manifest().content.to_string() == CONTENT {
-                match descriptor(&mut archive) {
-                    Ok(data) => result.push(TemplateSummary {
-                        digest,
-                        name: data.name,
-                        description: data.description,
-                        invalid_reason: None,
-                    }),
-                    Err(error) => {
-                        let mut reason = error.to_string();
-                        let boundary = reason
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .take_while(|index| *index <= 2048)
-                            .last()
-                            .unwrap_or(0);
-                        if reason.len() > 2048 {
-                            reason.truncate(boundary);
+        let batches = scan_archives(&self.store.digests()?, |digests| {
+            let mut result = Vec::new();
+            for digest in digests {
+                let mut archive = self.store.open_artifact(digest)?;
+                if archive.manifest().content.to_string() == CONTENT {
+                    match descriptor(&mut archive) {
+                        Ok(data) => {
+                            let invalid_reason =
+                                self.check_host_requirements(&data).err().map(|_| {
+                                    "Required exact Host runtime is not installed or enabled"
+                                        .to_owned()
+                                });
+                            result.push(TemplateSummary {
+                                digest: digest.clone(),
+                                name: data.name,
+                                description: data.description,
+                                invalid_reason,
+                            });
                         }
-                        result.push(TemplateSummary {
-                            digest,
-                            name: "Invalid template".into(),
-                            description: String::new(),
-                            invalid_reason: Some(reason),
-                        });
+                        Err(error) => {
+                            let mut reason = error.to_string();
+                            let boundary = reason
+                                .char_indices()
+                                .map(|(index, _)| index)
+                                .take_while(|index| *index <= 2048)
+                                .last()
+                                .unwrap_or(0);
+                            if reason.len() > 2048 {
+                                reason.truncate(boundary);
+                            }
+                            result.push(TemplateSummary {
+                                digest: digest.clone(),
+                                name: "Invalid template".into(),
+                                description: String::new(),
+                                invalid_reason: Some(reason),
+                            });
+                        }
                     }
                 }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })?;
+        Ok(batches.into_iter().flatten().collect())
     }
     /// Returns validated template metadata, including exact requests for review.
     pub fn template_info(&self, digest: &ArtifactDigest) -> HostResult<String> {
         let mut archive = self.store.open_artifact(digest)?;
         let data = descriptor(&mut archive)?;
-        serde_json::to_string_pretty(&data).map_err(|error| invalid(error.to_string()))
+        serde_json::to_string(&data).map_err(|error| invalid(error.to_string()))
     }
+    pub(crate) fn template_review(&self, digest: &ArtifactDigest) -> HostResult<String> {
+        let data = descriptor(&mut self.store.open_artifact(digest)?)?;
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Review {
+            components: Vec<Slot>,
+            requested_grants: Vec<Grant>,
+            host_requirements: Vec<HostRequirement>,
+        }
+        serde_json::to_string(&Review {
+            components: data.components,
+            requested_grants: data.composition.requested_grants,
+            host_requirements: data.host_requirements,
+        })
+        .map_err(|error| invalid(error.to_string()))
+    }
+
     /// Creates a new independent World from an installed exact template revision.
     /// The approval flag covers only the listed World grants, never Host providers.
     pub fn create_world_from_template(
@@ -192,7 +354,13 @@ impl HostHome {
         title: Option<&str>,
         approve_runtime_permissions: bool,
     ) -> HostResult<CreatedTemplateWorld> {
-        self.create_template_world(digest, title, approve_runtime_permissions, &[])
+        self.create_template_world(
+            WorldId::new(),
+            digest,
+            title,
+            approve_runtime_permissions,
+            &[],
+        )
     }
 
     pub(crate) fn create_world_from_template_with_permissions(
@@ -204,6 +372,15 @@ impl HostHome {
         }
         let request: CreationRequest = serde_json::from_str(request)
             .map_err(|_| invalid("invalid World creation permission request"))?;
+        let world = request
+            .world_id
+            .parse::<WorldId>()
+            .map_err(|_| invalid("invalid World creation identity"))?;
+        if world.as_uuid().is_nil() || world.to_string() != request.world_id {
+            return Err(invalid(
+                "World creation identity must be a canonical nonnil UUID",
+            ));
+        }
         let count = request
             .permissions
             .iter()
@@ -224,6 +401,7 @@ impl HostHome {
             ));
         }
         self.create_template_world(
+            world,
             &request.digest,
             Some(&request.title),
             request.approve_runtime_permissions,
@@ -233,6 +411,7 @@ impl HostHome {
 
     fn create_template_world(
         &self,
+        world: WorldId,
         digest: &ArtifactDigest,
         title: Option<&str>,
         approve_runtime_permissions: bool,
@@ -272,35 +451,38 @@ impl HostHome {
             metadata
         };
         let manifest = metadata.write_to_manifest(&source_manifest)?;
-        self.publish_world_with_profile(&recipe, prepared.seed.as_deref(), &manifest, |profile| {
-            for (index, permission) in targets.into_iter().zip(permissions) {
-                // materialize_all preserves recipe order, including repeated artifacts.
-                let activation = &profile.activations[index];
-                let component_id = ComponentId::new(&permission.component_id);
-                profile
-                    .http_loopback_origins
-                    .extend(
-                        permission
-                            .http_origins
-                            .iter()
-                            .map(|origin| HttpLoopbackOriginGrant {
+        self.publish_world_with_profile(
+            world,
+            &recipe,
+            prepared.seed.as_deref(),
+            &manifest,
+            |profile| {
+                for (index, permission) in targets.into_iter().zip(permissions) {
+                    // materialize_all preserves recipe order, including repeated artifacts.
+                    let activation = &profile.activations[index];
+                    let component_id = ComponentId::new(&permission.component_id);
+                    profile
+                        .http_loopback_origins
+                        .extend(permission.http_origins.iter().map(|origin| {
+                            HttpLoopbackOriginGrant {
                                 scope_id: activation.scope_id.clone(),
                                 instance_id: activation.instance_id.clone(),
                                 component_id: component_id.clone(),
                                 origin: origin.clone(),
-                            }),
-                    );
-                profile
-                    .secret_read_grants
-                    .extend(permission.secret_read.iter().map(|path| SecretReadGrant {
-                        scope_id: activation.scope_id.clone(),
-                        instance_id: activation.instance_id.clone(),
-                        component_id: component_id.clone(),
-                        path: path.clone(),
-                        entry_id: None,
-                    }));
-            }
-        })
+                            }
+                        }));
+                    profile
+                        .secret_read_grants
+                        .extend(permission.secret_read.iter().map(|path| SecretReadGrant {
+                            scope_id: activation.scope_id.clone(),
+                            instance_id: activation.instance_id.clone(),
+                            component_id: component_id.clone(),
+                            path: path.clone(),
+                            entry_id: None,
+                        }));
+                }
+            },
+        )
     }
 
     pub(crate) fn extension_manifest(
@@ -542,12 +724,20 @@ fn recipe(
             .collect(),
         ..CompositionProfile::default()
     };
+    let mut package_defaults = BTreeSet::new();
     for slot in &data.components {
         let manifest = manifests
             .get(&slot.slot)
             .ok_or_else(|| invalid("unresolved slot"))?;
+        if slot.default_slot && !package_defaults.insert(manifest.id.to_string()) {
+            return Err(invalid(format!(
+                "more than one default activation for package {}",
+                manifest.id
+            )));
+        }
         recipe.activations.push(ActivationRecord {
             subject: manifest.id.to_string(),
+            slot: (!slot.default_slot).then(|| slot.slot.clone()),
             content: ContentType::parse("rintawa.extension@1")?,
             artifact: slot.artifact.clone(),
             instance_id: ExtensionInstanceId::new(&slot.slot),
@@ -617,8 +807,8 @@ fn recipe(
     }
     if let Some(entry) = &data.entry {
         let descriptor = component(entry, manifests)?;
-        if descriptor.target.as_str() != WEB_TARGET {
-            return Err(invalid("entry is not a web component"));
+        if descriptor.kind != ComponentKind::Ui {
+            return Err(invalid("entry is not a UI component"));
         }
         recipe.entry = Some(CompositionEntry {
             instance_id: ExtensionInstanceId::new(&entry.slot),

@@ -29,12 +29,14 @@ mod live_policy;
 mod runtime_permissions;
 pub use live_policy::{
     LivePolicyChange, LivePolicyControl, LivePolicyDelta, LivePolicySnapshot, LivePolicyTarget,
-    SecretPromptAuthority,
+    SecretSlotAuthority,
 };
+pub use runtime_permissions::{ReusableRuntimeRights, RuntimeCancellation};
 
 pub use activation::{ActivationPlan, ActivationPlanError};
 pub use artifact_host::{
     RtwComponentHost, RtwComponentHostError, RtwComponentHostResult, RtwComponentSource,
+    resolve_relative_entry,
 };
 pub use artifact_loader::{
     DeferredExecutionTarget, DeferredExtensionLoad, RegisteredExtensionLoad,
@@ -46,10 +48,11 @@ pub use composition::{
 pub use engine::{ExtensionEngine, ExtensionState, RegisteredWorldSchema};
 pub use errors::{ComponentStopFailure, EngineError, EngineResult};
 pub use host_access::{
-    ArtifactStoreAccess, AssetStoreAccess, CompositionAccess, CompositionActivation,
-    HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset, PreferenceAccess,
+    ArtifactStoreAccess, AssetStoreAccess, BaselineChange, CompositionAccess,
+    CompositionActivation, HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset,
+    LauncherAccess, LauncherSettings, NativeActionAccess, PreferenceAccess, RtwFileError,
     RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant, RuntimePolicyAccess,
-    RuntimePolicyComponent, RuntimePolicyRequest, SecretAccess, UserResourceAccess,
+    RuntimePolicyComponent, RuntimePolicyRequest, SecretAccess, StoredArtifact, UserResourceAccess,
     UserResourceRef, WorldDataAccess, WorldSessionAccess, WorldSessionAssetRef,
     WorldSessionSummary,
 };
@@ -63,7 +66,7 @@ pub use runtime::{WasmComponent, WasmExecutionBudget, WasmRuntimeEngine, WasmWor
 pub fn canonical_http_loopback_origin(origin: &str) -> Option<String> {
     runtime_permissions::parse_exact_local_http_origin(origin).ok()
 }
-pub use secrets::{SecretManager, SecretVault, SystemSecretVault};
+pub use secrets::{SecretManager, SecretVault};
 pub use state::{ExtensionStateRecord, ExtensionsStateConfig, STATE_FILE_NAME};
 pub use transport::{TransportError, validate_transport_point};
 

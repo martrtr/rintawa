@@ -1,7 +1,7 @@
 //! Exact declared schema ownership and AssetRef closure.
 use crate::templates::{
-    AssetEncoding, Descriptor, JSON_LIMIT, PORTABILITY, Portability, Ref, asset_key, component,
-    invalid, json,
+    AssetEncoding, Descriptor, PORTABILITY, PORTABILITY_LIMIT, Portability, Ref, asset_key,
+    component, invalid,
 };
 use crate::{HostHome, HostResult};
 use rintawa_artifacts::{ArtifactPath, AssetRef};
@@ -23,7 +23,9 @@ impl HostHome {
             if !archive.contains(&path) {
                 continue;
             }
-            let metadata: Portability = json(&archive.read_with_limit(&path, JSON_LIMIT)?)?;
+            let metadata: Portability =
+                Portability::parse(&archive.read_with_limit(&path, PORTABILITY_LIMIT)?)
+                    .map_err(invalid)?;
             metadata.validate().map_err(invalid)?;
             for declaration in metadata.properties {
                 let _ = component(
@@ -36,15 +38,19 @@ impl HostHome {
                 let key: rintawa_sdk::world::SchemaKey = declaration.key.parse().map_err(
                     |error: rintawa_sdk::world::SchemaKeyParseError| invalid(error.to_string()),
                 )?;
-                let owner = (&slot.slot, &declaration.component_id);
+                let owner = (&slot.artifact, &declaration.component_id);
                 if let Some(previous) =
                     names.insert(key.id().to_string(), (owner.0.clone(), owner.1.clone()))
                     && previous != (owner.0.clone(), owner.1.clone())
                 {
                     return Err(invalid("duplicate portable property-name owners"));
                 }
-                if declarations.insert(key, declaration).is_some() {
-                    return Err(invalid("duplicate portable schema declarations"));
+                if let Some(previous) = declarations.get(&key) {
+                    if previous != &declaration {
+                        return Err(invalid("conflicting shared portable schema declarations"));
+                    }
+                } else {
+                    declarations.insert(key, declaration);
                 }
             }
         }

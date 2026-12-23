@@ -36,14 +36,33 @@ impl HostHome {
     /// Lists all persisted consumers, including disabled activations/inactive Worlds.
     /// Trusted native administration only; no global catalog is exposed to guests.
     pub fn list_secret_consumers(&self) -> HostResult<Vec<SecretReadGrant>> {
-        let mut grants = self.load_profile()?.secret_read_grants;
-        for world in self.list_worlds()? {
+        let baseline = self.load_profile()?;
+        let mut grants = baseline.secret_read_grants;
+        let worlds = self.list_worlds()?;
+        for world in &worlds {
             grants.extend(self.load_world_composition(world.id)?.secret_read_grants);
         }
+        // A shared selection is a consumer only while its canonical publisher
+        // and scope still exist. Saved values outlive disconnected consumers.
+        grants.extend(
+            crate::shared_secrets::ManagedSecrets::selected(self)?
+                .shared_consumers()?
+                .into_iter()
+                .filter(|grant| {
+                    baseline
+                        .activations
+                        .iter()
+                        .any(|activation| activation.instance_id == grant.instance_id)
+                        && (grant.scope_id.as_str() == crate::HOST_SCOPE
+                            || worlds.iter().any(|world| {
+                                crate::world_runtime_scope_id(world.id) == grant.scope_id
+                            }))
+                }),
+        );
         Ok(grants)
     }
 
-    /// Stores a legacy direct path in the explicitly selected backend.
+    /// Stores a home-local direct path in the credential database.
     /// This is a native administrator API, unavailable to guests and browser channels.
     pub fn store_secret(&self, path: &SecretPath, value: &SecretValue) -> HostResult<()> {
         self.secret_manager()?.store(path, value)?;
@@ -197,8 +216,28 @@ secret-read = ["ai.*"]
         let imported = home.install_local_rtw(&artifact, None)?.activation;
         let world_a = home.create_world()?;
         let world_b = home.create_world()?;
-        let a = home.select_world_stored_rtw(world_a.id, &imported.digest, Some(true))?;
-        let b = home.select_world_stored_rtw(world_b.id, &imported.digest, Some(true))?;
+        // This fixture uses a native target supplied only to the test Engine.
+        // Seed exact World identities directly; public composition preflight
+        // correctly rejects an unavailable native target before publication.
+        let seed = |world_id| -> anyhow::Result<ActivationRecord> {
+            let mut profile = home.load_world_composition(world_id)?;
+            let record = ActivationRecord {
+                subject: "fixture.secrets".into(),
+                slot: None,
+                content: ContentType::parse("rintawa.extension@1")?,
+                artifact: imported.digest.clone(),
+                instance_id: rintawa_sdk::types::ExtensionInstanceId::new(
+                    uuid::Uuid::now_v7().to_string(),
+                ),
+                scope_id: world_runtime_scope_id(world_id),
+                enabled: true,
+            };
+            profile.activations.push(record.clone());
+            home.save_world_composition(world_id, &profile)?;
+            Ok(record)
+        };
+        let a = seed(world_a.id)?;
+        let b = seed(world_b.id)?;
         let scope = world_runtime_scope_id(world_a.id);
         let path = SecretPath::parse("ai.world_a.api_key")?;
         let owner = ComponentRef::new(a.instance_id.clone(), "backend");
@@ -228,6 +267,7 @@ secret-read = ["ai.*"]
                 )?;
                 let record = ActivationRecord {
                     subject: "fixture.secrets".into(),
+                    slot: None,
                     content: ContentType::parse("rintawa.extension@1")?,
                     artifact: imported.digest.clone(),
                     instance_id: activation.instance_id.clone(),

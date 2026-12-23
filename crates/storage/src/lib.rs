@@ -10,4 +10,4 @@ mod error;
 mod sqlite;
 
 pub use error::{StorageError, StorageResult};
-pub use sqlite::{SqliteWorldSnapshot, SqliteWorldStorage};
+pub use sqlite::{SqliteWorldSnapshot, SqliteWorldStorage, WorldCatalogReader};

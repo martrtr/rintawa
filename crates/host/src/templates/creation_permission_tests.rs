@@ -1,6 +1,7 @@
 //! Atomic upfront local approvals for freshly materialized Worlds.
 use super::*;
 use rintawa_artifacts::{RtwManifest, RtwPackEntry, pack_entries};
+use rintawa_sdk::world::WorldId;
 use serde_json::{Value, json};
 
 fn package(content: &str, entry: &str, files: &[(&str, &[u8])]) -> anyhow::Result<Vec<u8>> {
@@ -30,7 +31,6 @@ fn managed_secret_values_and_bindings_are_absent_from_world_exports_and_fresh_co
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let home = HostHome::open(root.path().join("source"))?;
-    home.select_secret_backend(crate::SecretBackend::LocalFile)?;
     let request = installed_fixture(&home)?;
     let created = home.create_world_from_template_with_permissions(&request.to_string())?;
     let sentinel = "synthetic shared export sentinel";
@@ -129,8 +129,8 @@ secret-read = ["connector.credentials.*"]
         "name": "Create World",
         "components": [
             {"slot": "alpha", "artifact": digest, "enabled": true},
-            {"slot": "beta", "artifact": digest, "enabled": true},
-            {"slot": "gamma", "artifact": digest, "enabled": false}
+            {"slot": "beta", "artifact": digest, "enabled": true, "defaultSlot": false},
+            {"slot": "gamma", "artifact": digest, "enabled": false, "defaultSlot": false}
         ],
         "composition": {"requestedGrants": [
             {"slot": "alpha", "componentId": "backend", "permission": "http-request"},
@@ -147,6 +147,7 @@ secret-read = ["connector.credentials.*"]
     std::fs::write(&source, template)?;
     let installed = home.install_package(&source)?;
     Ok(json!({
+        "worldId": WorldId::from_uuid(uuid::Uuid::new_v4()).to_string(),
         "digest": installed.digest,
         "title": "New World",
         "approveRuntimePermissions": true,
@@ -165,7 +166,11 @@ fn template_creation_permissions_apply_to_fresh_exact_slots_and_stay_local() -> 
     let home = HostHome::open(root.path())?;
     let request = installed_fixture(&home)?;
     let created = home.create_world_from_template_with_permissions(&request.to_string())?;
-    let profile = home.load_world_composition(created.world.id)?;
+    let requested: WorldId = request["worldId"].as_str().unwrap().parse()?;
+    assert_eq!(created.world.id, requested);
+    assert_eq!(home.load_world_state(requested)?.id(), requested);
+    assert_eq!(home.list_worlds()?[0].id, requested);
+    let profile = home.load_world_composition(requested)?;
     assert_eq!(created.world.title, "New World");
     assert_eq!(profile.http_loopback_origins.len(), 2);
     assert_eq!(profile.secret_read_grants.len(), 2);
@@ -207,6 +212,11 @@ fn template_creation_permissions_reject_invalid_consent_without_publication() ->
     let home = HostHome::open(root.path())?;
     let valid = installed_fixture(&home)?;
     for (pointer, replacement) in [
+        ("/worldId", json!("00000000-0000-0000-0000-000000000000")),
+        ("/worldId", json!("ABCDEF01-2345-4678-9000-000000000001")),
+        ("/worldId", json!("abcdef01234546789000000000000001")),
+        ("/worldId", json!("../not-a-world")),
+        ("/worldId", json!(null)),
         ("/approveRuntimePermissions", json!(false)),
         ("/permissions/0/slot", json!("missing")),
         ("/permissions/0/slot", json!("gamma")),
@@ -243,6 +253,12 @@ fn template_creation_permissions_reject_invalid_consent_without_publication() ->
         );
         assert!(home.list_worlds()?.is_empty());
     }
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("worldId");
+    assert!(
+        home.create_world_from_template_with_permissions(&missing.to_string())
+            .is_err()
+    );
     let mut unknown = valid.clone();
     unknown["permissions"][0]["label"] = json!("unknown");
     assert!(
@@ -258,6 +274,64 @@ fn template_creation_permissions_reject_invalid_consent_without_publication() ->
             .is_err()
     );
     assert!(home.list_worlds()?.is_empty());
+    assert_eq!(
+        std::fs::read_dir(home.root.join("world-staging"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewed_world_identity_collision_never_replaces_existing_world() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path())?;
+    let mut request = installed_fixture(&home)?;
+    let created = home.create_world_from_template_with_permissions(&request.to_string())?;
+    let world = created.world.id;
+    let directory = home.root().join("worlds").join(world.to_string());
+    let database = directory.join(crate::WORLD_DATABASE_FILE);
+    let composition = directory.join(crate::WORLD_COMPOSITION_FILE);
+    let before_database = std::fs::read(&database)?;
+    let before_composition = std::fs::read(&composition)?;
+    request["title"] = json!("Must not replace");
+    request["permissions"][0]["httpOrigins"] = json!(["http://localhost:9003"]);
+    assert!(matches!(
+        home.create_world_from_template_with_permissions(&request.to_string()),
+        Err(HostError::WorldIdCollision)
+    ));
+    assert_eq!(std::fs::read(database)?, before_database);
+    assert_eq!(std::fs::read(composition)?, before_composition);
+    let worlds = home.list_worlds()?;
+    assert_eq!(worlds.len(), 1);
+    assert_eq!(worlds[0].id, world);
+    assert_eq!(worlds[0].title, created.world.title);
+    assert_eq!(
+        std::fs::read_dir(home.root.join("world-staging"))?.count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewed_world_identity_rejects_a_destination_occupied_during_staging() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path())?;
+    let request = installed_fixture(&home)?;
+    let world: WorldId = request["worldId"].as_str().unwrap().parse()?;
+    let destination = home.root().join("worlds").join(world.to_string());
+    crate::BEFORE_INITIAL_COMPOSITION.with(|hook| {
+        let destination = destination.clone();
+        *hook.borrow_mut() = Some(Box::new(move |staged| {
+            assert_eq!(staged, world);
+            std::fs::create_dir(destination).unwrap();
+        }));
+    });
+    assert!(matches!(
+        home.create_world_from_template_with_permissions(&request.to_string()),
+        Err(HostError::WorldIdCollision)
+    ));
+    assert!(destination.is_dir());
+    assert_eq!(std::fs::read_dir(destination)?.count(), 0);
     assert_eq!(
         std::fs::read_dir(home.root.join("world-staging"))?.count(),
         0

@@ -5,7 +5,7 @@ use wasmtime::{StoreLimits, StoreLimitsBuilder};
 /// Host-owned resource limits for one WASM component instance.
 ///
 /// Lifecycle and event callbacks receive a fresh `fuel_per_callback` allowance.
-/// Cooperative runtime tasks and service callbacks receive dedicated larger
+/// Cooperative runtime tasks and World System evaluations receive dedicated larger
 /// allowances while still remaining finite.
 ///
 /// Memory and table limits are enforced by Wasmtime for the lifetime of the
@@ -31,7 +31,8 @@ pub struct WasmExecutionBudget {
     pub fuel_per_callback: u64,
     /// Fuel made available before a cooperative runtime task callback.
     pub fuel_per_runtime_task: u64,
-    /// Fuel made available before a bounded service request callback.
+    /// Fuel made available before a bounded World System command evaluation.
+    /// Lifecycle callbacks continue to use `fuel_per_callback`.
     pub fuel_per_service_request: u64,
     /// Maximum byte length of an inbound event topic or payload.
     pub max_host_message_bytes: usize,
@@ -43,6 +44,8 @@ pub struct WasmExecutionBudget {
     pub max_artifact_import_bytes: usize,
     /// Maximum raw asset bytes accepted by one generic asset import call.
     pub max_asset_import_bytes: usize,
+    /// Total reserved bytes for streamed asset uploads per component.
+    pub max_asset_upload_bytes: u64,
     /// Maximum world-session mutations accepted during one guest callback.
     pub max_world_session_mutations_per_execution: usize,
     /// Maximum cooperative background tasks owned by one WASM component.
@@ -91,6 +94,7 @@ impl Default for WasmExecutionBudget {
             max_artifact_read_bytes: 8 * 1024 * 1024,
             max_artifact_import_bytes: 32 * 1024 * 1024,
             max_asset_import_bytes: 32 * 1024 * 1024,
+            max_asset_upload_bytes: rintawa_artifacts::MAX_ASSET_BYTES,
             max_world_session_mutations_per_execution: 8,
             max_background_tasks: 8,
             min_background_task_interval_ms: 10,
@@ -101,7 +105,7 @@ impl Default for WasmExecutionBudget {
             http_fetch_timeout_ms: 15_000,
             max_http_redirects: 5,
             max_http_request_handles: 8,
-            max_http_request_body_bytes: 1024 * 1024,
+            max_http_request_body_bytes: 8 * 1024 * 1024,
             max_http_request_headers: 32,
             max_http_request_header_bytes: 8 * 1024,
             max_http_request_chunk_bytes: 16 * 1024,

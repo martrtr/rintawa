@@ -369,6 +369,64 @@ fn test_should_pin_snapshot_reads() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_should_reuse_only_idle_readers_without_reusing_a_pinned_snapshot() -> anyhow::Result<()> {
+    let (_directory, storage) = temp_world();
+    let item = ItemId::new();
+    let mut create = WorldTransaction::new();
+    create.push_change(StateChange::CreateObject { id: item });
+    storage.apply(&create)?;
+
+    // Ordinary reads cache one autocommit connection.
+    assert!(storage.load_item(item)?.is_some());
+    assert!(
+        storage
+            .idle_reader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_autocommit()
+    );
+    let old = storage.snapshot()?;
+    assert!(storage.idle_reader.lock().unwrap().is_none());
+    assert!(old.load_item(item)?.is_some());
+
+    let mut delete = WorldTransaction::new();
+    delete.push_change(StateChange::DeleteItem { id: item });
+    storage.apply(&delete)?;
+    let fresh = storage.snapshot()?;
+    assert!(fresh.load_item(item)?.is_none());
+    assert!(old.load_item(item)?.is_some());
+    drop(fresh);
+    assert!(
+        storage
+            .idle_reader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_autocommit()
+    );
+    drop(old);
+    // At most one idle connection; dropping an old pinned view must not
+    // retain its transaction or make later reads see old committed state.
+    assert!(
+        storage
+            .idle_reader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_autocommit()
+    );
+    let newest = storage.snapshot()?;
+    assert!(newest.load_item(item)?.is_none());
+    drop(newest);
+    assert!(storage.idle_reader.lock().unwrap().is_some());
+    Ok(())
+}
+
+#[test]
 fn test_should_read_batched_items_and_properties_and_page_directional_relations()
 -> anyhow::Result<()> {
     let (_directory, storage) = temp_world();
@@ -561,6 +619,28 @@ fn test_reverse_relation_pages_preserve_bounds_filters_and_snapshot() -> anyhow:
             .find_relations_before(&[root], RelationDirection::Outgoing, None, None, 8)?
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn catalog_reuses_only_identical_validated_registries() -> anyhow::Result<()> {
+    let (_a, first) = temp_world();
+    let (_b, second) = temp_world();
+    let mut reader = crate::WorldCatalogReader::default();
+    for world in [&first, &second] {
+        Connection::open(world.path())?.execute(
+            "INSERT INTO property_registry (name, version, schema) VALUES ('example.property', 1, '{}')", [],
+        )?;
+        assert_eq!(reader.read(world.path())?.0, world.world_id());
+    }
+    let connection = Connection::open(second.path())?;
+    connection.execute(
+        "INSERT INTO property_registry (name, version, schema) VALUES ('another.property', 1, ?1)",
+        [r#"{"type":"bogus"}"#],
+    )?;
+    assert!(reader.read(second.path()).is_err());
+    assert!(reader.read(second.path()).is_err());
+    assert_eq!(reader.read(first.path())?.0, first.world_id());
     Ok(())
 }
 

@@ -30,7 +30,7 @@ pub(crate) struct ExecutionTargetDependency {
     pub(crate) provider: ComponentRef,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExecutionTargetRegistryState {
     hosts: BTreeMap<String, RegisteredExecutionTargetHost>,
 }
@@ -42,6 +42,18 @@ pub(crate) struct ExecutionTargetRegistry {
 }
 
 impl ExecutionTargetRegistry {
+    /// Copies active target hosts into an independent registry for register-only
+    /// composition preflight. Dropping the staging Engine cannot revoke live hosts.
+    pub(crate) fn snapshot_for_registration(&self) -> Self {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Self {
+            state: Arc::new(RwLock::new(state)),
+        }
+    }
     pub(crate) fn register(
         &self,
         owner: ComponentRef,
@@ -101,7 +113,9 @@ impl ExecutionTargetRegistry {
 
 fn validate_target(target: &str) -> EngineResult<()> {
     validate_component_target(target).map_err(|_| EngineError::InvalidComponentHostTarget)?;
-    if target == WASM_COMPONENT_TARGET_V1 {
+    if target == WASM_COMPONENT_TARGET_V1
+        || target == rintawa_sdk::manifest::NATIVE_COMPONENT_TARGET_V1
+    {
         return Err(EngineError::DuplicateComponentHostTarget(
             target.to_string(),
         ));

@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use sha2::{Digest, Sha256};
@@ -40,6 +41,17 @@ impl ArtifactImport {
     pub const fn disposition(&self) -> ImportDisposition {
         self.disposition
     }
+}
+
+/// One advisory directory entry, not proof of artifact integrity.
+#[derive(Debug, Clone)]
+pub struct ArtifactInventoryEntry {
+    /// Opaque newest-first paging key, including for malformed filenames.
+    pub key: String,
+    /// Canonical digest when the filename identifies an artifact.
+    pub digest: Option<ArtifactDigest>,
+    /// Bounded diagnostic for an unsafe or unrecognized directory entry.
+    pub error: Option<&'static str>,
 }
 
 /// Immutable content-addressed store for validated RTW artifacts.
@@ -83,7 +95,7 @@ impl ArtifactStore {
     /// Imports one RTW file after copying, hashing, and validating the copied bytes.
     ///
     /// The source path is never retained as artifact identity. Publication uses an
-    /// atomic same-filesystem hard-link creation, so concurrent equal imports
+    /// atomic create-if-absent operation, so concurrent equal imports
     /// converge on one immutable digest entry without overwriting it.
     ///
     /// # Errors
@@ -135,7 +147,8 @@ impl ArtifactStore {
         drop(validated);
 
         let destination = self.path_for(&digest);
-        let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
+        let _publication = self.lock_publication()?;
+        let disposition = self.publish_temporary(temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
 
@@ -164,7 +177,8 @@ impl ArtifactStore {
         drop(validated);
 
         let destination = self.path_for(&digest);
-        let disposition = self.publish_temporary(&temporary, &destination, &digest)?;
+        let _publication = self.lock_publication()?;
+        let disposition = self.publish_temporary(temporary, &destination, &digest)?;
         sync_published_file(&destination)?;
         sync_directory(&self.sha256_directory)?;
 
@@ -176,20 +190,20 @@ impl ArtifactStore {
 
     fn publish_temporary(
         &self,
-        temporary: &NamedTempFile,
+        temporary: NamedTempFile,
         destination: &Path,
         digest: &ArtifactDigest,
     ) -> RtwResult<ImportDisposition> {
-        match fs::hard_link(temporary.path(), destination) {
-            Ok(()) => Ok(ImportDisposition::Imported),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match temporary.persist_noclobber(destination) {
+            Ok(_) => Ok(ImportDisposition::Imported),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.open_artifact(digest)?;
                 Ok(ImportDisposition::AlreadyPresent)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                self.publish_cross_device(temporary, destination, digest)
+            Err(error) if error.error.kind() == std::io::ErrorKind::CrossesDevices => {
+                self.publish_cross_device(&error.file, destination, digest)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error.error.into()),
         }
     }
 
@@ -212,13 +226,13 @@ impl ArtifactStore {
         }
         publication.as_file_mut().sync_all()?;
 
-        match fs::hard_link(publication.path(), destination) {
-            Ok(()) => Ok(ImportDisposition::Imported),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        match publication.persist_noclobber(destination) {
+            Ok(_) => Ok(ImportDisposition::Imported),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.open_artifact(digest)?;
                 Ok(ImportDisposition::AlreadyPresent)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error.error.into()),
         }
     }
 
@@ -244,6 +258,125 @@ impl ArtifactStore {
         RtwArchive::from_file(file, self.limits)
     }
 
+    /// Holds a shared exact-digest lease for the lifetime of a registered consumer.
+    pub fn lease(&self, digest: &ArtifactDigest) -> RtwResult<File> {
+        let file = self.lease_file(digest)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    /// Serializes archive publication with a Host reference scan and deletion.
+    pub fn lock_publication(&self) -> RtwResult<File> {
+        let file = self.open_lock(&self.root.join("publication.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn open_lock(&self, path: &Path) -> RtwResult<File> {
+        if let Ok(metadata) = fs::symlink_metadata(path)
+            && (!metadata.is_file() || metadata.file_type().is_symlink())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "unsafe artifact lock",
+            )
+            .into());
+        }
+        Ok(fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
+    }
+
+    fn lease_file(&self, digest: &ArtifactDigest) -> RtwResult<File> {
+        let directory = self.root.join("leases");
+        ensure_store_directory(&directory)?;
+        let path = directory.join(digest.hex());
+        self.open_lock(&path)
+    }
+
+    /// Removes exact verified bytes if no registered consumer holds a lease.
+    /// The caller must serialize and check all durable references.
+    /// Returns false when the digest is leased.
+    pub fn remove_unleased(&self, digest: &ArtifactDigest) -> RtwResult<bool> {
+        let lock = self.lease_file(digest)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        self.open_artifact(digest)?;
+        fs::remove_file(self.path_for(digest))?;
+        sync_directory(&self.sha256_directory)?;
+        Ok(true)
+    }
+
+    /// Opens only archive metadata for advisory inventory, without hashing payloads.
+    /// Never use this result for execution, permission approval or selection.
+    ///
+    /// # Errors
+    /// Returns an error for unsafe files or invalid archive structure.
+    pub fn open_inventory_artifact(&self, digest: &ArtifactDigest) -> RtwResult<RtwArchive> {
+        let path = self.path_for(digest);
+        ensure_regular_store_file(&path, digest)?;
+        RtwArchive::from_file(File::open(path)?, self.limits)
+    }
+
+    /// Enumerates bounded advisory entries, retaining malformed entries as rows.
+    ///
+    /// # Errors
+    /// Returns an error if the directory cannot be read or exceeds the scan bound.
+    pub fn inventory_entries_bounded(
+        &self,
+        maximum: usize,
+    ) -> RtwResult<Vec<ArtifactInventoryEntry>> {
+        let mut rows = Vec::new();
+        for entry in fs::read_dir(&self.sha256_directory)? {
+            let entry = entry?;
+            if rows.len() >= maximum {
+                return Err(RtwError::InvalidStoreEntry {
+                    path: self.sha256_directory.display().to_string(),
+                    reason: "artifact directory exceeds inventory scan bound",
+                });
+            }
+            let name = entry.file_name();
+            let digest = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".rtw"))
+                .and_then(|hex| ArtifactDigest::parse(format!("sha256:{hex}")).ok());
+            let key = digest.as_ref().map(ToString::to_string).unwrap_or_else(|| {
+                format!(
+                    "invalid:{}",
+                    ArtifactDigest::sha256(name.as_encoded_bytes()).hex()
+                )
+            });
+            let error = if let Some(digest) = &digest {
+                ensure_regular_store_file(&entry.path(), digest)
+                    .err()
+                    .map(|_| "not a regular artifact file")
+            } else {
+                Some("noncanonical artifact filename")
+            };
+            // CAS publishes new immutable bytes with a new file mtime. An
+            // identical reimport leaves that file (and its time) untouched.
+            // Unknown times sort last; the original key breaks ties.
+            let nanos = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| {
+                    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+                });
+            let key = format!("{:016x}:{key}", u64::MAX - nanos);
+            rows.push(ArtifactInventoryEntry { key, digest, error });
+        }
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(rows)
+    }
+
     /// Verifies both the content address and RTW validity of a stored artifact.
     ///
     /// # Errors
@@ -260,9 +393,23 @@ impl ArtifactStore {
     /// # Errors
     /// Returns an error for a malformed entry in the Host-owned CAS directory.
     pub fn digests(&self) -> RtwResult<Vec<ArtifactDigest>> {
+        self.digests_bounded(usize::MAX)
+    }
+
+    /// Lists canonical digests, refusing to allocate beyond the caller's scan bound.
+    ///
+    /// # Errors
+    /// Returns an invalid-store error when the scan bound or store integrity fails.
+    pub fn digests_bounded(&self, maximum: usize) -> RtwResult<Vec<ArtifactDigest>> {
         let mut result = Vec::new();
         for entry in fs::read_dir(&self.sha256_directory)? {
             let entry = entry?;
+            if result.len() >= maximum {
+                return Err(RtwError::InvalidStoreEntry {
+                    path: self.sha256_directory.display().to_string(),
+                    reason: "artifact directory exceeds inventory scan bound",
+                });
+            }
             let name = entry.file_name();
             let digest = name
                 .to_str()

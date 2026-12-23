@@ -41,6 +41,8 @@ pub(super) struct WasmExecutionTargetHost {
 struct WasmExecutionTargetProxy {
     id: ComponentId,
     handle: u64,
+    // Lifetime is tied to the proxy even if the provider traps or is busy during drop.
+    _archive: Option<Arc<Mutex<rintawa_artifacts::RtwArchive>>>,
     provider: WasmTargetProviderEndpoint,
 }
 
@@ -86,7 +88,7 @@ impl WasmTargetProviderEndpoint {
         target: &str,
         source: &RtwComponentSource<'_>,
         descriptor: &rintawa_sdk::manifest::ComponentDescriptor,
-    ) -> RtwComponentHostResult<u64> {
+    ) -> RtwComponentHostResult<WasmExecutionTargetProxy> {
         let owned_source = source.fork_owned()?;
         let mut runtime = self.runtime()?;
         let instance = Self::live_instance(&mut runtime)?;
@@ -105,6 +107,7 @@ impl WasmTargetProviderEndpoint {
             rintawa_sdk::manifest::ComponentKind::Runtime => String::from("runtime"),
             rintawa_sdk::manifest::ComponentKind::Ui => String::from("ui"),
         };
+        let id = descriptor.id.clone();
         let descriptor = WitTargetComponentDescriptor {
             id: descriptor.id.to_string(),
             kind,
@@ -129,11 +132,17 @@ impl WasmTargetProviderEndpoint {
             runtime.quarantine("target load");
         }
         let provider_result = result?;
-        cleanup?;
-        provider_result.map_err(|error| {
+        let source = cleanup?;
+        let handle = provider_result.map_err(|error| {
             RtwComponentHostError::Host(format!(
                 "WASM target-provider load callback failed: {error:?}"
             ))
+        })?;
+        Ok(WasmExecutionTargetProxy {
+            id,
+            handle,
+            _archive: source.into_lease(),
+            provider: self.clone(),
         })
     }
 }
@@ -367,14 +376,11 @@ impl RtwComponentHost for WasmExecutionTargetHost {
         source: &mut RtwComponentSource<'_>,
         descriptor: &rintawa_sdk::manifest::ComponentDescriptor,
     ) -> RtwComponentHostResult<Box<dyn Component>> {
-        let handle = self
-            .provider
-            .load_component(&self.target, source, descriptor)?;
-        Ok(Box::new(WasmExecutionTargetProxy {
-            id: descriptor.id.clone(),
-            handle,
-            provider: self.provider.clone(),
-        }))
+        Ok(Box::new(self.provider.load_component(
+            &self.target,
+            source,
+            descriptor,
+        )?))
     }
 }
 

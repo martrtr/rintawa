@@ -1,7 +1,7 @@
 //! Read-only authoritative snapshots for Host and owner-scoped command Systems.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -65,7 +65,7 @@ struct SystemPropertyAccess {
     owner: ExtensionInstanceId,
     // Immutable per-command view; a later Host registration cannot change the
     // authority of an already-running System evaluation.
-    active_owners: Arc<BTreeMap<SchemaKey, ExtensionInstanceId>>,
+    active_owners: Arc<BTreeMap<SchemaKey, (bool, BTreeSet<ExtensionInstanceId>)>>,
 }
 
 impl WorldSnapshot {
@@ -81,7 +81,7 @@ impl WorldSnapshot {
     pub(crate) fn for_system(
         storage: SqliteWorldSnapshot,
         owner: ExtensionInstanceId,
-        active_owners: Arc<BTreeMap<SchemaKey, ExtensionInstanceId>>,
+        active_owners: Arc<BTreeMap<SchemaKey, (bool, BTreeSet<ExtensionInstanceId>)>>,
     ) -> Self {
         let world_id = storage.world_id();
         Self {
@@ -95,9 +95,12 @@ impl WorldSnapshot {
     }
 
     pub(crate) fn permits_property(&self, key: &SchemaKey) -> bool {
-        self.access
-            .as_ref()
-            .is_none_or(|access| access.active_owners.get(key) == Some(&access.owner))
+        self.access.as_ref().is_none_or(|access| {
+            access
+                .active_owners
+                .get(key)
+                .is_some_and(|(_, owners)| owners.contains(&access.owner))
+        })
     }
 
     /// Returns the authoritative world identity.

@@ -524,17 +524,30 @@ pub(super) fn relations_pointing_at(
     Ok(relations)
 }
 
-pub(super) fn load_registry(connection: &Connection) -> StorageResult<PropertyRegistry> {
-    let mut statement = connection
-        .prepare("SELECT name, version, schema FROM property_registry ORDER BY name, version")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
+const REGISTRY_SQL: &str =
+    "SELECT name, version, schema FROM property_registry ORDER BY name, version";
 
+pub(super) type RegistryRow = (String, i64, String);
+
+fn registry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RegistryRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+pub(super) fn load_registry(connection: &Connection) -> StorageResult<PropertyRegistry> {
+    let mut statement = connection.prepare(REGISTRY_SQL)?;
+    compile_registry(statement.query_map([], registry_row)?)
+}
+
+pub(super) fn registry_rows(connection: &Connection) -> StorageResult<Vec<RegistryRow>> {
+    let mut statement = connection.prepare(REGISTRY_SQL)?;
+    Ok(statement
+        .query_map([], registry_row)?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(super) fn compile_registry(
+    rows: impl IntoIterator<Item = rusqlite::Result<RegistryRow>>,
+) -> StorageResult<PropertyRegistry> {
     let mut registry = PropertyRegistry::new();
     for row in rows {
         let (name, version, schema) = row?;

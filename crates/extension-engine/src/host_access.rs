@@ -63,11 +63,32 @@ pub struct ImportedArtifact {
     pub content: String,
 }
 
+/// One advisory local archive row; integrity is verified separately on admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredArtifact {
+    /// Opaque newest-first inventory cursor key, including invalid entries.
+    pub key: String,
+    /// Canonical exact digest, absent for malformed filenames.
+    pub digest: Option<String>,
+    /// Declared content type when its header is readable.
+    pub content: Option<String>,
+    /// Unverified display name from bounded content metadata.
+    pub name: Option<String>,
+    /// Unverified declared package version.
+    pub version: Option<String>,
+    /// Unverified declared extension identity; never authorizes mutation.
+    pub subject: Option<String>,
+    /// Bounded row-level diagnostic, without filesystem paths.
+    pub error: Option<String>,
+}
+
 /// One exact activation selected by the host composition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompositionActivation {
     /// Handler-defined stable activation subject.
     pub subject: String,
+    /// Explicit copy slot; `None` identifies the package default.
+    pub slot: Option<String>,
     /// Versioned RTW content type.
     pub content: String,
     /// Human-readable artifact name when exposed by its content handler.
@@ -80,10 +101,19 @@ pub struct CompositionActivation {
     pub instance_id: String,
     /// Runtime composition scope.
     pub scope_id: String,
-    /// Whether the activation is selected to start on next bootstrap.
+    /// Whether the profile selects this activation to run.
     pub enabled: bool,
     /// Whether a baseline activation is materialized into newly created worlds.
     pub world_default: bool,
+}
+
+/// Pending or failed Host baseline application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineChange {
+    /// Human-readable application state or affected-service explanation.
+    pub message: String,
+    /// Opaque confirmation for this exact proposed restart, if one is available.
+    pub restart_token: Option<String>,
 }
 
 /// Generic failure returned by host artifact/asset/composition/preference access.
@@ -122,8 +152,86 @@ pub enum HostAccessError {
 /// Result used by generic host-access capabilities.
 pub type HostAccessResult<T> = Result<T, HostAccessError>;
 
+/// Administrator-bound operations available independently of a supervisor.
+pub trait NativeActionAccess: Send + Sync {
+    /// Built-in actions the active supervisor supports, independent of user grants.
+    fn builtins(&self) -> &[&str] {
+        &[]
+    }
+    /// Bind a built-in action after exact-target approval by the selected Host shell.
+    fn approve_builtin(
+        &self,
+        _owner: &crate::LivePolicyTarget,
+        _name: &str,
+    ) -> HostAccessResult<()> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Current action names and opaque binding fingerprints, without executable paths.
+    fn bindings(
+        &self,
+        owner: &crate::LivePolicyTarget,
+    ) -> HostAccessResult<std::collections::BTreeMap<String, String>>;
+    /// Rebind the reviewed actions to a verified replacement of the same component.
+    fn transfer(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        previous: &str,
+        bindings: &std::collections::BTreeMap<String, String>,
+    ) -> HostAccessResult<()>;
+    /// Check the exact Host component and build.
+    fn available(&self, owner: &crate::LivePolicyTarget, name: &str) -> bool;
+    /// Start bounded work tied to the calling activation's permission.
+    fn begin(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        name: &str,
+        input: String,
+        cancel: std::sync::Arc<crate::RuntimeCancellation>,
+    ) -> HostAccessResult<u64>;
+    /// Read an outcome without driving the operation.
+    fn poll(
+        &self,
+        owner: &crate::LivePolicyTarget,
+        ticket: u64,
+    ) -> HostAccessResult<Option<String>>;
+}
+
+/// Current preference and executable choices in this Home.
+pub struct LauncherSettings {
+    /// ID selected for the next launch.
+    pub selected: String,
+    /// All selectable IDs and names, including built-in platform choices.
+    pub approved: std::collections::BTreeMap<String, String>,
+    /// Approvals whose installed build changed or was disabled.
+    pub stale: Vec<String>,
+}
+/// Optional supervisor interface. The engine authenticates each caller.
+pub trait LauncherAccess: Send + Sync {
+    /// Called with the Home and baseline reserved, before activating any components.
+    fn before_start(&self) -> std::io::Result<()>;
+    /// Consume a coalesced explicit launch request.
+    fn take_activation(&self) -> bool;
+    /// Offer an active loopback listener once, without going through logs.
+    fn ready(&self, port: u16, fragment: Option<String>) -> HostAccessResult<bool>;
+    /// Bounded selection and approved choices for the current Home.
+    fn settings(&self) -> HostAccessResult<LauncherSettings>;
+    /// Choose an approved entry for next launch and optionally restart.
+    fn select(&self, entry: &str, restart: bool) -> HostAccessResult<()>;
+    /// Request an orderly stop.
+    fn stop(&self) -> HostAccessResult<()>;
+}
+
 /// Host-owned mapping from opaque runtime scopes to authoritative World identity.
 pub trait RuntimeContextAccess: Send + Sync {
+    /// Optional administrator-bound operations.
+    fn native_actions(&self) -> Option<&dyn NativeActionAccess> {
+        None
+    }
+    /// Absent on standalone and embedded Hosts without a supervisor.
+    fn launcher(&self) -> Option<&dyn LauncherAccess> {
+        None
+    }
+
     /// Returns the World owning `scope_id`, or `None` for a non-World runtime scope.
     fn world_id_for_scope(
         &self,
@@ -136,6 +244,17 @@ pub trait RuntimeContextAccess: Send + Sync {
 /// Callers supply only their Host-attested exact instance identity and runtime scope;
 /// World identity and command principal are assigned by the Host implementation.
 pub trait WorldDataAccess: Send + Sync {
+    /// Enqueues an owner command from the separately permission-checked local
+    /// administrative ingress. Ordinary guest submission cannot set its origin.
+    fn submit_administrative(
+        &self,
+        _world_id: &str,
+        _target: &ComponentPrincipal,
+        _schema: SchemaKey,
+        _payload: serde_json::Value,
+    ) -> HostAccessResult<WorldCommandTicket> {
+        Err(HostAccessError::Rejected)
+    }
     /// Captures one owner-scoped snapshot for a bounded guest batch/graph operation.
     fn snapshot(
         &self,
@@ -173,14 +292,48 @@ pub trait WorldDataAccess: Send + Sync {
     fn submit(
         &self,
         scope: &RuntimeScopeId,
-        owner: &ComponentRef,
+        owner: &ComponentPrincipal,
         schema: SchemaKey,
         payload: serde_json::Value,
     ) -> HostAccessResult<WorldCommandTicket>;
 }
 
+/// Failure reading an exact local RTW member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtwFileError {
+    /// Malformed digest, path or bound.
+    InvalidRequest,
+    /// Archive or member is absent.
+    NotFound,
+    /// Archive or output exceeds a configured limit.
+    MessageTooLarge,
+    /// Container validation or content-address verification failed.
+    InvalidArtifact,
+    /// Host infrastructure is unavailable.
+    Unavailable,
+}
+
 /// Generic immutable RTW artifact-store operations.
 pub trait ArtifactStoreAccess: Send + Sync {
+    /// Deletes an exact unused archive. False means it is in use.
+    fn delete_artifact(&self, _digest: &str) -> HostAccessResult<bool> {
+        Err(HostAccessError::Unavailable)
+    }
+    /// Reads a complete regular member from a verified exact-digest archive.
+    /// Native implementations enforce archive limits; WASM admission additionally
+    /// checks live Host composition-read authority and output budgets.
+    fn read_rtw_file(
+        &self,
+        _digest: &str,
+        _path: &str,
+        _maximum_bytes: u32,
+    ) -> Result<Vec<u8>, RtwFileError> {
+        Err(RtwFileError::Unavailable)
+    }
+    /// Reads an exact-digest inventory page; unsupported hosts fail closed.
+    fn list_rtw(&self, _after: Option<&str>, _limit: u32) -> HostAccessResult<Vec<StoredArtifact>> {
+        Err(HostAccessError::Unavailable)
+    }
     /// Validates and imports exact RTW bytes without selecting them for activation.
     fn import_rtw(&self, bytes: &[u8]) -> HostAccessResult<ImportedArtifact>;
 }
@@ -196,6 +349,16 @@ pub trait AssetStoreAccess: Send + Sync {
     ) -> HostAccessResult<std::fs::File>;
     /// Imports exact bytes and returns their immutable digest/size/media reference.
     fn import_asset(&self, bytes: &[u8], media_type: &str) -> HostAccessResult<ImportedAsset>;
+
+    /// Creates a host-owned staged file on the asset filesystem.
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile>;
+
+    /// Imports a host-owned staged file without loading it into memory.
+    fn import_staged_asset(
+        &self,
+        file: tempfile::NamedTempFile,
+        media_type: &str,
+    ) -> HostAccessResult<ImportedAsset>;
 
     /// Reads one exact verified immutable asset under an explicit caller-owned byte bound.
     fn read_asset(
@@ -233,6 +396,20 @@ pub trait UserResourceAccess: Send + Sync {
         name: Option<&str>,
     ) -> HostAccessResult<UserResourceRef>;
 
+    /// Publishes a transferable resource owned until take by this exact producer.
+    /// Reference identity and payload allocation are prepared by the Engine
+    /// before admission locks; only bounded metadata work is allowed here.
+    /// Implementors supporting this method must also reclaim untaken resources
+    /// in `release_transient_resources`.
+    fn import_transient_resource(
+        &self,
+        _reference: &UserResourceRef,
+        _bytes: &Arc<Vec<u8>>,
+        _producer: &ComponentPrincipal,
+    ) -> HostAccessResult<UserResourceRef> {
+        Err(HostAccessError::Unavailable)
+    }
+
     /// Reads one exact resource after verifying all reference metadata and the caller bound.
     fn read_resource(
         &self,
@@ -263,6 +440,11 @@ pub trait UserResourceAccess: Send + Sync {
     /// Implementations must recover poisoned metadata locks, finish bounded cleanup,
     /// and never call guests, perform I/O, or reenter execution/policy locks.
     fn release_owned_resources(&self, principal: &ComponentPrincipal);
+
+    /// Infallibly disposes of this exact producer activation's untaken transients.
+    /// The same cleanup/lock requirements as `release_owned_resources` apply.
+    /// A completed take has transferred cleanup away from the producer.
+    fn release_transient_resources(&self, _producer: &ComponentPrincipal) {}
 }
 
 /// Generic persistent-world catalog and lifecycle request operations.
@@ -270,12 +452,16 @@ pub trait WorldSessionAccess: Send + Sync {
     /// Lists persistent worlds together with current/pending runtime lifecycle state.
     fn list_worlds(&self) -> HostAccessResult<Vec<WorldSessionSummary>>;
 
-    /// Bounded inert JSON catalog of installed immutable templates.
+    /// Inert JSON catalog of installed immutable templates.
     fn list_templates(&self) -> HostAccessResult<String> {
         Err(HostAccessError::Unavailable)
     }
     /// Exact inert template descriptor JSON for permission review.
     fn template_info(&self, _digest: &str) -> HostAccessResult<String> {
+        Err(HostAccessError::Unavailable)
+    }
+    /// Validated components, requested grants and Host requirements for an exact digest.
+    fn template_review(&self, _digest: &str) -> HostAccessResult<String> {
         Err(HostAccessError::Unavailable)
     }
     /// Atomically creates an independent World from an installed exact template.
@@ -288,6 +474,7 @@ pub trait WorldSessionAccess: Send + Sync {
         Err(HostAccessError::Unavailable)
     }
     /// Atomically creates a World with local approvals for exact template components.
+    /// The JSON request supplies a canonical nonnil worldId; never replace an occupied identity.
     fn create_from_template_with_permissions(
         &self,
         _request: &str,
@@ -364,10 +551,23 @@ pub trait PreferenceAccess: Send + Sync {
         key: &str,
     ) -> HostAccessResult<()>;
 
-    /// Exchanges the exact baseline publisher's raw preference value atomically.
+    /// Reads one explicitly published World preference from a single enabled
+    /// component of the same verified artifact with a persisted write grant.
+    fn read_world_publication(
+        &self,
+        _world: rintawa_sdk::world::WorldId,
+        _artifact: &rintawa_artifacts::ArtifactDigest,
+        _component: &str,
+        _key: &str,
+    ) -> HostAccessResult<Option<String>> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    /// Exchanges the exact baseline publisher's raw preference in the admitted scope.
     /// The persisted owner must still select `digest`. Returns `false` for a value mismatch.
     fn compare_exchange_published(
         &self,
+        _scope: &RuntimeScopeId,
         _owner: &ComponentRef,
         _digest: &rintawa_artifacts::ArtifactDigest,
         _key: &str,
@@ -439,8 +639,20 @@ pub trait RuntimePolicyAccess: Send + Sync {
     ) -> HostAccessResult<String> {
         Err(HostAccessError::Rejected)
     }
-    /// Persist and publish one strict, bounded JSON LivePolicyChange for that target.
-    fn apply_live_change(&self, _change: &str) -> HostAccessResult<()> {
+    /// Persist and publish one strict, bounded JSON decision for that target.
+    /// The optional `reuseAcrossScopes` boolean explicitly selects reusable
+    /// artifact/component runtime and loopback-origin consent instead of local policy.
+    /// Only an authenticated Host shell may confirm a native binding transfer.
+    fn apply_live_change(&self, _change: &str, _host_shell: bool) -> HostAccessResult<()> {
+        Err(HostAccessError::Rejected)
+    }
+
+    /// Admit a single-scope selection reviewed by the selected Host shell.
+    fn begin_selection(&self, _owner: &ComponentPrincipal, _change: &str) -> HostAccessResult<u64> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Check for a durable commit without re-entering an execution target.
+    fn poll_selection(&self, _owner: &ComponentPrincipal, _ticket: u64) -> HostAccessResult<bool> {
         Err(HostAccessError::Rejected)
     }
 
@@ -513,7 +725,17 @@ pub trait CompositionAccess: Send + Sync {
     /// Lists current baseline selections.
     fn list_activations(&self) -> HostAccessResult<Vec<CompositionActivation>>;
 
-    /// Selects one already-imported exact artifact for the next host bootstrap.
+    /// Describes application of the saved Host baseline. None means settled.
+    fn baseline_status(&self) -> HostAccessResult<Option<BaselineChange>> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    /// Confirms an exact pending stop and restart of dependent Host services.
+    fn confirm_baseline_restart(&self, _token: &str) -> HostAccessResult<()> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    /// Selects one already-imported exact artifact for the Host baseline.
     fn select_artifact(
         &self,
         digest: &str,
@@ -547,6 +769,7 @@ pub trait CompositionAccess: Send + Sync {
         &self,
         _scope_id: &str,
         _digest: &str,
+        _slot: Option<&str>,
         _enabled: Option<bool>,
     ) -> HostAccessResult<CompositionActivation> {
         Err(HostAccessError::Rejected)
@@ -557,6 +780,7 @@ pub trait CompositionAccess: Send + Sync {
         &self,
         _scope_id: &str,
         _subject: &str,
+        _slot: Option<&str>,
         _enabled: bool,
     ) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
@@ -585,7 +809,12 @@ pub trait CompositionAccess: Send + Sync {
     }
 
     /// Removes one exact selection from one explicit composition scope.
-    fn remove_activation_in_scope(&self, _scope_id: &str, _subject: &str) -> HostAccessResult<()> {
+    fn remove_activation_in_scope(
+        &self,
+        _scope_id: &str,
+        _subject: &str,
+        _slot: Option<&str>,
+    ) -> HostAccessResult<()> {
         Err(HostAccessError::Rejected)
     }
 }
@@ -607,6 +836,17 @@ impl AssetStoreAccess for UnavailableAssetStoreAccess {
         Err(HostAccessError::Unavailable)
     }
     fn import_asset(&self, _bytes: &[u8], _media_type: &str) -> HostAccessResult<ImportedAsset> {
+        Err(HostAccessError::Unavailable)
+    }
+
+    fn stage_asset(&self) -> HostAccessResult<tempfile::NamedTempFile> {
+        Err(HostAccessError::Unavailable)
+    }
+    fn import_staged_asset(
+        &self,
+        _: tempfile::NamedTempFile,
+        _: &str,
+    ) -> HostAccessResult<ImportedAsset> {
         Err(HostAccessError::Unavailable)
     }
 
@@ -817,7 +1057,7 @@ impl WorldDataAccess for UnavailableWorldDataAccess {
     fn submit(
         &self,
         _: &RuntimeScopeId,
-        _: &ComponentRef,
+        _: &ComponentPrincipal,
         _: SchemaKey,
         _: serde_json::Value,
     ) -> HostAccessResult<WorldCommandTicket> {
@@ -935,7 +1175,7 @@ pub trait SecretAccess: Send + Sync {
         self: Arc<Self>,
         owner: &crate::LivePolicyTarget,
         request: &str,
-        prompt: Option<crate::SecretPromptAuthority>,
+        prompt: Option<crate::SecretSlotAuthority>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
     ) -> HostAccessResult<u64>;
     /// Poll a retained operation; the caller's permission is checked by the WASM adapter.

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Run the project checks before each commit so failures are caught locally.
+# Enable this hook once with `git config core.hooksPath .githooks`.
 
 set -euo pipefail
 

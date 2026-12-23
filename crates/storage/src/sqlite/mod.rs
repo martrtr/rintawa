@@ -17,9 +17,10 @@ mod portable_tests;
 mod tests;
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
+    ops::Deref,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -41,19 +42,80 @@ thread_local! {
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Read-only inspection for a single catalog scan. Reuse only the validation
+/// of identical registry rows, never a World identity, manifest or connection.
+#[derive(Default)]
+pub struct WorldCatalogReader {
+    validated: Vec<query::RegistryRow>,
+}
+
+impl WorldCatalogReader {
+    /// Reads the current manifest and identity with the usual session checks.
+    ///
+    /// # Errors
+    /// Returns an error for invalid files, schema, registry or metadata.
+    pub fn read(&mut self, path: &Path) -> StorageResult<(WorldId, WorldManifest)> {
+        let path = validate_existing_file(path)?;
+        let (id, manifest, rows) = SqliteWorldStorage::inspect(&path, query::registry_rows)?;
+        if rows != self.validated {
+            query::compile_registry(rows.iter().cloned().map(Ok))?;
+            self.validated = rows;
+        }
+        Ok((id, manifest))
+    }
+}
+
+/// One exclusively borrowed read-only connection. A snapshot retains it
+/// until dropped; only an autocommit connection can re-enter the idle slot.
+/// Weak ownership ensures a surviving snapshot cannot retain the storage.
+#[derive(Debug)]
+struct ReadConnection {
+    connection: Option<Connection>,
+    idle: Weak<Mutex<Option<Connection>>>,
+}
+
+impl Deref for ReadConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.connection.as_ref().expect("live reader")
+    }
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        if !connection.is_autocommit() && connection.execute_batch("ROLLBACK").is_err() {
+            return;
+        }
+        let Some(idle) = self.idle.upgrade() else {
+            return;
+        };
+        if let Ok(mut slot) = idle.lock()
+            && slot.is_none()
+        {
+            *slot = Some(connection);
+        }
+    }
+}
+
 /// SQLite storage for exactly one authoritative world.
 ///
 /// One database file embeds one WorldId. Writes use SQLite `IMMEDIATE`
 /// transactions and the runtime exposes one logical writer queue per active
-/// world, so no persisted revision counter is needed. Readers open their own WAL
-/// connections and pin a snapshot.
+/// world, so no persisted revision counter is needed. Readers borrow independent
+/// read-only WAL connections and pin fresh snapshots; one idle reader is reused.
 #[derive(Debug)]
 pub struct SqliteWorldStorage {
     path: PathBuf,
     world_id: WorldId,
+    // Close the idle read connection before the writer, so SQLite can
+    // checkpoint the WAL when the last read/write connection closes.
+    idle_reader: Arc<Mutex<Option<Connection>>>,
     writer: Mutex<Connection>,
     // Declared last: close SQLite/WAL before releasing OS ownership.
-    _ownership: File,
+    _ownership: WriterLock,
 }
 
 impl SqliteWorldStorage {
@@ -118,7 +180,7 @@ impl SqliteWorldStorage {
                 hook();
             }
         });
-        lock_writer(&ownership, &path)?;
+        let ownership = lock_writer(ownership, &path)?;
         // Reject unknown worlds before allowing the writer connection to configure WAL.
         let world_id = Self::inspect_read_only(&path)?.id();
 
@@ -129,6 +191,7 @@ impl SqliteWorldStorage {
             path,
             world_id,
             writer: Mutex::new(connection),
+            idle_reader: Arc::new(Mutex::new(None)),
             _ownership: ownership,
         })
     }
@@ -147,15 +210,23 @@ impl SqliteWorldStorage {
     }
 
     fn inspect_read_only(path: &Path) -> StorageResult<WorldSessionState> {
+        let (id, manifest, registry) = Self::inspect(path, query::load_registry)?;
+        Ok(WorldSessionState::restore(id, manifest, registry))
+    }
+
+    fn inspect<T>(
+        path: &Path,
+        read: impl FnOnce(&Connection) -> StorageResult<T>,
+    ) -> StorageResult<(WorldId, WorldManifest, T)> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         connection.execute_batch("BEGIN DEFERRED TRANSACTION")?;
         schema::validate_existing(&connection)?;
         let world_id = query::load_world_id(&connection)?;
         let manifest = WorldManifest::new(query::load_manifest(&connection)?);
-        let properties = query::load_registry(&connection)?;
+        let result = read(&connection)?;
         connection.execute_batch("COMMIT")?;
-        Ok(WorldSessionState::restore(world_id, manifest, properties))
+        Ok((world_id, manifest, result))
     }
 
     fn initialize_new(
@@ -164,7 +235,7 @@ impl SqliteWorldStorage {
         manifest: &WorldManifest,
         ownership: File,
     ) -> StorageResult<Self> {
-        lock_writer(&ownership, path)?;
+        let ownership = lock_writer(ownership, path)?;
         let path = path.canonicalize()?;
         let mut connection = Connection::open(&path)?;
         configure_connection(&connection)?;
@@ -174,6 +245,7 @@ impl SqliteWorldStorage {
             path,
             world_id,
             writer: Mutex::new(connection),
+            idle_reader: Arc::new(Mutex::new(None)),
             _ownership: ownership,
         })
     }
@@ -311,9 +383,11 @@ impl SqliteWorldStorage {
         let Self {
             path,
             writer,
+            idle_reader,
             _ownership,
             ..
         } = self;
+        drop(idle_reader);
         let connection = writer
             .into_inner()
             .map_err(|_| StorageError::ConnectionUnavailable)?;
@@ -454,19 +528,61 @@ impl SqliteWorldStorage {
             .map_err(|_| StorageError::ConnectionUnavailable)
     }
 
-    fn reader(&self) -> StorageResult<Connection> {
-        let connection = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        Ok(connection)
+    fn reader(&self) -> StorageResult<ReadConnection> {
+        // A poisoned cache is only a lost optimization, never a failed read.
+        let connection = match self
+            .idle_reader
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            Some(connection) => connection,
+            None => {
+                let connection =
+                    Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                connection
+            }
+        };
+        Ok(ReadConnection {
+            connection: Some(connection),
+            idle: Arc::downgrade(&self.idle_reader),
+        })
     }
 }
 
-fn lock_writer(file: &File, path: &Path) -> StorageResult<()> {
+#[cfg(not(windows))]
+type WriterLock = File;
+#[cfg(windows)]
+type WriterLock = file_guard::FileGuard<Box<File>>;
+
+fn lock_writer(file: File, path: &Path) -> StorageResult<WriterLock> {
+    #[cfg(not(windows))]
     match file.try_lock() {
-        Ok(()) => verify_owned_path(file, path),
-        Err(TryLockError::WouldBlock) => Err(StorageError::WriterBusy(path.to_path_buf())),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(StorageError::WriterBusy(path.to_path_buf()));
+        }
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     }
+
+    // Windows enforces byte locks even on our own SQLite connections. Reserve a
+    // byte beyond SQLite's largest possible file (2^32 - 2 pages of 64 KiB).
+    #[cfg(windows)]
+    let file = {
+        let offset = usize::try_from(1_u64 << 48)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+        match file_guard::try_lock(Box::new(file), file_guard::Lock::Exclusive, offset, 1) {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(StorageError::WriterBusy(path.to_path_buf()));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+
+    verify_owned_path(&file, path)?;
+    Ok(file)
 }
 
 // A descriptor opened before delete/recreate can lock the unlinked old inode.

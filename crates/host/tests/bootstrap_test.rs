@@ -1,18 +1,41 @@
 //! Integration tests for host bootstrap, activation persistence, and runtime policy.
 
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
 
 use rintawa_artifacts::{ImportDisposition, RtwLimits, pack_directory};
 use rintawa_extension_engine::UnresolvedContractReason;
 use rintawa_host::{
     DEFAULT_WORLD_PROFILE_FILE, DEFAULT_WORLD_SCOPE, HOST_SCOPE, HostError, HostHome, HostRuntime,
-    world_runtime_scope_id,
+    WorldActivationEdit, WorldActivationExpectation, world_runtime_scope_id,
 };
 use rintawa_sdk::{
     contracts::{ComponentRef, host_shell_contract_key},
     runtime_permissions::RuntimePermission,
-    types::RuntimeScopeId,
+    types::{ExtensionInstanceId, RuntimeScopeId},
 };
+
+fn wait_for_live_baseline(
+    runtime: &mut HostRuntime,
+    instance: &ExtensionInstanceId,
+    expected: Option<&rintawa_artifacts::ArtifactDigest>,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        runtime.poll_runtime()?;
+        if runtime.active_baseline_artifact(instance) == expected {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "baseline instance {instance} did not reach {expected:?}; status: {:?}",
+            runtime.baseline_status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 const TEST_TARGET_PROVIDER_COMPONENT: &[u8] =
     include_bytes!("../../extension-engine/tests/fixtures/target-provider/component.wasm");
@@ -44,6 +67,94 @@ entry = "provider.wasm"
     let artifact = root.join("target-provider.rtw");
     pack_directory(&source, &artifact, RtwLimits::default())?;
     Ok(artifact)
+}
+
+#[test]
+fn stopped_world_group_publishes_all_copies_only_after_full_preflight() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_task_runtime(root.path(), true)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let digest = home
+        .import_rtw_bytes(&fs::read(&artifact)?)?
+        .digest()
+        .clone();
+    let world = home.create_world()?.id;
+    let directory = root.path().join("home/worlds").join(world.to_string());
+    let profile_path = directory.join("composition.toml");
+    let database_path = directory.join("world.sqlite");
+    let before_profile = fs::read(&profile_path)?;
+    let before_database = fs::read(&database_path)?;
+    let mut runtime = HostRuntime::start(&home)?;
+    let add = |slot: &str| WorldActivationEdit {
+        subject: "bootstrap.task-runtime".into(),
+        slot: Some(slot.into()),
+        expected: None,
+        selection: Some((digest.clone(), false)),
+    };
+    let invalid = WorldActivationEdit {
+        selection: Some((rintawa_artifacts::ArtifactDigest::sha256(b"missing"), false)),
+        ..add("second")
+    };
+    assert!(
+        runtime
+            .configure_world_activation_group(&home, world, &[add("first"), invalid])
+            .is_err()
+    );
+    assert_eq!(fs::read(&profile_path)?, before_profile);
+    assert_eq!(fs::read(&database_path)?, before_database);
+    assert!(home.list_world_activations(world)?.is_empty());
+    runtime.configure_world_activation_group(&home, world, &[add("first"), add("second")])?;
+    let selected = home.list_world_activations(world)?;
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0].instance_id, selected[1].instance_id);
+    assert_eq!(selected[0].slot.as_deref(), Some("first"));
+    assert_eq!(selected[1].slot.as_deref(), Some("second"));
+    let stale = WorldActivationEdit {
+        expected: Some(WorldActivationExpectation {
+            instance_id: rintawa_sdk::types::ExtensionInstanceId::new("stale"),
+            artifact: digest.clone(),
+            enabled: false,
+        }),
+        selection: Some((digest.clone(), true)),
+        ..add("first")
+    };
+    assert!(
+        runtime
+            .configure_world_activation_group(&home, world, &[stale])
+            .is_err()
+    );
+    assert_eq!(fs::read(&database_path)?, before_database);
+    assert_eq!(home.list_world_activations(world)?, selected);
+    runtime.configure_world_activation_group(
+        &home,
+        world,
+        &[WorldActivationEdit {
+            subject: selected[0].subject.clone(),
+            slot: selected[0].slot.clone(),
+            expected: Some(WorldActivationExpectation {
+                instance_id: selected[0].instance_id.clone(),
+                artifact: selected[0].digest.clone(),
+                enabled: false,
+            }),
+            selection: Some((selected[0].digest.clone(), true)),
+        }],
+    )?;
+    let updated = home.list_world_activations(world)?;
+    assert!(updated[0].enabled);
+    assert!(!updated[1].enabled);
+    assert_eq!(updated[0].instance_id, selected[0].instance_id);
+    let default = home.select_world_stored_rtw(world, &digest, Some(false))?;
+    assert_eq!(default.slot, None);
+    home.set_world_enabled(world, &default.subject, true)?;
+    let with_default = home.list_world_activations(world)?;
+    assert_eq!(with_default.len(), 3);
+    assert!(with_default[0].enabled);
+    assert!(!with_default[1].enabled);
+    assert!(with_default[2].enabled);
+    home.remove_world_activation(world, &default.subject)?;
+    assert_eq!(home.list_world_activations(world)?, updated);
+    runtime.shutdown()?;
+    Ok(())
 }
 
 fn build_task_runtime(
@@ -180,6 +291,266 @@ fn test_should_persist_local_install_enable_disable_and_restart() -> anyhow::Res
     assert!(restarted.list_activations()?[0].enabled);
     let mut runtime = HostRuntime::start(&restarted)?;
     assert_eq!(runtime.host_shell_provider(), None);
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn baseline_changes_take_effect_in_running_host() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let initial = build_target_provider(root.path())?;
+    let source = root.path().join("target-provider-source");
+    let manifest_path = source.join("manifest.toml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    fs::write(&manifest_path, manifest.replace("0.1.0", "0.2.0"))?;
+    let updated = root.path().join("target-provider-updated.rtw");
+    pack_directory(&source, &updated, RtwLimits::default())?;
+
+    let home = HostHome::open(root.path().join("home"))?;
+    let mut runtime = HostRuntime::start(&home)?;
+    let first = home.install_local_rtw(&initial, Some(true))?.activation;
+    let owner = ComponentRef::new(first.instance_id.clone(), "runtime");
+    wait_for_live_baseline(&mut runtime, &first.instance_id, Some(&first.digest))?;
+    assert!(runtime.active_component_principal(&owner).is_ok());
+
+    let second = home.install_local_rtw(&updated, None)?.activation;
+    assert_eq!(first.instance_id, second.instance_id);
+    assert_ne!(first.digest, second.digest);
+    wait_for_live_baseline(&mut runtime, &second.instance_id, Some(&second.digest))?;
+    assert!(runtime.active_component_principal(&owner).is_ok());
+
+    home.set_enabled(&second.subject, false)?;
+    wait_for_live_baseline(&mut runtime, &second.instance_id, None)?;
+    assert!(runtime.active_component_principal(&owner).is_err());
+
+    home.set_enabled(&second.subject, true)?;
+    wait_for_live_baseline(&mut runtime, &second.instance_id, Some(&second.digest))?;
+    assert!(runtime.active_component_principal(&owner).is_ok());
+
+    home.remove_activation(&second.subject)?;
+    wait_for_live_baseline(&mut runtime, &second.instance_id, None)?;
+    assert!(runtime.active_component_principal(&owner).is_err());
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn delete_artifact_respects_disabled_and_live_references() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_target_provider(root.path())?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let activation = home.install_local_rtw(&artifact, Some(false))?.activation;
+    let digest = &activation.digest;
+    assert!(matches!(
+        home.delete_artifact(digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    home.set_enabled(&activation.subject, true)?;
+    let mut runtime = HostRuntime::start(&home)?;
+    home.remove_activation(&activation.subject)?;
+    // CLI can observe the saved removal before the live runtime releases its lease.
+    assert!(matches!(
+        home.delete_artifact(digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    wait_for_live_baseline(&mut runtime, &activation.instance_id, None)?;
+    home.delete_artifact(digest)?;
+    assert!(home.artifact_store().open_artifact(digest).is_err());
+    assert!(home.list_activations()?.is_empty());
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn delete_artifact_respects_stopped_world_and_default_recipe() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_extension(root.path(), "0.1.0", "Fixture")?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let activation = home.install_local_rtw(&artifact, Some(false))?.activation;
+    home.set_world_default(&activation.subject, true)?;
+    let world = home.create_world()?.id;
+    home.set_world_default(&activation.subject, false)?;
+    home.remove_activation(&activation.subject)?;
+    assert!(matches!(
+        home.delete_artifact(&activation.digest),
+        Err(HostError::ArtifactInUse(_))
+    ));
+    home.delete_world(world)?;
+    home.delete_artifact(&activation.digest)?;
+    Ok(())
+}
+
+#[test]
+fn live_execution_target_dependent_blocks_provider_removal() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let provider = build_target_provider(root.path())?;
+    let dependent = build_target_dependent(root.path())?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let provider = home.install_local_rtw(&provider, Some(true))?.activation;
+    let dependent = home.install_local_rtw(&dependent, Some(true))?.activation;
+    let mut runtime = HostRuntime::start(&home)?;
+    wait_for_live_baseline(&mut runtime, &provider.instance_id, Some(&provider.digest))?;
+    wait_for_live_baseline(
+        &mut runtime,
+        &dependent.instance_id,
+        Some(&dependent.digest),
+    )?;
+
+    home.set_enabled(&provider.subject, false)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.baseline_status().is_none() && Instant::now() < deadline {
+        runtime.poll_runtime()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        runtime.baseline_status().is_some(),
+        "provider stop was not refused"
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&provider.instance_id),
+        Some(&provider.digest)
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&dependent.instance_id),
+        Some(&dependent.digest)
+    );
+
+    home.set_enabled(&provider.subject, true)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.baseline_status().is_some() && Instant::now() < deadline {
+        runtime.poll_runtime()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    anyhow::ensure!(
+        runtime.baseline_status().is_none(),
+        "repair did not clear the blocked change"
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&provider.instance_id),
+        Some(&provider.digest)
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&dependent.instance_id),
+        Some(&dependent.digest)
+    );
+
+    home.set_enabled(&provider.subject, false)?;
+    home.set_enabled(&dependent.subject, false)?;
+    wait_for_live_baseline(&mut runtime, &dependent.instance_id, None)?;
+    wait_for_live_baseline(&mut runtime, &provider.instance_id, None)?;
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn confirmed_provider_upgrade_restarts_dependent_and_rejects_stale_token() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let original = build_target_provider(root.path())?;
+    let dependent = build_target_dependent(root.path())?;
+    let unrelated = build_task_runtime(root.path(), true)?;
+    let source = root.path().join("target-provider-source");
+    let manifest_path = source.join("manifest.toml");
+    let original_manifest = fs::read_to_string(&manifest_path)?;
+    let upgraded = root.path().join("target-provider-0.2.0.rtw");
+    fs::write(&manifest_path, original_manifest.replace("0.1.0", "0.2.0"))?;
+    pack_directory(&source, &upgraded, RtwLimits::default())?;
+    let latest = root.path().join("target-provider-0.3.0.rtw");
+    fs::write(&manifest_path, original_manifest.replace("0.1.0", "0.3.0"))?;
+    pack_directory(&source, &latest, RtwLimits::default())?;
+
+    let home = HostHome::open(root.path().join("home"))?;
+    let provider = home.install_local_rtw(&original, Some(true))?.activation;
+    let dependent = home.install_local_rtw(&dependent, Some(true))?.activation;
+    let unrelated = home.install_local_rtw(&unrelated, Some(true))?.activation;
+    let unrelated_component = ComponentRef::new(unrelated.instance_id.clone(), "runtime");
+    home.grant_runtime_permission(
+        RuntimeScopeId::new(HOST_SCOPE),
+        unrelated_component.clone(),
+        RuntimePermission::BackgroundTask,
+    )?;
+    let mut runtime = HostRuntime::start(&home)?;
+    let original_principal = runtime.active_component_principal(&unrelated_component)?;
+    let world = home.create_world()?.id;
+    runtime.activate_world(&home, world)?;
+    assert_eq!(
+        runtime.active_baseline_artifact(&provider.instance_id),
+        Some(&provider.digest)
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&dependent.instance_id),
+        Some(&dependent.digest)
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&unrelated.instance_id),
+        Some(&unrelated.digest)
+    );
+
+    let second = home.install_local_rtw(&upgraded, None)?.activation;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let stale_token = loop {
+        runtime.poll_runtime()?;
+        if let Some(token) = runtime
+            .baseline_status()
+            .and_then(|change| change.restart_token)
+        {
+            break token;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "provider upgrade did not request confirmation"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        runtime.active_baseline_artifact(&provider.instance_id),
+        Some(&provider.digest)
+    );
+
+    let third = home.install_local_rtw(&latest, None)?.activation;
+    assert_eq!(third.instance_id, provider.instance_id);
+    assert_ne!(second.digest, third.digest);
+    assert!(runtime.confirm_baseline_restart(&stale_token).is_err());
+    assert_eq!(
+        runtime.active_baseline_artifact(&provider.instance_id),
+        Some(&provider.digest)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let current_token = loop {
+        runtime.poll_runtime()?;
+        if let Some(token) = runtime
+            .baseline_status()
+            .and_then(|change| change.restart_token)
+            && token != stale_token
+        {
+            break token;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "updated provider plan was not published"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    runtime.confirm_baseline_restart(&current_token)?;
+    wait_for_live_baseline(&mut runtime, &provider.instance_id, Some(&third.digest))?;
+    assert_eq!(
+        runtime.active_baseline_artifact(&dependent.instance_id),
+        Some(&dependent.digest)
+    );
+    assert!(
+        runtime
+            .active_component_principal(&ComponentRef::new(dependent.instance_id.clone(), "hosted"))
+            .is_ok()
+    );
+    assert_eq!(
+        runtime.active_baseline_artifact(&unrelated.instance_id),
+        Some(&unrelated.digest)
+    );
+    assert_eq!(
+        runtime.active_component_principal(&unrelated_component)?,
+        original_principal
+    );
+    assert!(runtime.is_world_active(world));
     runtime.shutdown()?;
     Ok(())
 }
@@ -807,7 +1178,13 @@ fn test_should_persist_runtime_permission_and_apply_it_during_bootstrap() -> any
         .poll_runtime()?
         .expect("persisted background-task grant should schedule a cooperative wake-up");
     std::thread::sleep(delay + Duration::from_millis(2));
-    assert_eq!(runtime.poll_runtime()?, None);
+    // The Host may still request its baseline reconciliation wake-up after the
+    // fixture's one-shot task has completed.
+    assert!(
+        runtime
+            .poll_runtime()?
+            .is_none_or(|delay| delay <= Duration::from_millis(500))
+    );
     runtime.shutdown()?;
 
     reopened.revoke_runtime_permission(

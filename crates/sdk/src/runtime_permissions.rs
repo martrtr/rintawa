@@ -13,13 +13,19 @@ use serde::{Deserialize, Serialize};
 pub enum RuntimePermission {
     /// Allows requesting a trusted secret picker; grants no secret administration.
     SecretPrompt,
+    /// Read or generate private random secrets scoped to this component.
+    ComponentSecret,
+    /// Allows write-only management of a sibling slot’s own credential collection.
+    CredentialManage,
     /// Allows baseline administration of shared secret metadata, input and bindings.
     SecretManage,
     /// Allows owner-scoped cooperative background task scheduling.
     BackgroundTask,
-    /// Allows a World backend to read its exact baseline counterpart's published configuration.
+    /// Reads published baseline settings or, with world-session-read, matching World publications.
     PublishedPreferenceRead,
-    /// Allows a World backend to exchange its exact baseline counterpart's published configuration.
+    /// Reads a shared credential slot of the exact verified baseline publisher.
+    SharedCredentialRead,
+    /// Updates matching baseline settings or publishes the current World’s own value.
     PublishedPreferenceWrite,
     /// Allows binding a TCP listener only on the local loopback interface.
     LoopbackListen,
@@ -29,6 +35,10 @@ pub enum RuntimePermission {
     HttpFetch,
     /// Allows bounded asynchronous outbound HTTPS requests with explicit host grants.
     HttpRequest,
+    /// Open outbound WebSockets. Local endpoints also require loopback-connect.
+    WebsocketConnect,
+    /// Allow cleartext public WebSockets in addition to websocket-connect.
+    WebsocketInsecure,
     /// Allows importing validated RTW bytes into the local immutable artifact store.
     ArtifactImport,
     /// Allows importing bounded immutable raw assets into the local asset store.
@@ -51,19 +61,26 @@ pub enum RuntimePermission {
     RuntimePolicyRead,
     /// Allows granting/revoking requested runtime permissions for exact baseline components.
     RuntimePolicyWrite,
+    /// Invoke only separately authorized actions bound to this exact Host component.
+    NativeAction,
 }
 
 impl fmt::Display for RuntimePermission {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SecretManage => formatter.write_str("secret-manage"),
+            Self::ComponentSecret => formatter.write_str("component-secret"),
             Self::SecretPrompt => formatter.write_str("secret-prompt"),
+            Self::CredentialManage => formatter.write_str("credential-manage"),
             Self::PublishedPreferenceRead => formatter.write_str("published-preference-read"),
+            Self::SharedCredentialRead => formatter.write_str("shared-credential-read"),
             Self::PublishedPreferenceWrite => formatter.write_str("published-preference-write"),
             Self::BackgroundTask => formatter.write_str("background-task"),
             Self::LoopbackListen => formatter.write_str("loopback-listen"),
             Self::LoopbackConnect => formatter.write_str("loopback-connect"),
             Self::HttpFetch => formatter.write_str("http-fetch"),
+            Self::WebsocketConnect => formatter.write_str("websocket-connect"),
+            Self::WebsocketInsecure => formatter.write_str("websocket-insecure"),
             Self::HttpRequest => formatter.write_str("http-request"),
             Self::ArtifactImport => formatter.write_str("artifact-import"),
             Self::AssetImport => formatter.write_str("asset-import"),
@@ -75,6 +92,7 @@ impl fmt::Display for RuntimePermission {
             Self::CompositionRead => formatter.write_str("composition-read"),
             Self::CompositionWrite => formatter.write_str("composition-write"),
             Self::RuntimePolicyRead => formatter.write_str("runtime-policy-read"),
+            Self::NativeAction => formatter.write_str("native-action"),
             Self::RuntimePolicyWrite => formatter.write_str("runtime-policy-write"),
         }
     }
@@ -98,13 +116,18 @@ impl FromStr for RuntimePermission {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "secret-manage" => Ok(Self::SecretManage),
+            "component-secret" => Ok(Self::ComponentSecret),
             "secret-prompt" => Ok(Self::SecretPrompt),
+            "credential-manage" => Ok(Self::CredentialManage),
             "published-preference-read" => Ok(Self::PublishedPreferenceRead),
+            "shared-credential-read" => Ok(Self::SharedCredentialRead),
             "published-preference-write" => Ok(Self::PublishedPreferenceWrite),
             "background-task" => Ok(Self::BackgroundTask),
             "loopback-listen" => Ok(Self::LoopbackListen),
             "loopback-connect" => Ok(Self::LoopbackConnect),
             "http-fetch" => Ok(Self::HttpFetch),
+            "websocket-connect" => Ok(Self::WebsocketConnect),
+            "websocket-insecure" => Ok(Self::WebsocketInsecure),
             "http-request" => Ok(Self::HttpRequest),
             "artifact-import" => Ok(Self::ArtifactImport),
             "asset-import" => Ok(Self::AssetImport),
@@ -116,6 +139,7 @@ impl FromStr for RuntimePermission {
             "composition-read" => Ok(Self::CompositionRead),
             "composition-write" => Ok(Self::CompositionWrite),
             "runtime-policy-read" => Ok(Self::RuntimePolicyRead),
+            "native-action" => Ok(Self::NativeAction),
             "runtime-policy-write" => Ok(Self::RuntimePolicyWrite),
             _ => Err(RuntimePermissionParseError(value.to_string())),
         }

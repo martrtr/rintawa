@@ -5,13 +5,9 @@ use std::collections::{HashMap, HashSet};
 use rintawa_artifacts::{ArtifactDigest, ArtifactPath, AssetRef};
 use rintawa_extension_engine::validate_transport_point;
 use rintawa_sdk::{runtime_permissions::RuntimePermission, world::SchemaKey};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
-};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,10 +33,17 @@ pub(super) struct Descriptor {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Slot {
     pub slot: String,
+    /// Whether this component materializes the package's default activation.
+    #[serde(default = "default_slot")]
+    pub default_slot: bool,
     pub artifact: ArtifactDigest,
     pub enabled: bool,
     pub package_id: Option<String>,
     pub version: Option<String>,
+}
+
+const fn default_slot() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -113,7 +116,7 @@ pub(super) struct Portability {
     pub properties: Vec<PortableProperty>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct PortableProperty {
     pub key: String,
@@ -121,6 +124,9 @@ pub(super) struct PortableProperty {
     pub schema: Value,
     pub asset_refs: AssetEncoding,
     pub portable: bool,
+    /// Explicit JSON-pointer paths; `*` selects array elements only.
+    #[serde(default)]
+    pub instance_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,98 +136,43 @@ pub(super) enum AssetEncoding {
     BrowserV1,
 }
 
-/// Reject duplicate object keys even inside arbitrary JSON Schema documents.
-struct StrictValue(Value);
-
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StrictVisitor;
-        impl<'de> Visitor<'de> for StrictVisitor {
-            type Value = StrictValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("JSON value with unique object keys")
+impl Portability {
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > super::PORTABILITY_LIMIT {
+            return Err("portability metadata exceeds 1 MiB".into());
+        }
+        let parsed: Value = rintawa_sdk::json::decode_unique(bytes).map_err(|e| e.to_string())?;
+        fn depth(value: &Value, level: usize) -> Result<(), String> {
+            if level > MAX_DEPTH {
+                return Err("template JSON exceeds nesting depth 32".into());
             }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::Bool(value)))
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::from(value)))
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::from(value)))
-            }
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                serde_json::Number::from_f64(value)
-                    .map(Value::Number)
-                    .map(StrictValue)
-                    .ok_or_else(|| E::custom("invalid JSON number"))
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::String(value.to_owned())))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::String(value)))
-            }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(StrictValue(Value::Null))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = sequence.next_element::<StrictValue>()? {
-                    items.push(item.0);
-                }
-                Ok(StrictValue(Value::Array(items)))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut result = serde_json::Map::new();
-                while let Some((key, value)) = map.next_entry::<String, StrictValue>()? {
-                    if result.contains_key(&key) {
-                        return Err(de::Error::custom(format!("duplicate JSON field `{key}`")));
+            match value {
+                Value::Array(values) => {
+                    for value in values {
+                        depth(value, level + 1)?;
                     }
-                    result.insert(key, value.0);
                 }
-                Ok(StrictValue(Value::Object(result)))
-            }
-        }
-        deserializer.deserialize_any(StrictVisitor)
-    }
-}
-
-pub(super) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    if bytes.len() > MAX_JSON_BYTES {
-        return Err("template JSON exceeds 1 MiB".into());
-    }
-    let parsed: StrictValue = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    fn depth(value: &Value, level: usize) -> Result<(), String> {
-        if level > MAX_DEPTH {
-            return Err("template JSON exceeds nesting depth 32".into());
-        }
-        match value {
-            Value::Array(values) => {
-                for value in values {
-                    depth(value, level + 1)?;
+                Value::Object(values) => {
+                    for value in values.values() {
+                        depth(value, level + 1)?;
+                    }
                 }
+                _ => {}
             }
-            Value::Object(values) => {
-                for value in values.values() {
-                    depth(value, level + 1)?;
-                }
-            }
-            _ => {}
+            Ok(())
         }
-        Ok(())
+        depth(&parsed, 0)?;
+        serde_json::from_value(parsed).map_err(|e| e.to_string())
     }
-    depth(&parsed.0, 0)?;
-    serde_json::from_value(parsed.0).map_err(|e| e.to_string())
 }
 
 impl Descriptor {
+    // All nested records are typed and deny unknown and duplicate fields.
+    // Avoid materializing a second, untyped JSON tree for the entire asset index.
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         if self.format != 1 {
             return Err("unsupported template descriptor format".into());
@@ -352,6 +303,15 @@ impl Portability {
         }
         let mut keys = HashSet::new();
         for property in &self.properties {
+            let mut paths = HashSet::new();
+            if property.instance_refs.len() > 32
+                || property
+                    .instance_refs
+                    .iter()
+                    .any(|path| !super::instance_refs::valid_path(path) || !paths.insert(path))
+            {
+                return Err("invalid or duplicate portable instance-reference path".into());
+            }
             let key: SchemaKey = property
                 .key
                 .parse::<SchemaKey>()
@@ -365,11 +325,7 @@ impl Portability {
 }
 
 fn valid_slot(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    crate::profile::valid_activation_slot(value)
 }
 
 #[cfg(test)]

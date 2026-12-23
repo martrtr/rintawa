@@ -19,6 +19,9 @@ thiserror.workspace = true
 rintawa-sdk = { path = "../sdk" }
 rintawa-world = { path = "../world" }
 
+[target.'cfg(windows)'.dependencies]
+file-guard = "0.2.0"
+
 [dev-dependencies]
 anyhow.workspace = true
 tempfile.workspace = true

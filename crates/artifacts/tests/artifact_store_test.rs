@@ -222,3 +222,85 @@ fn test_should_reject_non_directory_reserved_store_path() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn test_should_bound_inventory_scan_without_hiding_or_deleting_artifacts() -> Result<()> {
+    let root = TempDir::new()?;
+    let store = ArtifactStore::open(root.path().join("store"), RtwLimits::default())?;
+    assert!(store.digests_bounded(0)?.is_empty());
+    for name in ["inventory-a", "inventory-b"] {
+        store.import(build_artifact(&root, name)?)?;
+    }
+    assert!(store.digests_bounded(1).is_err());
+    let digests = store.digests_bounded(2)?;
+    assert_eq!(digests.len(), 2);
+    assert!(digests[0] < digests[1]);
+    for digest in digests {
+        store.open_artifact(&digest)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_should_keep_invalid_inventory_rows_without_trusting_advisory_metadata() -> Result<()> {
+    let root = TempDir::new()?;
+    let store = ArtifactStore::open(root.path().join("store"), RtwLimits::default())?;
+    let first = store.import(build_artifact(&root, "first")?)?;
+    let second = build_artifact(&root, "second")?;
+    // Structurally valid substituted bytes can be catalog hints, never authority.
+    fs::write(
+        stored_path(&store, &first.digest().hex()),
+        fs::read(second)?,
+    )?;
+    store.open_inventory_artifact(first.digest())?;
+    assert!(matches!(
+        store.open_artifact(first.digest()),
+        Err(RtwError::StoreCorruption(_))
+    ));
+    fs::write(store.root().join("sha256").join("broken-name"), b"bad")?;
+    let entries = store.inventory_entries_bounded(2)?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.iter().filter(|e| e.error.is_some()).count(), 1);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.digest.as_ref() == Some(first.digest()))
+    );
+    assert!(store.digests_bounded(2).is_err()); // Existing strict readers stay strict.
+    Ok(())
+}
+
+#[test]
+fn inventory_orders_distinct_builds_by_local_publication_time() -> Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let root = TempDir::new()?;
+    let store = ArtifactStore::open(root.path().join("store"), RtwLimits::default())?;
+    let mut builds = Vec::new();
+    for n in 0..3 {
+        let source = build_artifact(&root, &format!("build-{n}"))?;
+        let artifact = store.import(&source)?;
+        builds.push((source, artifact.digest().clone()));
+    }
+    // Fixed timestamps make order independent of filesystem clock granularity
+    // or digest ordering. Two tied rows must still have unique ordered keys.
+    for (index, (_, digest)) in builds.iter().enumerate() {
+        let time = UNIX_EPOCH + Duration::from_secs(1 + (index != 0) as u64);
+        fs::File::options()
+            .write(true)
+            .open(stored_path(&store, &digest.hex()))?
+            .set_times(fs::FileTimes::new().set_modified(time))?;
+    }
+    let before = store.inventory_entries_bounded(3)?;
+    assert_eq!(before[2].digest.as_ref(), Some(&builds[0].1));
+    assert!(before.windows(2).all(|rows| rows[0].key < rows[1].key));
+    assert!(before.iter().all(|row| row.key.len() <= 96));
+    store.import(&builds[0].0)?;
+    let after = store.inventory_entries_bounded(3)?;
+    assert_eq!(
+        before.iter().map(|row| &row.key).collect::<Vec<_>>(),
+        after.iter().map(|row| &row.key).collect::<Vec<_>>(),
+        "an identical reimport must not change inventory recency"
+    );
+    Ok(())
+}

@@ -19,10 +19,9 @@ fn read_secret(input: impl Read) -> Result<SecretValue> {
 }
 pub(crate) fn store(home: &HostHome, path: &str) -> Result<()> {
     let path = SecretPath::parse(path)?;
-    require_legacy_backend(home)?;
     let value = stdin_secret()?;
     home.store_secret(&path, &value)?;
-    println!("Secret stored in legacy account-global system credentials.");
+    println!("Secret stored in the local credential database.");
     Ok(())
 }
 fn stdin_secret() -> Result<SecretValue> {
@@ -33,7 +32,6 @@ fn stdin_secret() -> Result<SecretValue> {
     read_secret(input.lock())
 }
 pub(crate) fn delete(home: &HostHome, path: &str) -> Result<()> {
-    require_legacy_backend(home)?;
     let existed = home.delete_secret(&SecretPath::parse(path)?)?;
     println!(
         "{}",
@@ -45,37 +43,12 @@ pub(crate) fn delete(home: &HostHome, path: &str) -> Result<()> {
     );
     Ok(())
 }
-fn require_legacy_backend(home: &HostHome) -> Result<()> {
-    if home.secret_backend()? != rintawa_host::SecretBackend::System {
-        bail!("direct paths use the system backend; use shared secret commands with local-file");
-    }
-    Ok(())
-}
-pub(crate) fn backend(home: &HostHome, backend: Option<rintawa_host::SecretBackend>) -> Result<()> {
-    if let Some(backend) = backend {
-        home.select_secret_backend(backend)?;
-        println!("Backend selected; restart a running Host. No credentials copied or deleted.");
-    }
-    let selected = home.secret_backend()?;
-    println!("backend = {}", selected.as_str());
-    match selected {
-        rintawa_host::SecretBackend::LocalFile => println!(
-            "Not encrypted at rest; protected by OS permissions. Full-home backups contain secrets."
-        ),
-        rintawa_host::SecretBackend::System => {
-            println!("Managed entries are home-local; legacy direct paths are account-global.")
-        }
-    }
-    Ok(())
-}
-#[cfg(target_os = "linux")]
 pub(crate) fn create(home: &HostHome, label: &str) -> Result<()> {
     let value = stdin_secret()?;
     let entry = home.create_shared_secret(label, &value)?;
     println!("{} revision={} {:?}", entry.id, entry.revision, entry.label);
     Ok(())
 }
-#[cfg(target_os = "linux")]
 pub(crate) fn replace(home: &HostHome, id: &str, revision: u64) -> Result<()> {
     let value = stdin_secret()?;
     let entry = home.replace_shared_secret(id.parse()?, revision, &value)?;
@@ -85,9 +58,8 @@ pub(crate) fn replace(home: &HostHome, id: &str, revision: u64) -> Result<()> {
     );
     Ok(())
 }
-#[cfg(target_os = "linux")]
 pub(crate) fn list(home: &HostHome) -> Result<()> {
-    backend(home, None)?;
+    println!("Storage: SQLite (not application-encrypted).");
     let entries = home.list_shared_secrets()?;
     for entry in &entries {
         println!("{} revision={} {:?}", entry.id, entry.revision, entry.label);
@@ -100,10 +72,10 @@ pub(crate) fn list(home: &HostHome) -> Result<()> {
                 if entries.iter().any(|entry| entry.id == id) {
                     ""
                 } else {
-                    " (missing in selected backend)"
+                    " (missing)"
                 }
             ),
-            None => "legacy direct path (account-global, system only)".to_owned(),
+            None => "direct local path".to_owned(),
         };
         println!(
             "consumer {:?}/{:?}/{:?} slot={:?} -> {}",

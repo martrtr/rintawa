@@ -35,8 +35,27 @@ fn baseline(home: &HostHome, artifacts: &Path) -> Result<ArtifactDigest> {
     Ok(installed.activation.digest)
 }
 
-fn command(host: &mut HostRuntime, world: WorldId, key: &str, payload: Value) -> Result<()> {
-    host.submit_world_command(world, WorldCommand::system(key.parse()?, payload))?;
+fn command(
+    host: &mut HostRuntime,
+    home: &HostHome,
+    world: WorldId,
+    key: &str,
+    payload: Value,
+) -> Result<()> {
+    let package = if key.starts_with("rintawa.character.") {
+        "rintawa.rtwkit.character"
+    } else {
+        "rintawa.rtwkit.chat"
+    };
+    let activation = home
+        .load_world_composition(world)?
+        .activations
+        .into_iter()
+        .find(|a| a.subject == package)
+        .context("command owner missing")?;
+    let target =
+        host.active_component_principal(&ComponentRef::new(activation.instance_id, "backend"))?;
+    host.submit_world_command(world, target, WorldCommand::system(key.parse()?, payload))?;
     Ok(())
 }
 
@@ -49,12 +68,12 @@ fn storage(home: &HostHome, world: WorldId) -> Result<SqliteWorldStorage> {
     )?)
 }
 
-fn card_data(reference: &AssetRef) -> Value {
-    json!({"name":"Fixture","source":{
+fn profile_data(reference: &AssetRef) -> Value {
+    json!({"revision":"0","name":"Fixture","description":{
         "digest":reference.digest.to_string(),
         "size":reference.size.to_string(),
         "mediaType":reference.media_type.to_string()
-    },"portrait":null})
+    },"personality":null,"portrait":null})
 }
 
 fn repack_runtime(source: &Path) -> Result<Vec<u8>> {
@@ -158,10 +177,10 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
         "real RTWs failed to activate"
     );
 
-    let source_bytes = br#"{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"Fixture","description":"Local test"}}"#;
+    let source_bytes = b"Local test character description";
     let reference = home
         .asset_store()
-        .import_bytes(source_bytes, "application/json")?
+        .import_bytes(source_bytes, "text/plain")?
         .asset_ref()
         .clone();
     let character = ItemId::new();
@@ -170,21 +189,24 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let entry = ItemId::new();
     command(
         &mut host,
+        &home,
         a.id,
-        "rintawa.character.import@1",
-        json!({"itemId":character,"card":card_data(&reference),"greeting":{"text":"Hello","error":null}}),
+        "rintawa.character.write-profile@1",
+        json!({"action":"ensure","itemId":character,"profile":profile_data(&reference)}),
     )?;
     command(
         &mut host,
+        &home,
         a.id,
-        "rintawa.chat.create@1",
-        json!({"conversationId":conversation,"title":"First chat","characterId":character}),
+        "rintawa.chat.create@2",
+        json!({"conversationId":conversation,"title":"First chat"}),
     )?;
     command(
         &mut host,
+        &home,
         a.id,
-        "rintawa.chat.append@1",
-        json!({"conversationId":conversation,"messageId":message,"entryId":entry,"text":"Hello"}),
+        "rintawa.chat.attributed-append@3",
+        json!({"conversationId":conversation,"messageId":message,"entryId":entry,"expectedConversationRevision":"0","expectedLastEntryId":null,"text":"Hello","attachments":[],"attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
     )?;
     host.deactivate_world(a.id)?;
     host.deactivate_world(b.id)?;
@@ -192,13 +214,13 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let b_data = storage(&home, b.id)?;
     ensure!(
         a_data
-            .load_property(character, &"rintawa.character.card@1".parse()?)?
+            .load_property(character, &"rintawa.character.profile@1".parse()?)?
             .is_some(),
         "real Character System did not commit"
     );
     ensure!(
         a_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "real Chat System did not commit"
     );
@@ -252,16 +274,18 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let extra_entry = ItemId::new();
     command(
         &mut fresh,
+        &clean,
         c.id,
-        "rintawa.chat.append@1",
-        json!({"conversationId":conversation,"messageId":extra_message,"entryId":extra_entry,"text":"Only C"}),
+        "rintawa.chat.attributed-append@3",
+        json!({"conversationId":conversation,"messageId":extra_message,"entryId":extra_entry,"expectedConversationRevision":"1","expectedLastEntryId":entry,"text":"Only C","attachments":[],"attribution":{"kind":"actor","actorId":character,"name":"Fixture","generatedBy":null}}),
     )?;
     let extra_character = ItemId::new();
     command(
         &mut fresh,
+        &clean,
         c.id,
-        "rintawa.character.import@1",
-        json!({"itemId":extra_character,"card":card_data(&reference),"greeting":{"text":"Hello","error":null}}),
+        "rintawa.character.write-profile@1",
+        json!({"action":"ensure","itemId":extra_character,"profile":profile_data(&reference)}),
     )?;
     fresh.deactivate_world(c.id)?;
     fresh.deactivate_world(d.id)?;
@@ -269,13 +293,13 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     let d_data = storage(&clean, d.id)?;
     ensure!(
         c_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "fork lost original Chat data"
     );
     ensure!(
         d_data
-            .load_property(message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "second fork lost original Chat data"
     );
@@ -285,16 +309,16 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     );
     ensure!(
         c_data
-            .load_property(character, &"rintawa.character.card@1".parse()?)?
+            .load_property(character, &"rintawa.character.profile@1".parse()?)?
             .is_some()
             && d_data
-                .load_property(character, &"rintawa.character.card@1".parse()?)?
+                .load_property(character, &"rintawa.character.profile@1".parse()?)?
                 .is_some(),
         "fork lost original Character data"
     );
     ensure!(
         c_data
-            .load_property(extra_message, &"rintawa.chat.message@1".parse()?)?
+            .load_property(extra_message, &"rintawa.chat.message@2".parse()?)?
             .is_some(),
         "fork C append failed"
     );
@@ -304,7 +328,7 @@ fn template_runtime_roundtrip_and_live_provider_digest() -> Result<()> {
     );
     ensure!(
         c_data
-            .load_property(extra_character, &"rintawa.character.card@1".parse()?)?
+            .load_property(extra_character, &"rintawa.character.profile@1".parse()?)?
             .is_some()
             && d_data.load_item(extra_character)?.is_none(),
         "fork Character binding or World isolation failed"

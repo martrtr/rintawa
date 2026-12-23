@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [main, dev]
   pull_request:
-    branches: [ main, dev ]
+    branches: [main, dev]
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -14,8 +17,149 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      
       - name: Verify workspace
         run: bash scripts/check.sh
+
+  build:
+    if: github.event_name == 'push' && vars.RINTAWA_UPDATE_KEY != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: windows-2022
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+      RINTAWA_BUILD_NUMBER: ${{ github.run_number }}
+      RINTAWA_BUILD_COMMIT: ${{ github.sha }}
+      RINTAWA_BUILD_CHANNEL: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked --release -p rintawa -p rintawa-launcher --features self-update
+      - name: Verify Windows SQLite writer exclusion and concurrent reads
+        if: runner.os == 'Windows'
+        run: cargo test --locked --release -p rintawa-storage --lib test_should_exclude_other_writers_and_release_on_crash
+      - run: python scripts/application_feed.py stage ${{ matrix.platform }} target/release staged
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: staged
+          if-no-files-found: error
+          retention-days: 2
+          overwrite: true
+
+  publish:
+    needs: [lint, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: publish-${{ github.ref_name }}
+    environment: application-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: inputs
+          pattern: '*-x86_64'
+      - name: Sign verified builds
+        env:
+          RINTAWA_SIGNING_KEY: ${{ secrets.RINTAWA_SIGNING_KEY }}
+          RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+        run: |
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RINTAWA_SIGNING_KEY" > "$key"
+          unset RINTAWA_SIGNING_KEY
+          python3 scripts/application_feed.py sign inputs feed "$key"
+      - name: Publish channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-application.sh feed
+
+  windows-setup:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: build
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: scripts/windows
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: scripts/windows/payload
+      - name: Verify the desktop kit and prepare first-run profiles
+        env:
+          RINTAWA_UPDATE_KEY: ${{ vars.RINTAWA_UPDATE_KEY }}
+        run: python prepare.py payload
+      - name: Compile per-user setup
+        run: |
+          $compiler = Join-Path $env:RUNNER_TEMP 'inno.exe'
+          $directory = Join-Path $env:RUNNER_TEMP 'Inno'
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe -OutFile $compiler
+          if ((Get-FileHash $compiler).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+            throw 'Unexpected Inno Setup compiler digest'
+          }
+          $install = Start-Process $compiler -Wait -PassThru -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER',"/DIR=$directory"
+          if ($install.ExitCode -ne 0) { throw 'Cannot install the Inno Setup compiler' }
+          & "$directory\ISCC.exe" "/DBuild=$env:GITHUB_RUN_NUMBER" setup.iss
+      - name: Test install, Web UI, reinstall and removal
+        env:
+          RINTAWA_TEST_RUNNER: ${{ runner.environment }}
+        run: python smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: scripts/windows/dist/RintawaSetup.exe
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  publish-setup:
+    needs: [publish, windows-setup]
+    runs-on: ubuntu-latest
+    concurrency: windows-installer-dev
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+      - name: Publish the verified installer for this dev build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=updates-dev
+          file=RintawaSetup.exe
+          head=$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
+          gh release download "$tag" -p windows-x86_64.json
+          jq -e --arg sha "$GITHUB_SHA" '.identity.commit == $sha' windows-x86_64.json
+          gh release view "$tag" --json assets --jq '.assets[].name' > assets
+          if grep -Fxq "$file" assets; then gh release download "$tag" -p "$file" -D old; fi
+          if ! gh release upload "$tag" --clobber "$file"; then
+            if [[ -f old/$file ]]; then gh release upload "$tag" "old/$file"; fi
+            exit 1
+          fi
+          curl -fsSL --retry 3 "$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag/$file" | cmp "$file" -

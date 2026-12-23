@@ -55,20 +55,66 @@ pub(crate) fn parse_exact_local_http_origin(value: &str) -> Result<String, HttpO
     Ok(normalized)
 }
 
+/// Exact reusable runtime capability and loopback-origin approvals.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReusableRuntimeRights {
+    /// Explicitly approved manifest-requested capabilities.
+    pub granted: Vec<RuntimePermission>,
+    /// Explicitly approved canonical local origins.
+    pub http_origins: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RuntimeRights {
+    pub(crate) grants: HashSet<RuntimePermission>,
+    pub(crate) origins: HashSet<String>,
+}
+impl RuntimeRights {
+    pub(crate) fn union(&self, other: &Self) -> Self {
+        Self {
+            grants: self.grants.union(&other.grants).copied().collect(),
+            origins: self.origins.union(&other.origins).cloned().collect(),
+        }
+    }
+}
+impl From<&ReusableRuntimeRights> for RuntimeRights {
+    fn from(value: &ReusableRuntimeRights) -> Self {
+        Self {
+            grants: value.granted.iter().copied().collect(),
+            origins: value.http_origins.iter().cloned().collect(),
+        }
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct RuntimePolicySources {
+    pub(crate) local: RuntimeRights,
+    pub(crate) reusable: RuntimeRights,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RuntimePermissionManager {
     pub(crate) grants: Arc<RwLock<HashMap<ComponentRef, HashSet<RuntimePermission>>>>,
     pub(crate) http_loopback_origins: Arc<RwLock<HashMap<ComponentRef, HashSet<String>>>>,
+    pub(crate) sources: Arc<Mutex<HashMap<ComponentRef, RuntimePolicySources>>>,
     resources: Arc<Mutex<HashMap<ComponentRef, Vec<Weak<RuntimeCancellation>>>>>,
 }
 
-pub(crate) struct RuntimeCancellation {
+/// Activation-bound cancellation retained by an admitted Host operation.
+pub struct RuntimeCancellation {
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) revoked: AtomicBool,
     pub(crate) activation: u64,
     permission: RuntimePermission,
     origin: Option<String>,
     cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RuntimeCancellation {
+    /// True when this operation has lost its authority.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl RuntimePermissionManager {
@@ -226,6 +272,9 @@ impl RuntimePermissionManager {
         permission: RuntimePermission,
     ) -> Result<(), ()> {
         let mut grants = self.grants.write().map_err(|_| ())?;
+        if let Some(source) = self.sources.lock().map_err(|_| ())?.get_mut(&owner) {
+            source.local.grants.insert(permission);
+        }
         grants.entry(owner).or_default().insert(permission);
         Ok(())
     }
@@ -259,6 +308,14 @@ impl RuntimePermissionManager {
             .http_loopback_origins
             .write()
             .map_err(|_| HttpOriginGrantError::Unavailable)?;
+        if let Some(source) = self
+            .sources
+            .lock()
+            .map_err(|_| HttpOriginGrantError::Unavailable)?
+            .get_mut(&owner)
+        {
+            source.local.origins.insert(canonical_origin.clone());
+        }
         approvals.entry(owner).or_default().insert(canonical_origin);
         Ok(())
     }
@@ -292,6 +349,17 @@ impl RuntimePermissionManager {
             .http_loopback_origins
             .write()
             .map_err(|_| HttpOriginGrantError::Unavailable)?;
+        if let Some(source) = self
+            .sources
+            .lock()
+            .map_err(|_| HttpOriginGrantError::Unavailable)?
+            .get_mut(owner)
+        {
+            source.local.origins.remove(&origin);
+            if source.reusable.origins.contains(&origin) {
+                return Ok(());
+            }
+        }
         if let Some(origins) = approvals.get_mut(owner) {
             origins.remove(&origin);
             if origins.is_empty() {
@@ -312,6 +380,9 @@ impl RuntimePermissionManager {
         if let Some(cleanup) = contexts.detach_resource_access(owner) {
             cleanup.dispose();
         }
+        if let Some(cleanup) = contexts.detach_transient_resource_access(owner) {
+            cleanup.dispose();
+        }
         // A same-activation regrant cannot race the previous sweep.
         drop(grants);
         let mut approvals = match self.http_loopback_origins.write() {
@@ -319,6 +390,34 @@ impl RuntimePermissionManager {
             Err(poisoned) => poisoned.into_inner(),
         };
         approvals.remove(owner);
+        self.sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(owner);
+    }
+
+    /// Installs a rule on a registered component before activation.
+    pub(crate) fn install_reusable(
+        &self,
+        owner: ComponentRef,
+        rights: &ReusableRuntimeRights,
+    ) -> Result<(), ()> {
+        let mut grants = self.grants.write().map_err(|_| ())?;
+        let mut origins = self.http_loopback_origins.write().map_err(|_| ())?;
+        let mut sources = self.sources.lock().map_err(|_| ())?;
+        let local = sources
+            .get(&owner)
+            .map(|s| s.local.clone())
+            .unwrap_or_else(|| RuntimeRights {
+                grants: grants.get(&owner).cloned().unwrap_or_default(),
+                origins: origins.get(&owner).cloned().unwrap_or_default(),
+            });
+        let reusable = RuntimeRights::from(rights);
+        let effective = local.union(&reusable);
+        grants.insert(owner.clone(), effective.grants);
+        origins.insert(owner.clone(), effective.origins);
+        sources.insert(owner, RuntimePolicySources { local, reusable });
+        Ok(())
     }
 }
 
@@ -329,6 +428,34 @@ mod tests {
     use rintawa_sdk::types::{ComponentId, ExtensionInstanceId};
 
     use super::*;
+
+    #[test]
+    fn native_action_resources_follow_grant_and_activation() {
+        let manager = RuntimePermissionManager::default();
+        let owner = ComponentRef::new(
+            ExtensionInstanceId::new("example"),
+            ComponentId::new("backend"),
+        );
+        let permission = RuntimePermission::NativeAction;
+        manager.grant(owner.clone(), permission).unwrap();
+        let first = manager
+            .register_resource(&owner, 1, permission, None)
+            .unwrap();
+        manager.cancel_resources(&owner, Some(RuntimePermission::LoopbackListen), None);
+        assert!(!first.is_cancelled());
+        manager.cancel_resources(&owner, Some(permission), None);
+        assert!(first.is_cancelled());
+        let second = manager
+            .register_resource(&owner, 2, permission, None)
+            .unwrap();
+        manager.revoke_component(&owner, &ExecutionContexts::default());
+        assert!(second.is_cancelled());
+        assert!(
+            manager
+                .register_resource(&owner, 2, permission, None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_should_revoke_permission_after_policy_lock_is_poisoned() {

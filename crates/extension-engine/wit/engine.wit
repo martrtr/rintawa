@@ -18,6 +18,8 @@ interface host {
     variant clock-error { access-not-active, unavailable }
     /// Process-relative monotonic milliseconds; OS sleep may pause this clock.
     monotonic-millis: func() -> result<u64, clock-error>;
+    /// UTC milliseconds since the Unix epoch. May jump when the system clock changes.
+    unix-millis: func() -> result<u64, clock-error>;
 
 }
 
@@ -77,6 +79,10 @@ interface world-registration {
         property,
         command,
     }
+    enum schema-ownership {
+        exclusive,
+        shared-artifact-component,
+    }
 
     /// Failure while declaring immutable world metadata.
     variant error {
@@ -92,6 +98,7 @@ interface world-registration {
         id: string,
         version: u32,
         kind: schema-kind,
+        ownership: schema-ownership,
         definition-json: string,
     ) -> result<_, error>;
 }
@@ -184,8 +191,22 @@ interface runtime-context {
         principal: principal,
     }
 
+    /// Public identity of the running Host. Distribution metadata is optional.
+    record build-details {
+        version: string,
+        platform: string,
+        commit: option<string>,
+        channel: option<string>,
+        build: option<u64>,
+    }
+    build-info: func() -> result<build-details, error>;
+
     current: func() -> result<context, error>;
     selected-providers: func(contract-id: string, version: u32) -> result<list<principal>, error>;
+
+    /// Finds one live same-scope implementation, independently of default role selection.
+    /// Lookup does not grant operation, network or secret authority.
+    resolve-provider: func(contract-id: string, version: u32, instance-id: string, component-id: string) -> result<option<principal>, error>;
 }
 
 /// Owner-scoped cooperative background tasks.
@@ -208,6 +229,11 @@ interface runtime-tasks {
     /// The host executes callbacks cooperatively from its runtime pump; no guest
     /// thread is created. Remaining tasks are revoked on stop or callback failure.
     spawn-periodic: func(interval-ms: u32) -> result<handle, error>;
+
+    /// Same periodic fallback, plus a cooperative callback when newly ready
+    /// polled transport work is visible for this exact activation. An unchanged
+    /// handle does not repeatedly wake the task. No delivery guarantee.
+    spawn-transport-pump: func(interval-ms: u32) -> result<handle, error>;
 
     /// Cancels one task previously created by the current owner.
     cancel: func(handle: handle) -> result<_, error>;
@@ -245,6 +271,13 @@ interface network {
 
     /// Binds a nonblocking IPv4 TCP listener to 127.0.0.1 only.
     listen-loopback: func(port: u16) -> result<listener, error>;
+
+    /// Managed Host only. Offer this active shell or execution target's own
+    /// listener for launch. Fragment, if present, is bounded base64url.
+    /// False means standalone or explicit terminal mode. Transport failures never imply standalone mode.
+    launch-ready: func(listener: handle, fragment: option<string>) -> result<bool, error>;
+    /// Selected listener owner only. True once per explicit reopen request.
+    take-launch-request: func() -> bool;
 
     /// Opens a TCP connection to 127.0.0.1 only.
     connect-loopback: func(port: u16) -> result<handle, error>;
@@ -322,6 +355,84 @@ interface http-request {
     close: func(handle: u64) -> result<_, error>;
 }
 
+/// Bidirectional RFC 6455 messages. All imports are nonblocking.
+interface websocket {
+    use http-request.{header, response-head};
+
+    record client {
+        url: string,
+        headers: list<header>,
+        protocols: list<string>,
+    }
+
+    record server {
+        /// Complete HTTP upgrade request already read from the accepted stream.
+        request: list<u8>,
+        protocol: option<string>,
+        headers: list<header>,
+    }
+
+    record options {
+        handshake-timeout-ms: u32,
+        max-message-bytes: u32,
+    }
+
+    record close-frame {
+        code: u16,
+        reason: string,
+    }
+
+    variant message {
+        text(string),
+        binary(list<u8>),
+        ping(list<u8>),
+        pong(list<u8>),
+        close(option<close-frame>),
+    }
+
+    variant event {
+        pending,
+        opened(response-head),
+        rejected(response-head),
+        received(message),
+        ended,
+    }
+
+    variant error {
+        access-not-active,
+        permission-denied,
+        unknown-handle,
+        invalid-url,
+        forbidden-destination,
+        invalid-header,
+        invalid-message,
+        invalid-state,
+        message-too-large,
+        limit-exceeded,
+        would-block,
+        timeout,
+        tls,
+        protocol,
+        disconnected,
+        unavailable,
+    }
+
+    /// Requires websocket-connect, plus loopback-connect for local endpoints
+    /// or websocket-insecure for public cleartext connections.
+    connect: func(request: client, limits: options) -> result<u64, error>;
+    /// Takes ownership of an accepted loopback stream on success. The caller
+    /// checks the HTTP route, credentials and Origin before choosing to upgrade.
+    upgrade: func(socket: u64, response: server, limits: options) -> result<u64, error>;
+    /// One event at a time. The host automatically handles control replies.
+    poll: func(handle: u64) -> result<event, error>;
+    /// Accepted means queued. Retry only would-block. Send a close message
+    /// for a graceful handshake, then poll to ended.
+    send: func(handle: u64, data: message) -> result<_, error>;
+    /// Releases the handle and immediately cancels any remaining work.
+    close: func(handle: u64) -> result<_, error>;
+}
+
+
 /// Bounded outbound HTTPS reads available only with an explicit host grant.
 interface http-fetch {
     /// One completed response after safe redirect handling.
@@ -357,6 +468,17 @@ interface artifact-store {
         content: string,
     }
 
+    /// Advisory metadata only. Execution/selection must verify the exact bytes.
+    record stored-artifact {
+        key: string,
+        digest: option<string>,
+        content: option<string>,
+        name: option<string>,
+        version: option<string>,
+        subject: option<string>,
+        error: option<string>,
+    }
+
     /// Failure while importing an RTW artifact.
     variant error {
         access-not-active,
@@ -366,6 +488,29 @@ interface artifact-store {
         rejected,
         unavailable,
     }
+
+    /// Host-only inventory, requiring composition-read. At most 32 results,
+    /// newest local CAS publication first, strictly after the optional opaque
+    /// key (at most 96 bytes). Not a pinned snapshot or integrity check.
+    list-rtw: func(after: option<string>, limit: u32) -> result<list<stored-artifact>, error>;
+
+    /// Failure deleting one exact stored RTW.
+    enum delete-error {
+        access-not-active, permission-denied, invalid-digest, not-found,
+        in-use, rejected, unavailable,
+    }
+    /// Delete an exact unreferenced archive. Host-only, requiring composition-write.
+    delete-artifact: func(digest: string) -> result<_, delete-error>;
+
+    /// Failure reading one exact local archive member.
+    enum file-error {
+        access-not-active, permission-denied, invalid-request, not-found,
+        message-too-large, invalid-artifact, unavailable,
+    }
+
+    /// Host-only composition-read access. Path is canonical and archive-root-relative.
+    /// Returns complete bytes within both caller and Host limits; never truncates.
+    read-rtw-file: func(digest: string, path: string, maximum-bytes: u32) -> result<list<u8>, file-error>;
 
     /// Validates and imports RTW bytes without selecting them for activation.
     import-rtw: func(bytes: list<u8>) -> result<imported-artifact, error>;
@@ -446,6 +591,15 @@ interface user-resources {
         name: option<string>,
     ) -> result<resource-ref, error>;
 
+    /// Creates a transferable resource reclaimed on exact producer activation
+    /// retirement or import-permission revocation until a successful take.
+    /// Requires user-resource-import; ordinary imports are unchanged.
+    import-transient-resource: func(
+        bytes: list<u8>,
+        media-type: string,
+        name: option<string>,
+    ) -> result<resource-ref, error>;
+
     /// Starts one bounded HostRuntime-local streaming resource upload.
     begin-upload: func(
         media-type: string,
@@ -481,6 +635,16 @@ interface user-resources {
 /// Generic persistent-world catalog and deferred runtime lifecycle control.
 interface world-sessions {
     use asset-store.{asset-ref};
+    use world-data.{ticket-status};
+    use runtime-context.{principal};
+
+    /// Trusted local Host administration only: baseline scope, both
+    /// world-session-write and runtime-policy-write. The owner System receives
+    /// a Host-attested administrative origin; payloads cannot claim it.
+    begin-command: func(world-id: string, owner: principal, schema: string, payload-json: string) -> result<u64, error>;
+    /// Original principal/activation may reconcile/close after permission revocation.
+    poll-command: func(handle: u64) -> result<ticket-status, error>;
+    close-command: func(handle: u64) -> result<_, error>;
 
     /// One persistent world plus host-owned catalog metadata and runtime lifecycle status.
     record summary {
@@ -516,6 +680,8 @@ interface world-sessions {
     /// Atomically creates a new World; does not activate it or approve Host providers.
     create-from-template: func(digest: string, title: string, approve-runtime-permissions: bool) -> result<summary, error>;
     /// Atomically creates a World from bounded JSON with reviewed per-component permissions.
+    /// Required worldId is a canonical nonnil UUID; an occupied identity is rejected.
+    /// Requires world-session-write and runtime-policy-write.
     create-from-template-with-permissions: func(request: string) -> result<summary, error>;
     record entry-component { instance-id: string, component-id: string }
     /// Stable template entry in the requested World. Requires world-session-read.
@@ -527,6 +693,11 @@ interface world-sessions {
     append-package-upload: func(handle: u64, offset: u64, bytes: list<u8>) -> result<u64, error>;
     finish-package-upload: func(handle: u64) -> result<_, error>;
     begin-world-export: func(world-id: string) -> result<u64, error>;
+    /// JSON snapshot of the catalog, permission review, or full exact descriptor.
+    /// Review includes components, requestedGrants and hostRequirements.
+    /// Requires world-session-read in Host. Poll, read and close as a package transfer.
+    variant template-metadata { catalog, review(string), descriptor(string) }
+    begin-template-metadata: func(source: template-metadata) -> result<u64, error>;
     poll-package-transfer: func(handle: u64) -> result<transfer-status, error>;
     read-package-transfer: func(handle: u64, offset: u64, maximum-bytes: u32) -> result<list<u8>, error>;
     close-package-transfer: func(handle: u64) -> result<_, error>;
@@ -576,8 +747,11 @@ interface preferences {
     }
 
     /// Reads one explicitly published non-secret preference from the exact active
-    /// baseline counterpart. World ordinary backends only; separately granted.
+    /// baseline counterpart. Local selects the caller scope partition; global is shared.
+    /// World ordinary backends need the separately granted permission.
     read-published-preference: func() -> result<option<string>, published-error>;
+    /// Reads the publisher-owned partition in the authenticated current scope.
+    read-local-published-preference: func() -> result<option<string>, published-error>;
 
     /// Failure while comparing and exchanging the explicitly published value.
     variant published-write-error {
@@ -589,11 +763,20 @@ interface preferences {
         unavailable,
     }
 
+    /// Publishes one non-secret value (up to 64 KiB) owned by this World.
+    /// Requires published-preference-write. None withdraws the publication.
+    publish-world-preference: func(value: option<string>) -> result<_, published-write-error>;
+    /// Reads the matching component's publication from a World, including a stopped World.
+    /// Requires world-session-read and published-preference-read. No baseline is needed.
+    read-world-publication: func(world-id: string) -> result<option<string>, published-error>;
+
     /// Exchanges the exact raw published value if it matches `expected`.
     /// An absent value means no entry. Each string is bounded to 64 KiB.
     /// Baseline owners write their own published key. World counterparts require
     /// an explicit published-preference-write grant for the exact active publisher.
     compare-exchange-published-preference: func(expected: option<string>, value: option<string>) -> result<_, published-write-error>;
+    /// Exchanges the publisher-owned partition in the authenticated current scope.
+    compare-exchange-local-published-preference: func(expected: option<string>, value: option<string>) -> result<_, published-write-error>;
 }
 
 /// Generic mutation/read boundary for the host baseline composition.
@@ -601,6 +784,7 @@ interface composition {
     /// One exact activation selected in the host profile.
     record activation {
         subject: string,
+        slot: option<string>,
         content: string,
         name: string,
         version: option<string>,
@@ -625,6 +809,20 @@ interface composition {
     /// Lists exact baseline selections. Requires composition-read.
     list-activations: func() -> result<list<activation>, error>;
 
+    record baseline-change {
+        message: string,
+        restart-token: option<string>,
+    }
+
+    /// Current Host baseline application state. None means the saved selection is settled.
+    /// A token permits one explicit stop and restart of affected dependent services.
+    /// Requires composition-read.
+    baseline-status: func() -> result<option<baseline-change>, error>;
+
+    /// Confirms the exact pending baseline change. Stale tokens are rejected.
+    /// Requires composition-write.
+    confirm-baseline-restart: func(token: string) -> result<_, error>;
+
     /// Selects one already-imported exact artifact in the baseline profile.
     /// An absent enabled override preserves existing state and enables new selections.
     select-artifact: func(
@@ -632,7 +830,7 @@ interface composition {
         enabled: option<bool>,
     ) -> result<activation, error>;
 
-    /// Changes persisted enabled state. Changes take effect on a later bootstrap.
+    /// Changes persisted enabled state and schedules live Host application.
     set-enabled: func(subject: string, enabled: bool) -> result<_, error>;
 
     /// Compatibility helper that adds or removes this exact baseline selection from
@@ -640,7 +838,7 @@ interface composition {
     set-world-default: func(subject: string, world-default: bool) -> result<_, error>;
 
     /// Removes a persisted baseline selection and related policy references.
-    /// Running instances are not torn down implicitly.
+    /// Running Host instances are reconciled after the current guest callback.
     remove-activation: func(subject: string) -> result<_, error>;
 
 
@@ -655,11 +853,13 @@ interface scoped-composition {
     select-artifact: func(
         scope-id: string,
         digest: string,
+        slot: option<string>,
         enabled: option<bool>,
     ) -> result<activation, error>;
     set-enabled: func(
         scope-id: string,
         subject: string,
+        slot: option<string>,
         enabled: bool,
     ) -> result<_, error>;
 
@@ -680,7 +880,7 @@ interface scoped-composition {
         contract-version: u32,
     ) -> result<_, error>;
 
-    remove-activation: func(scope-id: string, subject: string) -> result<_, error>;
+    remove-activation: func(scope-id: string, subject: string, slot: option<string>) -> result<_, error>;
 }
 
 /// Administrative runtime permission policy for exact baseline components.
@@ -727,6 +927,23 @@ interface runtime-policy {
         unavailable,
     }
 
+    /// Requires an exact native-action grant for this active Host component.
+    /// The native administrator binds the handler. The guest only supplies JSON.
+    native-action-available: func(name: string) -> bool;
+    begin-native-action: func(name: string, input: string) -> result<u64, error>;
+    poll-native-action: func(ticket: u64) -> result<option<string>, error>;
+
+    /// Managed Host only. Requires the current Host shell and runtime-policy-write.
+    record startup-options {
+        selected: string,
+        approved: list<tuple<string, string>>,
+        stale: list<string>,
+    }
+    /// None for an unmanaged Host.
+    launcher-settings: func() -> result<option<startup-options>, error>;
+    select-launcher: func(entry: string, restart: bool) -> result<_, error>;
+    stop-launcher: func() -> result<_, error>;
+
     /// Captures active identity and effective policy as strict bounded JSON.
     /// Requires runtime-policy-write; contains no secret values.
     live-component-policy: func(scope-id: string, instance-id: string, component-id: string) -> result<string, error>;
@@ -734,6 +951,12 @@ interface runtime-policy {
     /// Applies one captured LivePolicyChange; success means durable and effective.
     /// Requires runtime-policy-write. Unknown/stale targets fail closed.
     apply-live-change: func(change: string) -> result<_, error>;
+
+    /// Selected Host shell with runtime-policy-write. Stage an exact, single-scope
+    /// selection and its reviewed grants. Preflight runs outside guest callbacks.
+    /// Poll the returned ticket until true (saved) or error. Never replay on timeout.
+    begin-selection: func(change: string) -> result<u64, error>;
+    poll-selection: func(ticket: u64) -> result<bool, error>;
 
     /// Inspects one imported exact artifact before composition mutation.
     /// Requires runtime-policy-read.
@@ -804,8 +1027,23 @@ interface execution-targets {
         /// Resolves an entry relative to another file in the same artifact.
         resolve-relative: func(base-file: string, entry: string) -> result<string, artifact-error>;
 
+        /// Retain a read-only view for the lifetime of this loaded component.
+        /// At most one view per source. The borrowed source still expires on return.
+        retain: func() -> result<retained-artifact, artifact-error>;
+
         /// Reads one canonical regular file with host-owned archive limits.
         read: func(path: string) -> result<list<u8>, artifact-error>;
+    }
+
+    /// Revoked when the component is unloaded or loading fails.
+    resource retained-artifact {
+        /// Opens one canonical regular file and returns its uncompressed byte length.
+        open: func(path: string) -> result<tuple<artifact-reader, u64>, artifact-error>;
+    }
+
+    resource artifact-reader {
+        /// Read the next bounded chunk. Empty means EOF. Drop on failure or cancellation.
+        read: func(maximum-bytes: u32) -> result<list<u8>, artifact-error>;
     }
 
     /// Failure while using the bounded artifact view.
@@ -827,7 +1065,7 @@ interface execution-targets {
     register-target: func(target: string) -> result<_, registration-error>;
 }
 
-/// Read-only secrets capability available only while guest code is executing.
+/// Owner-scoped secrets available only while guest code is executing.
 interface secrets {
     /// A secret-read failure that does not disclose values or host internals.
     variant error {
@@ -844,6 +1082,10 @@ interface secrets {
     /// guest cannot supply another owner. This interface intentionally has no
     /// list, store, or delete operation.
     read: func(path: string) -> result<string, error>;
+
+    /// With component-secret, read or atomically create a private 32-byte
+    /// random value bound to this Home, scope, instance, component and slot.
+    get-or-create: func(slot: string) -> result<list<u8>, error>;
 }
 
 
@@ -879,6 +1121,8 @@ interface transport {
     /// Admits a query only for the live principal at an existing scoped Host pin.
     /// A begin error dispatches nothing. A handle does not guarantee delivery.
     begin-query-to: func(point: string, payload: list<u8>, expected: principal) -> result<u64, error>;
+    /// Exact live same-scope peer; an existing authoritative pin still applies.
+    begin-query-peer: func(point: string, payload: list<u8>, expected: principal) -> result<u64, error>;
     poll-query: func(handle: u64) -> result<option<list<list<u8>>>, error>;
     /// Consumes the same result as poll-query and verifies each live responder.
     /// Fails with unavailable if any successful reply lacks a live same-scope source.
@@ -964,6 +1208,16 @@ interface secret-prompt {
     release: func(handle: u64) -> result<_, error>;
 }
 
+/// Write-only management of a live sibling's own credential collection.
+/// Requires credential-manage; does not grant trusted picker or global administration.
+interface credentials {
+    use secret-administration.{error};
+    begin: func(request: string) -> result<u64, error>;
+    status: func(handle: u64) -> result<string, error>;
+    cancel: func(handle: u64) -> result<_, error>;
+    release: func(handle: u64) -> result<_, error>;
+}
+
 /// Guest lifecycle callbacks implemented by the WASM plugin.
 interface guest {
     /// Initial plugin registration callback.
@@ -990,6 +1244,7 @@ world plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1003,6 +1258,7 @@ world plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
 }
@@ -1045,6 +1301,7 @@ world task-runtime-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1058,6 +1315,7 @@ world task-runtime-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export task-handler;
@@ -1073,6 +1331,7 @@ world runtime-provider-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1086,6 +1345,7 @@ world runtime-provider-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export target-provider;
@@ -1101,6 +1361,7 @@ world runtime-provider-task-plugin {
     import network;
     import http-fetch;
     import http-request;
+    import websocket;
     import artifact-store;
     import asset-store;
     import user-resources;
@@ -1114,6 +1375,7 @@ world runtime-provider-task-plugin {
     import secrets;
     import secret-administration;
     import secret-prompt;
+    import credentials;
     import transport;
     export guest;
     export target-provider;
