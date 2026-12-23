@@ -1318,6 +1318,41 @@ fn test_should_exclude_other_writers_and_release_on_crash() -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn test_should_release_writer_with_an_open_duplicate_descriptor() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("world.sqlite");
+    let ownership = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    // A child before exec can retain a duplicate of the same open file description.
+    let inherited = ownership.try_clone()?;
+    let id = WorldId::new();
+    let storage = SqliteWorldStorage::initialize_new(
+        &path,
+        id,
+        &rintawa_world::WorldManifest::default(),
+        ownership,
+    )?;
+
+    assert!(matches!(
+        SqliteWorldStorage::open(&path),
+        Err(crate::StorageError::WriterBusy(_))
+    ));
+    drop(storage);
+    let reopened = SqliteWorldStorage::open(&path)?;
+    drop(inherited);
+    assert_eq!(reopened.world_id(), id);
+    assert!(matches!(
+        SqliteWorldStorage::open(&path),
+        Err(crate::StorageError::WriterBusy(_))
+    ));
+    Ok(())
+}
+
 #[test]
 fn test_writer_process_probe() -> anyhow::Result<()> {
     use std::io::{Read, Write};
