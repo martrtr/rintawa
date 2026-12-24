@@ -310,6 +310,8 @@ bootstrap() {
         member "$zip" "$file" "$work/$file" 134217728
         [[ $(checksum "$work/$file") == "$digest" ]] || fail "Invalid $file digest"
         if [[ -t 1 ]]; then printf '      %-36s\r' "$file"; fi
+        # Templates have no activation subject. Install them on demand.
+        [[ $id != - ]] || continue
         if [[ $active == false ]]; then
             cli package-install "$work/$file" >/dev/null
             continue
@@ -452,7 +454,7 @@ plan() {
             printf '  Headless\n'
         fi
         if $kit; then
-            printf '           rtwKit · %s · Web UI · Settings · Packages · Text Roleplay\n' "$(jq -r '.commit[:8]' "$manifest")"
+            printf '           rtwKit · %s · Web UI · Settings · Packages\n' "$(jq -r '.commit[:8]' "$manifest")"
             printf '           %s\n           %s\n' "$(tr_msg 'Trust the native browser component, local server,' 'Разрешить нативный компонент браузера, локальный сервер,')" \
                 "$(tr_msg 'credential settings and network for signed updates.' 'управление ключами и сеть для подписанных обновлений.')"
             if ! command -v xdg-open >/dev/null; then printf '  Web UI → xdg-open (xdg-utils)\n'; fi

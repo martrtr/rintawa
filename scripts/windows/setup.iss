@@ -25,8 +25,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [CustomMessages]
-en.Kit=Get recommended extensions and Text Roleplay
-ru.Kit=Получить рекомендованные расширения и Text Roleplay
+en.Kit=Get recommended extensions
+ru.Kit=Получить рекомендованные расширения
 en.Permissions=Includes the native browser component, local web server, credential management and signed online updates
 ru.Permissions=Включает нативный компонент браузера, локальный веб-сервер, управление ключами и подписанные онлайн-обновления
 en.Tools=Command line

@@ -69,7 +69,7 @@ fn empty_host_can_restart_and_rejects_offline_edits_while_running() -> Result<()
 }
 
 #[test]
-#[ignore = "requires a built kit in RINTAWA_TEST_KIT"]
+#[ignore = "requires RINTAWA_TEST_KIT and RINTAWA_TEST_TEMPLATE"]
 fn launch_embedded_kit_and_create_world() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("home");
@@ -81,6 +81,10 @@ fn launch_embedded_kit_and_create_world() -> Result<()> {
         },
     )?;
     let home = HostHome::open(&root)?;
+    assert!(home.list_templates()?.is_empty());
+    home.install_package(std::path::PathBuf::from(std::env::var(
+        "RINTAWA_TEST_TEMPLATE",
+    )?))?;
     let template = home.list_templates()?.pop().expect("template");
     let world = home.create_world_from_template(&template.digest, None, true)?;
     let result = service.handle(

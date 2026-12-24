@@ -68,9 +68,8 @@ def exercise(root):
     selection = json.loads(cli("launcher", "list"))
     assert selection["selected"] in selection["approved"] and not selection["stale"]
     assert json.loads(cli("native", "list"))["current"]
-    template = cli("template-list")
-    assert "Text Roleplay" in template
-    cli("world-create", "--template", template.split()[0], "--approve-runtime-permissions")
+    assert "Text Roleplay" not in cli("template-list")
+    cli("world-create", "--title", "Smoke")
     orphan = profile / "world-staging/world-interrupted"
     orphan.mkdir()
     (orphan / "partial").touch()

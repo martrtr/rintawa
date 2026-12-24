@@ -69,6 +69,8 @@ def prepare_seed(core, work, output, kit):
             path.write_bytes(archive.read(name))
             if digest(path) != package["digest"]:
                 raise ValueError(f"Invalid package digest for {name}")
+            if "id" not in package:  # Templates are installed on demand.
+                continue
             if "runtime" not in package:
                 cli("package-install", path)
                 continue
