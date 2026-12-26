@@ -55,6 +55,7 @@ def prepare_seed(core, work, output, kit):
 
     instances = {}
     preferences = []
+    installed = []
     seed = output / "recommended"
     with zipfile.ZipFile(work / "kit.zip") as archive:
         png = archive.read("icon.png")
@@ -71,6 +72,7 @@ def prepare_seed(core, work, output, kit):
                 raise ValueError(f"Invalid package digest for {name}")
             if "id" not in package:  # Templates are installed on demand.
                 continue
+            installed.append(package["digest"][7:])
             if "runtime" not in package:
                 cli("package-install", path)
                 continue
@@ -104,7 +106,7 @@ def prepare_seed(core, work, output, kit):
     # Never ship the build machine's Home. Only export the selected immutable
     # artifacts and the CLI-generated settings for this exact desktop.
     files = ["profiles/baseline.toml", "startup.json", "native-trust.json"]
-    files.extend(f"artifacts/sha256/{p['digest'][7:]}.rtw" for p in kit["packages"])
+    files.extend(f"artifacts/sha256/{pin}.rtw" for pin in installed)
     for name in files:
         (seed / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(profile / name, seed / name)
