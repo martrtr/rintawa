@@ -330,15 +330,41 @@ impl HostHome {
         serde_json::to_string(&data).map_err(|error| invalid(error.to_string()))
     }
     pub(crate) fn template_review(&self, digest: &ArtifactDigest) -> HostResult<String> {
-        let data = descriptor(&mut self.store.open_artifact(digest)?)?;
+        let mut archive = self.store.open_artifact(digest)?;
+        let data = descriptor(&mut archive)?;
+        // A template's artwork belongs to the seed manifest. Do not instantiate
+        // the World or import any data when reviewing an installed template.
+        let cover = if let Some(seed) = &data.seed
+            && !data.assets.is_empty()
+        {
+            let stage = Stage::new(self)?;
+            let path = stage.path().join("seed.sqlite");
+            archive.copy_to(seed, &mut File::create(&path)?, u64::MAX)?;
+            let state = SqliteWorldStorage::validate_seed(path)?;
+            let metadata = WorldMetadata::from_manifest(state.manifest())?;
+            metadata
+                .cover()
+                .filter(|r| data.assets.iter().any(|a| &a.reference == *r))
+                .map(|r| {
+                    serde_json::json!({
+                        "digest": r.digest.to_string(),
+                        "size": r.size.to_string(),
+                        "mediaType": r.media_type.to_string(),
+                    })
+                })
+        } else {
+            None
+        };
         #[derive(serde::Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Review {
+            cover: Option<serde_json::Value>,
             components: Vec<Slot>,
             requested_grants: Vec<Grant>,
             host_requirements: Vec<HostRequirement>,
         }
         serde_json::to_string(&Review {
+            cover,
             components: data.components,
             requested_grants: data.composition.requested_grants,
             host_requirements: data.host_requirements,

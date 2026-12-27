@@ -26,6 +26,39 @@ fn definition() -> serde_json::Value {
 }
 
 #[test]
+fn review_exposes_only_the_seed_cover_before_creation() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let path = root.path().join("source.rtw");
+    std::fs::write(&path, fixture(root.path())?.bytes)?;
+    let source = home.install_package(&path)?;
+    let review = |id| -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::from_str(&home.template_review(&id)?)?)
+    };
+    assert!(review(source.digest.clone())?["cover"].is_null());
+    let world = home
+        .create_world_from_template(&source.digest, None, true)?
+        .world;
+    let image = home
+        .asset_store()
+        .import_bytes(b"cover", "image/jpeg".to_string())?
+        .asset_ref()
+        .clone();
+    home.update_world_metadata(world.id, "Example", None, Some(image.clone()))?;
+    let exported = root.path().join("export.rtw");
+    home.export_world_template(world.id, &exported)?;
+    let installed = home.install_package(&exported)?;
+    assert_eq!(
+        review(installed.digest)?["cover"],
+        json!({
+            "digest":image.digest.to_string(), "size":"5", "mediaType":"image/jpeg"
+        })
+    );
+    assert_eq!(home.list_worlds()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn declared_instance_links_rebind_on_export_import_without_rewriting_other_strings()
 -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
