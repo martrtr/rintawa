@@ -100,6 +100,17 @@ impl ContributionDescriptor {
     }
 }
 
+/// Read policy declared at activation, independent of the immutable property schema.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PropertyVisibility {
+    /// Other components may read this key. Cross-scope access also requires consent.
+    #[default]
+    Public,
+    /// Only active owners in this scope may read this key.
+    Private,
+}
+
 /// Static declaration of one immutable versioned world schema.
 ///
 /// The extension selects an ownership mode; the Host supplies the actual instance
@@ -109,6 +120,8 @@ pub struct WorldSchemaContribution {
     key: SchemaKey,
     kind: SchemaKind,
     ownership: WorldSchemaOwnership,
+    #[serde(default)]
+    visibility: PropertyVisibility,
     definition_json: String,
 }
 
@@ -129,6 +142,7 @@ impl WorldSchemaContribution {
             key,
             kind,
             ownership: WorldSchemaOwnership::Exclusive,
+            visibility: PropertyVisibility::Public,
             definition_json: definition_json.into(),
         }
     }
@@ -143,8 +157,20 @@ impl WorldSchemaContribution {
             key,
             kind,
             ownership: WorldSchemaOwnership::SharedArtifactComponent,
+            visibility: PropertyVisibility::Public,
             definition_json: definition_json.into(),
         }
+    }
+
+    /// Sets the read policy of a property. Commands have no property read policy.
+    pub fn with_visibility(mut self, visibility: PropertyVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    /// Returns the active property read policy.
+    pub const fn visibility(&self) -> PropertyVisibility {
+        self.visibility
     }
 
     /// Returns the declared ownership mode.

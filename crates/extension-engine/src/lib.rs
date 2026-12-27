@@ -20,6 +20,7 @@ mod execution_context;
 mod execution_targets;
 mod host_access;
 mod loader;
+mod resources;
 mod runtime;
 mod secrets;
 mod state;
@@ -31,6 +32,7 @@ pub use live_policy::{
     LivePolicyChange, LivePolicyControl, LivePolicyDelta, LivePolicySnapshot, LivePolicyTarget,
     SecretSlotAuthority,
 };
+pub use resources::{DirectoryRoot, ResourceGrant, ResourceTarget};
 pub use runtime_permissions::{ReusableRuntimeRights, RuntimeCancellation};
 
 pub use activation::{ActivationPlan, ActivationPlanError};

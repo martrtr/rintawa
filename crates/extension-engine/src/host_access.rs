@@ -223,6 +223,40 @@ pub trait LauncherAccess: Send + Sync {
 
 /// Host-owned mapping from opaque runtime scopes to authoritative World identity.
 pub trait RuntimeContextAccess: Send + Sync {
+    /// Start a trusted local prompt without blocking the guest executor.
+    fn request_directory(
+        &self,
+        _caller: &crate::LivePolicyTarget,
+        _modify: bool,
+    ) -> HostAccessResult<std::sync::mpsc::Receiver<Option<crate::DirectoryRoot>>> {
+        Err(HostAccessError::Unavailable)
+    }
+    /// Finalize a trusted picker result for the still-active caller.
+    fn approve_directory(
+        &self,
+        _caller: &crate::LivePolicyTarget,
+        _root: crate::DirectoryRoot,
+        _modify: bool,
+    ) -> HostAccessResult<String> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Lists exact, local grants for this verified caller. No implicit cross-scope grants.
+    fn resources(
+        &self,
+        _caller: &crate::LivePolicyTarget,
+    ) -> HostAccessResult<Vec<crate::ResourceGrant>> {
+        Ok(Vec::new())
+    }
+
+    /// Returns a public snapshot only after validating the individual source grant.
+    fn published_snapshot(
+        &self,
+        _caller: &crate::LivePolicyTarget,
+        _source: &str,
+    ) -> HostAccessResult<rintawa_world_runtime::WorldSnapshot> {
+        Err(HostAccessError::Rejected)
+    }
+
     /// Optional administrator-bound operations.
     fn native_actions(&self) -> Option<&dyn NativeActionAccess> {
         None
@@ -630,6 +664,25 @@ pub struct RuntimeHttpOriginGrant {
 
 /// Generic administrative access to runtime permission policy.
 pub trait RuntimePolicyAccess: Send + Sync {
+    /// Record one property source reviewed by the trusted Host shell.
+    fn approve_property_source(
+        &self,
+        _scope: &str,
+        _instance: &str,
+        _component: &str,
+        _artifact: &str,
+        _source: &str,
+    ) -> HostAccessResult<String> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Descriptions for the selected settings shell, excluding absolute paths.
+    fn list_resource_approvals(&self) -> HostAccessResult<String> {
+        Err(HostAccessError::Rejected)
+    }
+    /// Revoke a specific local resource by its opaque ID.
+    fn revoke_resource(&self, _id: &str) -> HostAccessResult<()> {
+        Err(HostAccessError::Rejected)
+    }
     /// Inspect an exact active target before displaying an administrative decision.
     fn live_component_policy(
         &self,

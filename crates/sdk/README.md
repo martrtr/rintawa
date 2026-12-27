@@ -98,15 +98,78 @@ authoritative runtime and extensions:
 `rintawa_sdk::world_system` defines the bounded service transport for ordinary
 extension Systems. A System returns one atomic item/property change set and no
 post-COMMIT signal or event proposal. No dedicated World Projection or World signal
-transport is part of this MVP. The active command System may read or modify only
-properties whose versioned definitions are bound to that System's exact extension instance by the Host. Components within
-that instance share property authority; a logical package ID alone grants none. Deleting items is also rejected if its SQLite cascade would erase
-foreign-owned property data. A matching stored JSON Schema is not authorization;
-owner bindings are rebuilt from installed artifacts on every World activation.
-Native World read snapshots now offer bounded keyset lookup of properties by exact
-versioned name (256 entries and 8 MiB JSON per page) and bounded relation batch
-reads (64 inputs, 256 results); these are not exposed as a
-replacement WIT Projection or generic extension query transport.
+transport is part of this MVP. Property read policy is selected on each activation, separately
+from the immutable schema. Properties are **public by default**, including for
+existing extensions. Other extensions in the same scope can read them immediately.
+For owner-only data call
+`world-registration.set-property-visibility("example.notes@1", private)`
+during registration after declaring that property, or use
+`WorldSchemaContribution::with_visibility(PropertyVisibility::Private)`.
+Review old definitions before deployment. Keep credentials in the secret APIs.
+
+Only the active owner can modify values. Components of one instance share authority,
+as do verified co-owners of an explicitly shared definition. A private value is
+visible only in that domain. Deleting an item is rejected if the SQLite cascade
+would erase foreign properties. Commands still target an exact activation.
+
+### Reading another scope
+
+Baseline (`host`) and Worlds (`world:<uuid>`) use the same local `world-data`
+interface. Request `scoped-property-read` in the component manifest and obtain
+both a runtime grant and a separate approval per source. An example for a Baseline
+component, with `$digest` set to the installed RTW digest and `$source` to a World scope:
+
+```sh
+rintawa grant-runtime example.reader backend scoped-property-read
+rintawa access properties example.reader backend "$digest" "$source"
+```
+
+Use `--scope world:<uuid>` on both commands for a World recipient. Select
+`host` as source to read public Baseline properties. Use `published-properties.sources`
+to list approvals, `find-properties` to page by exact key (up to 256 results)
+and `read` for up to 64 item IDs and 64 exact keys. Cross-scope batches omit
+item records. A stopped source or one without a data runtime is unavailable.
+Reactivating a compatible owner with the same public keys restores access.
+No access to commands, preferences or credentials is implied. During System
+evaluation use only the local pinned snapshot. Perform external reads in an
+ordinary callback before submitting a command.
+
+### User-approved files
+
+Request `file-access` and obtain the runtime grant. In an ordinary WASM callback
+call `files.request-directory(modify)`, then `poll-directory` on subsequent turns.
+Desktop Host prompts for one folder and confirms its permissions. The Linux
+confirmation dialog requires Zenity. A cancelled
+selection grants nothing. Alternatively, administer exact builds locally:
+
+```sh
+rintawa grant-runtime example.patcher backend file-access
+rintawa access folder example.patcher backend "$digest" --modify
+rintawa access list
+rintawa access revoke "$approval_id"
+```
+
+The default is read only. `--modify` adds creation, replacement, renaming and
+nonrecursive deletion. For trusted builds only, `access all-files` requires
+`--trust-this-build` and covers local filesystem roots under the current OS account.
+This includes sensitive application data. Treat unrestricted modification as
+native code trust. There is no elevation or program launcher. Android has no
+directory picker backend here and rejects unrestricted access.
+
+Use `files.roots` to discover opaque IDs. Pass slash-separated relative UTF-8
+paths and an empty path for the root. Links, special files and multiply linked
+files cannot be opened. Page `list-directory` in batches of 1–256 names. Use
+`metadata` and bounded `read-at` calls. To patch a file, use `begin-write`,
+`append` chunks, then `finish` to publish by sibling rename, or `abort`.
+Failed appends invalidate the write. At most 16 writes can be pending per store.
+Access is rechecked on each operation, including publication. Already admitted
+calls can finish. Abandoned temporary files are removed on normal teardown.
+
+Both kinds of resource approval are local to the recipient scope, instance,
+component and exact artifact. A new recipient build needs separate approval.
+The selected Host shell with `runtime-policy-write` can confirm an individual source with
+`runtime-policy.approve-property-source`, review redacted approvals and revoke them
+via `runtime-policy.list-resource-approvals` and `revoke-resource`.
 
 The model is intentionally reduced: one World per database with four tables, no durable
 command ledger or receipts, no event log or replay, no jobs/outbox, and no actor control

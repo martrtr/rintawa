@@ -14,6 +14,7 @@
 mod profile;
 #[cfg(test)]
 mod published_preference_tests;
+mod resource_grants;
 mod reusable_policy;
 mod runtime;
 mod secret_config;
@@ -51,6 +52,7 @@ pub use profile::{
     HostExecutionRequirement, HttpLoopbackOriginGrant, PROFILE_SCHEMA, PreferredProviderSelection,
     RuntimePermissionGrant, SecretReadGrant,
 };
+pub use resource_grants::{ResourceApproval, pick_directory};
 pub use reusable_policy::ReusablePermissionRule;
 pub use runtime::HostRuntime;
 pub use shared_secrets::{ManagedSecretEntry, SecretStorageError};
@@ -259,6 +261,9 @@ impl std::error::Error for HostShutdownFailures {
 /// Errors returned by local host composition operations.
 #[derive(Debug, Error)]
 pub enum HostError {
+    /// Invalid, mismatched, or stale resource approval.
+    #[error("resource approval rejected: {0}")]
+    InvalidResource(&'static str),
     /// Exact artifact is referenced or busy.
     #[error("artifact in use: {0}")]
     ArtifactInUse(String),

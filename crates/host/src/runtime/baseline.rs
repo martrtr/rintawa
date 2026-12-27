@@ -211,7 +211,13 @@ impl HostRuntime {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                self.reconcile_baseline(&home, &profile, &mut watch, confirmed.as_deref())?;
+                let result =
+                    self.reconcile_baseline(&home, &profile, &mut watch, confirmed.as_deref());
+                // Rebind surviving owners even if a replacement failed to start.
+                if self.baseline_runtime.is_none() {
+                    self.start_baseline_data(&home)?;
+                }
+                result?;
                 watch.blocked = false;
                 *access
                     .baseline
@@ -377,6 +383,14 @@ impl HostRuntime {
             .filter(|id| removing.contains(id))
             .cloned()
             .collect();
+        // Drain the writer before unregistering one of its command endpoints.
+        // Unrelated component updates must not interrupt the data service.
+        for id in &retire {
+            if !self.engine.registered_world_schemas(id)?.is_empty() {
+                self.stop_baseline_data()?;
+                break;
+            }
+        }
         for id in retire {
             if let Err(error) = self.engine.unregister_extension_instance(&id) {
                 if matches!(error, EngineError::StopFailed { .. }) {
@@ -423,6 +437,17 @@ impl HostRuntime {
             .collect();
         if !delta.is_empty() {
             start_activations(&mut self.engine, home, profile, &delta, &mut watch.cleanup)?;
+            if self.baseline_runtime.is_some() {
+                for id in &watch.cleanup.started_instances {
+                    if !self.engine.registered_world_schemas(id)?.is_empty() {
+                        let mut candidates = self.started_instances.clone();
+                        candidates.extend_from_slice(&watch.cleanup.started_instances);
+                        super::installed_world_schemas(&self.engine, &candidates)?;
+                        self.stop_baseline_data()?;
+                        break;
+                    }
+                }
+            }
             self.started_instances
                 .append(&mut watch.cleanup.started_instances);
             watch.cleanup.registered_instances.clear();

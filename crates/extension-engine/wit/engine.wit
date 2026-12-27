@@ -92,6 +92,11 @@ interface world-registration {
         message-too-large,
     }
 
+    /// The read policy is not part of the immutable schema. Default is public.
+    enum visibility { public, private }
+    /// Only a property declared by this component in this registration can be changed.
+    set-property-visibility: func(key: string, policy: visibility) -> result<_, error>;
+
     /// Declares one immutable versioned world schema.
     /// Ownership is assigned by the host from the current extension principal.
     register-world-schema: func(
@@ -136,7 +141,7 @@ interface world-system {
     evaluate: func(command-json: string) -> result<string, error>;
 }
 
-/// Ordinary World reads and asynchronous command submission for a world-scoped guest.
+/// Local reads and asynchronous command submission in the active World or Baseline.
 interface world-data {
     use world-system-snapshot.{direction};
     type ticket = u64;
@@ -169,6 +174,37 @@ interface world-data {
     poll: func(ticket: ticket) -> result<ticket-status, error>;
     /// Release the receiver without cancelling an admitted command.
     close: func(ticket: ticket) -> result<_, error>;
+}
+
+/// Host-selected roots, with relative UTF-8 paths separated by /.
+/// Empty path denotes the root. Reads and staged writes use bounded chunks.
+interface files {
+    enum error { access-denied, invalid-request, not-found, already-exists, too-large, unavailable }
+    enum kind { file, directory }
+    record root { id: string, label: string, modify: bool, unrestricted: bool }
+    record info { name: string, kind: kind, size: u64, modified-ms: option<u64> }
+    variant selection { pending, cancelled, granted(string) }
+    request-directory: func(modify: bool) -> result<_, error>;
+    poll-directory: func() -> result<selection, error>;
+    roots: func() -> result<list<root>, error>;
+    metadata: func(id: string, path: string) -> result<info, error>;
+    list-directory: func(id: string, path: string, offset: u32, limit: u32) -> result<list<string>, error>;
+    read-at: func(id: string, path: string, offset: u64, length: u32) -> result<list<u8>, error>;
+    create-directory: func(id: string, path: string) -> result<_, error>;
+    rename: func(id: string, source: string, destination: string) -> result<_, error>;
+    remove: func(id: string, path: string) -> result<_, error>;
+    begin-write: func(id: string, path: string) -> result<u64, error>;
+    append: func(handle: u64, bytes: list<u8>) -> result<_, error>;
+    finish: func(handle: u64) -> result<_, error>;
+    abort: func(handle: u64) -> result<_, error>;
+}
+
+/// Exact, Host-approved sources. No caller-supplied local owner or command authority.
+interface published-properties {
+    use world-data.{error};
+    sources: func() -> result<list<string>, error>;
+    read: func(source: string, items: list<string>, properties: list<string>) -> result<string, error>;
+    find-properties: func(source: string, key: string, after: option<string>, limit: u32) -> result<list<string>, error>;
 }
 
 /// Read-only identity of the component callback currently executing in the Host.
@@ -933,6 +969,17 @@ interface runtime-policy {
     begin-native-action: func(name: string, input: string) -> result<u64, error>;
     poll-native-action: func(ticket: u64) -> result<option<string>, error>;
 
+    /// Selected Host shell with runtime-policy-write. Review and withdraw local
+    /// approvals, including inactive builds. Paths and filesystem identities stay native.
+    /// JSON entries: id, scope, instance, component, artifact, kind, label, modify.
+    list-resource-approvals: func() -> result<string, error>;
+    revoke-resource: func(id: string) -> result<_, error>;
+    /// Selected Host shell with runtime-policy-write, after user confirmation.
+    /// Authorize one source for one exact build. Does not grant runtime permissions.
+    approve-property-source: func(
+        scope: string, instance: string, component: string, artifact: string, source: string
+    ) -> result<string, error>;
+
     /// Managed Host only. Requires the current Host shell and runtime-policy-write.
     record startup-options {
         selected: string,
@@ -1238,6 +1285,8 @@ world plugin {
     import runtime-context;
     import registration;
     import world-registration;
+    import published-properties;
+    import files;
     import world-system-snapshot;
     import world-data;
     import runtime-tasks;
@@ -1297,6 +1346,8 @@ world task-runtime-plugin {
     import runtime-context;
     import registration;
     import world-registration;
+    import published-properties;
+    import files;
     import runtime-tasks;
     import network;
     import http-fetch;
@@ -1327,6 +1378,8 @@ world runtime-provider-plugin {
     import runtime-context;
     import registration;
     import world-registration;
+    import published-properties;
+    import files;
     import runtime-tasks;
     import network;
     import http-fetch;
@@ -1357,6 +1410,8 @@ world runtime-provider-task-plugin {
     import runtime-context;
     import registration;
     import world-registration;
+    import published-properties;
+    import files;
     import runtime-tasks;
     import network;
     import http-fetch;

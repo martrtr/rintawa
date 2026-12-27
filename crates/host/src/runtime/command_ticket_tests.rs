@@ -115,7 +115,7 @@ kind = "runtime"
 target = "rintawa.runtime.wasm-component@1"
 entry = "component.wasm"
 [components.permissions]
-runtime = ["asset-import", "asset-read", "user-resource-import", "user-resource-read"]
+runtime = ["file-access", "scoped-property-read", "asset-import", "asset-read", "user-resource-import", "user-resource-read"]
 "#
         ),
     )?;
@@ -661,5 +661,6 @@ fn test_guest_stop_releases_pending_tickets_without_cancelling_admitted_work() -
 }
 
 mod data_primitive_tests;
+mod resource_tests;
 
 mod lifecycle_budget_tests;

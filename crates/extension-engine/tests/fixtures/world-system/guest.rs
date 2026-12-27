@@ -52,6 +52,18 @@ impl exports::rintawa::engine::guest::Guest for Fixture {
             )
             .unwrap();
         }
+        world_registration::set_property_visibility(
+            "fixture.asset@1",
+            world_registration::Visibility::Private,
+        )
+        .unwrap();
+        assert!(
+            world_registration::set_property_visibility(
+                "other.key@1",
+                world_registration::Visibility::Private
+            )
+            .is_err()
+        );
         for command in [
             "fixture.graph",
             "fixture.set-label",
@@ -400,6 +412,26 @@ impl exports::rintawa::engine::transport_handler::Guest for Fixture {
             }})
         };
         let result = match request["op"].as_str().expect("operation") {
+            "published" => match rintawa::engine::published_properties::find_properties(
+                request["source"].as_str().unwrap(),
+                request["key"].as_str().unwrap(),
+                None,
+                10,
+            ) {
+                Ok(values) => serde_json::json!({"records":values}),
+                Err(e) => error(e),
+            },
+            "published-read" => match rintawa::engine::published_properties::read(
+                request["source"].as_str().unwrap(),
+                &[request["item"].as_str().unwrap().to_owned()],
+                &[request["key"].as_str().unwrap().to_owned()],
+            ) {
+                Ok(value) => serde_json::from_str(&value).unwrap(),
+                Err(e) => error(e),
+            },
+            "files" => {
+                file_operation(&request).unwrap_or_else(|e| serde_json::json!({"error":e.name()}))
+            }
             "resource-fill" => {
                 let size = request["bytes"].as_u64().unwrap() as usize;
                 let count = request["count"].as_u64().unwrap() as usize;
@@ -630,3 +662,68 @@ impl exports::rintawa::engine::transport_handler::Guest for Fixture {
 }
 
 export!(Fixture);
+
+fn file_operation(
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, rintawa::engine::files::Error> {
+    use rintawa::engine::files;
+    use serde_json::json;
+    let root = request["id"].as_str().unwrap_or_default();
+    let path = request["path"].as_str().unwrap_or_default();
+    let handle = request["handle"].as_u64().unwrap_or_default();
+    Ok(match request["action"].as_str().unwrap() {
+        "install-mod" => {
+            let payload: Vec<u8> = serde_json::from_value(request["bytes"].clone()).unwrap();
+            let mut installed = Vec::new();
+            for grant in files::roots()?
+                .into_iter()
+                .filter(|g| g.modify && !g.unrestricted)
+            {
+                let id = &grant.id;
+                for profile in files::list_directory(id, "", 0, 64)? {
+                    let manifest = format!("{profile}/mmc-pack.json");
+                    let bytes = match files::read_at(id, &manifest, 0, 4096) {
+                        Ok(bytes) => bytes,
+                        Err(files::Error::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let pack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    let components = pack["components"].as_array().unwrap();
+                    if !components
+                        .iter()
+                        .any(|c| c["uid"] == "net.minecraft" && c["version"] == "1.21")
+                        || !components
+                            .iter()
+                            .any(|c| c["uid"] == "net.fabricmc.fabric-loader")
+                    {
+                        continue;
+                    }
+                    let mods = format!("{profile}/.minecraft/mods");
+                    match files::create_directory(id, &mods) {
+                        Ok(()) | Err(files::Error::AlreadyExists) => (),
+                        Err(e) => return Err(e),
+                    }
+                    let write = files::begin_write(id, &format!("{mods}/example.jar"))?;
+                    for chunk in payload.chunks(4) {
+                        files::append(write, chunk)?;
+                    }
+                    files::finish(write)?;
+                    installed.push(profile);
+                }
+            }
+            json!(installed)
+        }
+        "roots" => json!(files::roots()?.iter().map(|r| &r.id).collect::<Vec<_>>()),
+        "list" => json!(files::list_directory(root, path, 0, 64)?),
+        "size" => json!(files::metadata(root, path)?.size),
+        "read" => json!(files::read_at(root, path, 1, 3)?),
+        "create" => json!(files::create_directory(root, path)?),
+        "rename" => json!(files::rename(root, path, request["to"].as_str().unwrap())?),
+        "remove" => json!(files::remove(root, path)?),
+        "stage" => json!(files::begin_write(root, path)?),
+        "append" => json!(files::append(handle, b"abc")?),
+        "publish" => json!(files::finish(handle)?),
+        "abort" => json!(files::abort(handle)?),
+        _ => unreachable!(),
+    })
+}

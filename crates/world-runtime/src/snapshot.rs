@@ -1,11 +1,9 @@
 //! Read-only authoritative snapshots for Host and owner-scoped command Systems.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use rintawa_sdk::{
+    contributions::PropertyVisibility,
     types::ExtensionInstanceId,
     world::{ItemId, SchemaKey, WorldId},
 };
@@ -62,10 +60,10 @@ pub struct WorldSnapshot {
 
 #[derive(Debug, Clone)]
 struct SystemPropertyAccess {
-    owner: ExtensionInstanceId,
+    owner: Option<ExtensionInstanceId>,
     // Immutable per-command view; a later Host registration cannot change the
     // authority of an already-running System evaluation.
-    active_owners: Arc<BTreeMap<SchemaKey, (bool, BTreeSet<ExtensionInstanceId>)>>,
+    active_owners: Arc<crate::runtime::PropertyOwnerMap>,
 }
 
 impl WorldSnapshot {
@@ -80,8 +78,8 @@ impl WorldSnapshot {
 
     pub(crate) fn for_system(
         storage: SqliteWorldSnapshot,
-        owner: ExtensionInstanceId,
-        active_owners: Arc<BTreeMap<SchemaKey, (bool, BTreeSet<ExtensionInstanceId>)>>,
+        owner: Option<ExtensionInstanceId>,
+        active_owners: Arc<crate::runtime::PropertyOwnerMap>,
     ) -> Self {
         let world_id = storage.world_id();
         Self {
@@ -94,12 +92,22 @@ impl WorldSnapshot {
         }
     }
 
-    pub(crate) fn permits_property(&self, key: &SchemaKey) -> bool {
+    pub(crate) fn owns_property(&self, key: &SchemaKey) -> bool {
+        self.access.as_ref().is_some_and(|access| {
+            access.active_owners.get(key).is_some_and(|binding| {
+                access
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| binding.members.contains(owner))
+            })
+        })
+    }
+
+    fn permits_property(&self, key: &SchemaKey) -> bool {
         self.access.as_ref().is_none_or(|access| {
-            access
-                .active_owners
-                .get(key)
-                .is_some_and(|(_, owners)| owners.contains(&access.owner))
+            access.active_owners.get(key).is_some_and(|binding| {
+                binding.visibility == PropertyVisibility::Public || self.owns_property(key)
+            })
         })
     }
 
@@ -119,9 +127,7 @@ impl WorldSnapshot {
 
     /// Loads one property value from the pinned snapshot.
     ///
-    /// # Errors
-    ///
-    /// Rejects property keys not owned by the active System's exact instance.
+    /// Rejects unbound keys and private keys outside the owning instance or shared domain.
     /// Trusted native Host snapshots are unrestricted.
     ///
     /// # Errors
@@ -136,6 +142,12 @@ impl WorldSnapshot {
         if !self.permits_property(key) {
             return Err(WorldReadError::PropertyAccessDenied(key.clone()));
         }
+        // A different version under this name may be private. Only its owner
+        // should receive a stale-version diagnostic instead of an absent value.
+        if self.access.is_some() && !self.owns_property(key) {
+            let (_, mut values) = self.storage()?.read(&[item], std::slice::from_ref(key))?;
+            return Ok(values.pop());
+        }
         Ok(self.storage()?.load_property(item, key)?)
     }
 
@@ -143,7 +155,7 @@ impl WorldSnapshot {
     ///
     /// Each requested property key is authorization-checked before SQLite is
     /// touched. A System therefore cannot use missing data as an oracle for a
-    /// property owned by another extension. Trusted native Host snapshots remain
+    /// private property owned by another extension. Trusted native Host snapshots remain
     /// unrestricted and are not suitable for an extension-facing boundary.
     ///
     /// # Errors
@@ -159,7 +171,15 @@ impl WorldSnapshot {
                 return Err(WorldReadError::PropertyAccessDenied(key.clone()));
             }
         }
-        let (items, properties) = self.storage()?.read(items, properties)?;
+        let (mut items, properties) = self.storage()?.read(items, properties)?;
+        // Foreign readers receive only published values, never item existence or relation endpoints.
+        if self
+            .access
+            .as_ref()
+            .is_some_and(|access| access.owner.is_none())
+        {
+            items.clear();
+        }
         Ok(WorldReadBatch::new(items, properties))
     }
 
@@ -179,7 +199,7 @@ impl WorldSnapshot {
 
     /// Finds a bounded keyset page for one active property definition.
     ///
-    /// System snapshots reject foreign property keys before the SQLite query,
+    /// System snapshots reject inaccessible property keys before the SQLite query,
     /// including when no matching item exists. Host snapshots are unrestricted.
     /// Results are bounded by 256 entries and 8 MiB of JSON per page.
     ///
@@ -218,7 +238,7 @@ impl WorldSnapshot {
 
     /// Reads a bounded page of relations adjacent to any supplied item.
     ///
-    /// Graph structure is shared state; property values remain owner-scoped.
+    /// Graph structure is shared state; property values follow their read policy.
     ///
     /// # Errors
     ///

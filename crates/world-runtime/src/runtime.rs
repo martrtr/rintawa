@@ -14,6 +14,7 @@ use std::{
 
 use rintawa_sdk::{
     contracts::ComponentPrincipal,
+    contributions::PropertyVisibility,
     types::ExtensionInstanceId,
     world::{CommandId, SchemaKey, WorldId},
 };
@@ -73,7 +74,13 @@ struct RegisteredSystem {
     owner: ExtensionInstanceId,
 }
 
-type PropertyOwnerMap = BTreeMap<SchemaKey, (bool, BTreeSet<ExtensionInstanceId>)>;
+#[derive(Debug, Clone)]
+pub(crate) struct PropertyBinding {
+    shared: bool,
+    pub(crate) members: BTreeSet<ExtensionInstanceId>,
+    pub(crate) visibility: PropertyVisibility,
+}
+pub(crate) type PropertyOwnerMap = BTreeMap<SchemaKey, PropertyBinding>;
 type SharedPropertyOwners = Arc<Mutex<Arc<PropertyOwnerMap>>>;
 
 /// Builder that binds one storage boundary to its command Systems.
@@ -333,6 +340,27 @@ impl WorldRuntime {
         &self,
         definitions: &[(ExtensionInstanceId, bool, PropertyDefinition)],
     ) -> WorldRuntimeResult<Vec<DefinitionRegistration>> {
+        self.register_visible_properties(
+            &definitions
+                .iter()
+                .map(|(id, shared, def)| {
+                    (id.clone(), *shared, def.clone(), PropertyVisibility::Public)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Registers definitions with their per-activation read policy. All owners
+    /// sharing an exact key must agree. SQLite stores only the schema.
+    pub fn register_visible_properties(
+        &self,
+        definitions: &[(
+            ExtensionInstanceId,
+            bool,
+            PropertyDefinition,
+            PropertyVisibility,
+        )],
+    ) -> WorldRuntimeResult<Vec<DefinitionRegistration>> {
         let mut owners = self
             .property_owners
             .lock()
@@ -343,9 +371,9 @@ impl WorldRuntime {
         // Validate the full batch before publishing any binding.
         let mut name_owners: BTreeMap<_, _> = candidate_owners
             .iter()
-            .map(|(key, owner)| (key.id().clone(), owner.clone()))
+            .map(|(key, owner)| (key.id().clone(), (owner.shared, owner.members.clone())))
             .collect();
-        for (owner, shared, definition) in definitions {
+        for (owner, shared, definition, visibility) in definitions {
             let (mode, members) = name_owners
                 .entry(definition.key().id().clone())
                 .or_insert_with(|| (*shared, BTreeSet::new()));
@@ -360,8 +388,20 @@ impl WorldRuntime {
             members.insert(owner.clone());
             let entry = candidate_owners
                 .entry(definition.key().clone())
-                .or_insert_with(|| (*shared, BTreeSet::new()));
-            entry.1.insert(owner.clone());
+                .or_insert_with(|| PropertyBinding {
+                    shared: *shared,
+                    members: BTreeSet::new(),
+                    visibility: *visibility,
+                });
+            if entry.visibility != *visibility {
+                return Err(WorldError::DefinitionConflict {
+                    key: definition.key().clone(),
+                    existing_owner: format!("{:?}", entry.members),
+                    incoming_owner: owner.to_string(),
+                }
+                .into());
+            }
+            entry.members.insert(owner.clone());
         }
 
         let mut session = self
@@ -369,13 +409,13 @@ impl WorldRuntime {
             .lock()
             .map_err(|_| WorldRuntimeError::RuntimePoisoned)?;
         let mut candidate_session = session.clone();
-        for (_, _, definition) in definitions {
+        for (_, _, definition, _) in definitions {
             candidate_session.register_property(definition.clone())?;
         }
 
         let definitions: Vec<_> = definitions
             .iter()
-            .map(|(_, _, definition)| definition.clone())
+            .map(|(_, _, definition, _)| definition.clone())
             .collect();
         let registrations = self.storage.register_definitions(&definitions)?;
         *session = candidate_session;
@@ -540,6 +580,19 @@ impl WorldRuntimeClient {
     pub fn snapshot_for_instance(
         &self,
         owner: ExtensionInstanceId,
+    ) -> WorldRuntimeResult<WorldSnapshot> {
+        self.scoped_snapshot(Some(owner))
+    }
+
+    /// Captures a read-only view with no local owner identity, including
+    /// when the foreign caller has the same instance name as a local owner.
+    pub fn public_snapshot(&self) -> WorldRuntimeResult<WorldSnapshot> {
+        self.scoped_snapshot(None)
+    }
+
+    fn scoped_snapshot(
+        &self,
+        owner: Option<ExtensionInstanceId>,
     ) -> WorldRuntimeResult<WorldSnapshot> {
         if self
             .sender
@@ -764,8 +817,11 @@ fn process_command(
         .lock()
         .map_err(|_| WorldRuntimeError::RuntimePoisoned)?
         .clone();
-    let snapshot =
-        WorldSnapshot::for_system(storage.snapshot()?, registered.owner.clone(), bindings);
+    let snapshot = WorldSnapshot::for_system(
+        storage.snapshot()?,
+        Some(registered.owner.clone()),
+        bindings,
+    );
     let output = catch_unwind(AssertUnwindSafe(|| {
         registered.system.evaluate(&snapshot, &command)
     }))
@@ -779,7 +835,7 @@ fn process_command(
 
     let command_id = command.id();
     storage
-        .apply_with_property_access(&output, |key| snapshot.permits_property(key))
+        .apply_with_property_access(&output, |key| snapshot.owns_property(key))
         .map_err(|error| match error {
             rintawa_storage::StorageError::World(
                 source @ WorldError::PropertyAccessDenied { .. },

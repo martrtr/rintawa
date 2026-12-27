@@ -53,6 +53,7 @@ use crate::{
 mod asset_read;
 pub(crate) mod budget;
 mod control_plane;
+mod files;
 mod http_request;
 mod network;
 mod package_transfer;
@@ -312,6 +313,9 @@ pub struct WasmHostState {
     world_system_snapshot: Option<WorldSnapshot>,
     world_system_context: Option<ExecutionContext>,
     world_data_access_active: bool,
+    directory_picker: Option<files::Picker>,
+    next_file_write: u64,
+    file_writes: HashMap<u64, files::Staged>,
     world_data_tickets: HashMap<u64, OwnedWorldDataTicket>,
     resource_limits: budget::LinearMemoryLimiter,
     target_readers: usize,
@@ -496,6 +500,9 @@ impl WasmHostState {
             world_system_snapshot: None,
             world_system_context: None,
             world_data_access_active: false,
+            directory_picker: None,
+            next_file_write: 1,
+            file_writes: HashMap::new(),
             world_data_tickets: HashMap::new(),
             resource_limits: budget::LinearMemoryLimiter::new(budget, pair, memory),
             target_readers: 0,
@@ -976,6 +983,13 @@ impl WasmHostState {
             .retain(|_, upload| upload.owner.component() != *owner);
         self.user_resource_uploads
             .retain(|_, upload| upload.owner.component() != *owner);
+        if self.directory_picker.as_ref().is_some_and(|p| {
+            p.owner.instance_id == owner.instance_id.as_str()
+                && p.owner.component_id == owner.component_id.as_str()
+        }) {
+            self.directory_picker = None;
+        }
+        self.file_writes.retain(|_, w| !w.belongs_to(owner));
         self.world_data_tickets
             .retain(|_, ticket| ticket.context.principal.component() != *owner);
         self.active_tasks.retain(|_, task| &task.owner != owner);
@@ -1707,6 +1721,35 @@ impl RegistrationHost for WasmHostState {
 }
 
 impl WorldRegistrationHost for WasmHostState {
+    fn set_property_visibility(
+        &mut self,
+        key: String,
+        policy: bindings::rintawa::engine::world_registration::Visibility,
+    ) -> Result<(), WorldRegistrationError> {
+        use bindings::rintawa::engine::world_registration::Visibility;
+        use rintawa_sdk::contributions::PropertyVisibility;
+        if key.len() > self.max_host_message_bytes {
+            return Err(WorldRegistrationError::MessageTooLarge);
+        }
+        let scope = self
+            .registration_scope
+            .as_mut()
+            .ok_or(WorldRegistrationError::RegistrationNotActive)?;
+        let key = key
+            .parse::<SchemaKey>()
+            .map_err(|_| WorldRegistrationError::InvalidWorldSchema)?;
+        let schema = scope
+            .world_schemas
+            .iter_mut()
+            .find(|s| s.kind() == SchemaKind::Property && s.key() == &key)
+            .ok_or(WorldRegistrationError::InvalidWorldSchema)?;
+        *schema = schema.clone().with_visibility(match policy {
+            Visibility::Public => PropertyVisibility::Public,
+            Visibility::Private => PropertyVisibility::Private,
+        });
+        Ok(())
+    }
+
     fn register_world_schema(
         &mut self,
         id: String,
@@ -1882,6 +1925,80 @@ impl Drop for WorldDataTiming {
                 elapsed_us = started.elapsed().as_micros() as u64,
             );
         }
+    }
+}
+
+impl WasmHostState {
+    fn resource_owner(
+        &self,
+        permission: RuntimePermission,
+    ) -> Result<crate::LivePolicyTarget, WorldDataError> {
+        self.world_data_identity()?;
+        self.runtime_permission_owner(permission)
+            .map_err(|e| match e {
+                RuntimePermissionCheck::Denied => WorldDataError::AccessDenied,
+                RuntimePermissionCheck::Unavailable => WorldDataError::Unavailable,
+            })?;
+        self.attested_target().map_err(map_world_data_error)
+    }
+    fn published_snapshot(&self, source: &str) -> Result<WorldSnapshot, WorldDataError> {
+        let caller = self.resource_owner(RuntimePermission::ScopedPropertyRead)?;
+        self.check_world_data_bytes(source.len())?;
+        self.host_access
+            .runtime_context
+            .published_snapshot(&caller, source)
+            .map_err(map_world_data_error)
+    }
+}
+
+impl bindings::rintawa::engine::published_properties::Host for WasmHostState {
+    fn sources(&mut self) -> Result<Vec<String>, WorldDataError> {
+        let caller = self.resource_owner(RuntimePermission::ScopedPropertyRead)?;
+        let mut sources: Vec<_> = self
+            .host_access
+            .runtime_context
+            .resources(&caller)
+            .map_err(map_world_data_error)?
+            .into_iter()
+            .filter_map(|g| match g.target {
+                crate::ResourceTarget::Properties(scope) => Some(scope),
+                _ => None,
+            })
+            .collect();
+        sources.sort();
+        sources.dedup();
+        self.check_world_data_bytes(sources.iter().map(String::len).sum())?;
+        Ok(sources)
+    }
+    fn read(
+        &mut self,
+        source: String,
+        items: Vec<String>,
+        properties: Vec<String>,
+    ) -> Result<String, WorldDataError> {
+        world_reads::read(
+            &self.published_snapshot(&source)?,
+            items,
+            properties,
+            self.max_host_message_bytes,
+        )
+        .map_err(world_reads::ordinary_error)
+    }
+    fn find_properties(
+        &mut self,
+        source: String,
+        key: String,
+        after: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<String>, WorldDataError> {
+        world_reads::find_properties(
+            &self.published_snapshot(&source)?,
+            key,
+            after,
+            limit,
+            self.max_host_message_bytes,
+        )
+        .map_err(world_reads::ordinary_error)
     }
 }
 

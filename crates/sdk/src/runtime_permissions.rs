@@ -63,6 +63,10 @@ pub enum RuntimePermission {
     RuntimePolicyWrite,
     /// Invoke only separately authorized actions bound to this exact Host component.
     NativeAction,
+    /// Use only separately approved filesystem roots, with their exact rights.
+    FileAccess,
+    /// Read public properties only from additional scopes explicitly approved by the Host.
+    ScopedPropertyRead,
 }
 
 impl fmt::Display for RuntimePermission {
@@ -92,6 +96,8 @@ impl fmt::Display for RuntimePermission {
             Self::CompositionRead => formatter.write_str("composition-read"),
             Self::CompositionWrite => formatter.write_str("composition-write"),
             Self::RuntimePolicyRead => formatter.write_str("runtime-policy-read"),
+            Self::ScopedPropertyRead => formatter.write_str("scoped-property-read"),
+            Self::FileAccess => formatter.write_str("file-access"),
             Self::NativeAction => formatter.write_str("native-action"),
             Self::RuntimePolicyWrite => formatter.write_str("runtime-policy-write"),
         }
@@ -139,6 +145,8 @@ impl FromStr for RuntimePermission {
             "composition-read" => Ok(Self::CompositionRead),
             "composition-write" => Ok(Self::CompositionWrite),
             "runtime-policy-read" => Ok(Self::RuntimePolicyRead),
+            "scoped-property-read" => Ok(Self::ScopedPropertyRead),
+            "file-access" => Ok(Self::FileAccess),
             "native-action" => Ok(Self::NativeAction),
             "runtime-policy-write" => Ok(Self::RuntimePolicyWrite),
             _ => Err(RuntimePermissionParseError(value.to_string())),

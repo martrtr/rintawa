@@ -1490,6 +1490,10 @@ impl WasmHostState {
         if !self.host_access_active {
             return Err(crate::HostAccessError::Rejected);
         }
+        self.attested_target()
+    }
+
+    pub(super) fn attested_target(&self) -> Result<LivePolicyTarget, crate::HostAccessError> {
         let ctx = self.active_execution_context().map_err(|e| match e {
             crate::runtime::wasm::RuntimeContextError::Unavailable => {
                 crate::HostAccessError::Unavailable
@@ -1563,6 +1567,48 @@ impl WasmHostState {
 }
 
 impl RuntimePolicyHost for WasmHostState {
+    fn approve_property_source(
+        &mut self,
+        scope: String,
+        instance: String,
+        component: String,
+        artifact: String,
+        source: String,
+    ) -> Result<String, RuntimePolicyError> {
+        self.policy_shell()?;
+        if scope.len() + instance.len() + component.len() + artifact.len() + source.len()
+            > self.max_host_message_bytes
+        {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.host_access
+            .runtime_policy
+            .approve_property_source(&scope, &instance, &component, &artifact, &source)
+            .map_err(map_runtime_policy_access_error)
+    }
+
+    fn list_resource_approvals(&mut self) -> Result<String, RuntimePolicyError> {
+        self.policy_shell()?;
+        let entries = self
+            .host_access
+            .runtime_policy
+            .list_resource_approvals()
+            .map_err(map_runtime_policy_access_error)?;
+        if entries.len() > self.max_host_message_bytes {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        Ok(entries)
+    }
+    fn revoke_resource(&mut self, id: String) -> Result<(), RuntimePolicyError> {
+        self.policy_shell()?;
+        if id.len() > self.max_host_message_bytes {
+            return Err(RuntimePolicyError::MessageTooLarge);
+        }
+        self.host_access
+            .runtime_policy
+            .revoke_resource(&id)
+            .map_err(map_runtime_policy_access_error)
+    }
     fn native_action_available(&mut self, name: String) -> bool {
         name.len() <= 128
             && self

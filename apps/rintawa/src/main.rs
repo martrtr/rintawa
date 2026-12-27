@@ -1,5 +1,6 @@
 //! Command-line entry point for running and managing a local Rintawa host.
 
+mod access;
 mod launcher;
 mod native_actions;
 mod secret_cli;
@@ -37,6 +38,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Select, inspect or revoke individual filesystem and cross-scope approvals.
+    #[command(subcommand)]
+    Access(access::Action),
     /// Import a local RTW extension and select its exact digest in the baseline profile.
     Install {
         /// Local RTW file.
@@ -238,6 +242,7 @@ fn main() -> Result<()> {
     init_tracing(managed);
     let home = HostHome::open(rintawa_home::resolve(cli.home)?)?;
     match cli.command {
+        Commands::Access(action) => access::run(&home, action),
         Commands::Install { path, disabled } => install(&home, path, disabled),
         Commands::PackageInstall { path } => {
             let result = home.install_package(path)?;
@@ -673,6 +678,29 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn unrestricted_files_require_explicit_trust_and_default_to_read_only() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut args = vec![
+            "rintawa",
+            "access",
+            "all-files",
+            "example",
+            "backend",
+            &digest,
+        ];
+        assert!(Cli::try_parse_from(&args).is_err());
+        args.push("--trust-this-build");
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Commands::Access(access::Action::AllFiles {
+                trust_this_build: true,
+                modify: false,
+                ..
+            })
+        ));
     }
 
     #[test]

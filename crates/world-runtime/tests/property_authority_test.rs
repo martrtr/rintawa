@@ -8,6 +8,7 @@
 
 mod common;
 
+use rintawa_sdk::contributions::PropertyVisibility;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -407,7 +408,12 @@ fn test_should_filter_foreign_properties_from_system_snapshot_enumeration() -> R
     )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
-    runtime.register_property_definitions(&property_bindings(&[foreign]))?;
+    runtime.register_visible_properties(
+        &property_bindings(std::slice::from_ref(&foreign))
+            .into_iter()
+            .map(|(id, shared, definition)| (id, shared, definition, PropertyVisibility::Private))
+            .collect::<Vec<_>>(),
+    )?;
     runtime
         .submit(
             common::target(),
@@ -675,7 +681,12 @@ fn test_should_keep_indexed_search_scoped_to_command_system_owner() -> Result<()
     )?;
     let runtime = builder.start()?;
     activate_fixture_properties(&runtime, &schemas)?;
-    runtime.register_property_definitions(&property_bindings(std::slice::from_ref(&foreign)))?;
+    runtime.register_visible_properties(
+        &property_bindings(std::slice::from_ref(&foreign))
+            .into_iter()
+            .map(|(id, shared, definition)| (id, shared, definition, PropertyVisibility::Private))
+            .collect::<Vec<_>>(),
+    )?;
 
     // Host has an unrestricted snapshot; extension Systems don't.
     assert_eq!(
@@ -1123,10 +1134,25 @@ fn shared_schema_members_share_data_but_commands_require_exact_executor() -> Res
         ExtensionId::new(common::EXTENSION),
         serde_json::json!({"type":"string"}),
     );
-    runtime.register_property_definitions(&[
-        (a.instance_id.clone(), true, shared.clone()),
-        (b.instance_id.clone(), true, shared),
-        (a.instance_id.clone(), false, private),
+    runtime.register_visible_properties(&[
+        (
+            a.instance_id.clone(),
+            true,
+            shared.clone(),
+            PropertyVisibility::Public,
+        ),
+        (
+            b.instance_id.clone(),
+            true,
+            shared,
+            PropertyVisibility::Public,
+        ),
+        (
+            a.instance_id.clone(),
+            false,
+            private,
+            PropertyVisibility::Private,
+        ),
     ])?;
     runtime
         .submit(
@@ -1176,5 +1202,79 @@ fn shared_schema_members_share_data_but_commands_require_exact_executor() -> Res
         &serde_json::json!("from B")
     );
     runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn compatible_replacement_rebinds_read_policy_without_changing_storage() -> Result<()> {
+    let (dir, storage, _) = create_storage()?;
+    let item = ItemId::new();
+    let first = foreign_definition();
+    let next = PropertyDefinition::new(
+        key("foreign.private@2"),
+        ExtensionId::new("foreign.package"),
+        serde_json::json!({"type":"object"}),
+    );
+    let data = serde_json::json!({"value":42});
+    storage.register_definition(&first)?;
+    seed_object_property(&storage, item, first.key().clone(), data.clone())?;
+    drop(storage);
+    for (slot, policy) in [
+        ("original", PropertyVisibility::Public),
+        ("replacement", PropertyVisibility::Public),
+        ("replacement", PropertyVisibility::Private),
+    ] {
+        let storage = SqliteWorldStorage::open(dir.path().join("world.sqlite"))?;
+        let runtime = rintawa_world_runtime::WorldRuntimeBuilder::new(storage).start()?;
+        let owner = ExtensionInstanceId::new(slot);
+        runtime.register_visible_properties(&[
+            (owner.clone(), false, first.clone(), policy),
+            (
+                owner.clone(),
+                false,
+                next.clone(),
+                PropertyVisibility::Public,
+            ),
+        ])?;
+        let client = runtime.client();
+        assert_eq!(
+            client
+                .snapshot_for_instance(owner)?
+                .load_property(item, first.key())?
+                .unwrap()
+                .data(),
+            &data
+        );
+        for reader in [
+            client.snapshot_for_instance(ExtensionInstanceId::new("reader"))?,
+            client.public_snapshot()?,
+        ] {
+            assert!(reader.load_property(item, next.key())?.is_none());
+            assert!(reader.find_properties(next.key(), None, 1)?.is_empty());
+            if policy == PropertyVisibility::Public {
+                assert_eq!(
+                    reader.load_property(item, first.key())?.unwrap().data(),
+                    &data
+                );
+                assert_eq!(reader.find_properties(first.key(), None, 1)?.len(), 1);
+                assert_eq!(reader.properties_of(item)?.len(), 1);
+            } else {
+                assert!(matches!(
+                    reader.load_property(item, first.key()),
+                    Err(WorldReadError::PropertyAccessDenied(_))
+                ));
+                assert!(matches!(
+                    reader.find_properties(first.key(), None, 1),
+                    Err(WorldReadError::PropertyAccessDenied(_))
+                ));
+                assert!(reader.properties_of(item)?.is_empty());
+                assert!(matches!(
+                    reader.read(&[item], &[next.key().clone(), first.key().clone()]),
+                    Err(WorldReadError::PropertyAccessDenied(_))
+                ));
+            }
+        }
+        runtime.shutdown()?;
+    }
     Ok(())
 }

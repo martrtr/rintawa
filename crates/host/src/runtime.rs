@@ -24,7 +24,7 @@ use rintawa_sdk::{
         ComponentPrincipal, ComponentRef, ContractKey, ContractResolutionPolicy, ContractVersion,
         host_shell_contract_key,
     },
-    contributions::WorldSchemaOwnership,
+    contributions::{PropertyVisibility, WorldSchemaOwnership},
     runtime_permissions::RuntimePermission,
     types::{ExtensionId, ExtensionInstanceId, RuntimeScopeId},
     world::{PrincipalId, SchemaKey, WorldId},
@@ -87,6 +87,18 @@ struct WorldSessionRuntimeState {
 #[derive(Default)]
 struct WorldDataRuntimeState {
     worlds: BTreeMap<WorldId, ActiveWorldData>,
+    baseline: Option<ActiveWorldData>,
+}
+
+impl WorldDataRuntimeState {
+    fn active(&self, scope: &RuntimeScopeId) -> HostAccessResult<&ActiveWorldData> {
+        if scope.as_str() == HOST_SCOPE {
+            self.baseline.as_ref()
+        } else {
+            canonical_scope_world_id(scope).and_then(|id| self.worlds.get(&id))
+        }
+        .ok_or(HostAccessError::Unavailable)
+    }
 }
 
 struct ActiveWorldData {
@@ -127,16 +139,11 @@ impl WorldDataRuntimeControl {
     }
 
     fn client(&self, scope: &RuntimeScopeId) -> HostAccessResult<WorldRuntimeClient> {
-        let Some(world_id) = canonical_scope_world_id(scope) else {
-            return Err(HostAccessError::Unavailable);
-        };
-        self.state
+        let state = self
+            .state
             .lock()
-            .map_err(|_| HostAccessError::Unavailable)?
-            .worlds
-            .get(&world_id)
-            .map(|world| world.client.clone())
-            .ok_or(HostAccessError::Unavailable)
+            .map_err(|_| HostAccessError::Unavailable)?;
+        Ok(state.active(scope)?.client.clone())
     }
 
     fn command_client(
@@ -145,17 +152,11 @@ impl WorldDataRuntimeControl {
         owner: &ComponentPrincipal,
         schema: &SchemaKey,
     ) -> HostAccessResult<WorldRuntimeClient> {
-        let Some(world_id) = canonical_scope_world_id(scope) else {
-            return Err(HostAccessError::Unavailable);
-        };
         let state = self
             .state
             .lock()
             .map_err(|_| HostAccessError::Unavailable)?;
-        let world = state
-            .worlds
-            .get(&world_id)
-            .ok_or(HostAccessError::Unavailable)?;
+        let world = state.active(scope)?;
         if !world
             .command_owners
             .get(schema)
@@ -952,6 +953,77 @@ impl LocalHostAccess {
 }
 
 impl RuntimeContextAccess for LocalHostAccess {
+    fn request_directory(
+        &self,
+        caller: &rintawa_extension_engine::LivePolicyTarget,
+        modify: bool,
+    ) -> HostAccessResult<std::sync::mpsc::Receiver<Option<rintawa_extension_engine::DirectoryRoot>>>
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = caller.clone();
+        std::thread::Builder::new()
+            .name("directory-picker".into())
+            .spawn(move || {
+                if let Ok(selection) = crate::pick_directory(
+                    &caller.scope_id,
+                    &caller.instance_id,
+                    &caller.component_id,
+                    &caller.artifact,
+                    modify,
+                ) {
+                    let _ = tx.send(selection);
+                }
+            })
+            .map_err(|_| HostAccessError::Unavailable)?;
+        Ok(rx)
+    }
+    fn approve_directory(
+        &self,
+        caller: &rintawa_extension_engine::LivePolicyTarget,
+        root: rintawa_extension_engine::DirectoryRoot,
+        modify: bool,
+    ) -> HostAccessResult<String> {
+        self.home()?
+            .approve_resource(
+                &RuntimeScopeId::new(&caller.scope_id),
+                &rintawa_sdk::contracts::ComponentRef::new(
+                    rintawa_sdk::types::ExtensionInstanceId::new(&caller.instance_id),
+                    caller.component_id.as_str(),
+                ),
+                &caller
+                    .artifact
+                    .parse()
+                    .map_err(|_| HostAccessError::Rejected)?,
+                rintawa_extension_engine::ResourceTarget::Directory { root, modify },
+            )
+            .map_err(|_| HostAccessError::Rejected)
+    }
+
+    fn resources(
+        &self,
+        caller: &rintawa_extension_engine::LivePolicyTarget,
+    ) -> HostAccessResult<Vec<rintawa_extension_engine::ResourceGrant>> {
+        crate::resource_grants::for_caller(&self.home_root, caller)
+            .map_err(|_| HostAccessError::Unavailable)
+    }
+
+    fn published_snapshot(
+        &self,
+        caller: &rintawa_extension_engine::LivePolicyTarget,
+        source: &str,
+    ) -> HostAccessResult<WorldSnapshot> {
+        let granted = self.resources(caller)?.into_iter().any(|grant| {
+            matches!(grant.target, rintawa_extension_engine::ResourceTarget::Properties(scope) if scope == source)
+        });
+        if source == caller.scope_id || !granted {
+            return Err(HostAccessError::Rejected);
+        }
+        self.world_data
+            .client(&RuntimeScopeId::new(source))?
+            .public_snapshot()
+            .map_err(|_| HostAccessError::Unavailable)
+    }
+
     fn native_actions(&self) -> Option<&dyn rintawa_extension_engine::NativeActionAccess> {
         self.actions.as_deref()
     }
@@ -1715,6 +1787,34 @@ fn inspect_runtime_artifact(
 }
 
 impl RuntimePolicyAccess for LocalHostAccess {
+    fn approve_property_source(
+        &self,
+        scope: &str,
+        instance: &str,
+        component: &str,
+        artifact: &str,
+        source: &str,
+    ) -> HostAccessResult<String> {
+        self.home()?
+            .approve_resource(
+                &RuntimeScopeId::new(scope),
+                &ComponentRef::new(instance, component),
+                &artifact
+                    .parse()
+                    .map_err(|_| HostAccessError::InvalidDigest)?,
+                rintawa_extension_engine::ResourceTarget::Properties(source.to_owned()),
+            )
+            .map_err(map_host_access_error)
+    }
+
+    fn list_resource_approvals(&self) -> HostAccessResult<String> {
+        crate::resource_grants::settings_json(&self.home()?).map_err(map_host_access_error)
+    }
+    fn revoke_resource(&self, id: &str) -> HostAccessResult<()> {
+        self.home()?
+            .revoke_resource(id)
+            .map_err(map_host_access_error)
+    }
     fn live_component_policy(
         &self,
         scope: &str,
@@ -2330,6 +2430,7 @@ struct WorldActivationPreparation {
 
 /// Running host composition containing baseline extensions and active worlds.
 pub struct HostRuntime {
+    baseline_runtime: Option<WorldRuntime>,
     baseline_watch: Option<baseline::BaselineWatch>,
     baseline_artifacts: BTreeMap<String, ArtifactDigest>,
     // Active worlds are declared before the Engine so implicit field drop also
@@ -2632,7 +2733,8 @@ impl HostRuntime {
             })));
         }
 
-        Ok(Self {
+        let mut host = Self {
+            baseline_runtime: None,
             baseline_watch: Some(baseline::BaselineWatch::new(home, &profile)),
             baseline_artifacts: profile
                 .activations
@@ -2655,7 +2757,50 @@ impl HostRuntime {
             host_access: Some(access),
             world_data,
             _runtime_lease: Some(runtime_lease),
-        })
+        };
+        if let Err(error) = host.start_baseline_data(home) {
+            host.shutdown()?;
+            return Err(error);
+        }
+        Ok(host)
+    }
+
+    fn start_baseline_data(&mut self, home: &HostHome) -> HostResult<()> {
+        let schemas = installed_world_schemas(&self.engine, &self.started_instances)?;
+        if schemas.is_empty() {
+            return Ok(());
+        }
+        let path = home.root().join("baseline.sqlite");
+        let storage = if path.try_exists()? {
+            rintawa_storage::SqliteWorldStorage::open(path)?
+        } else {
+            rintawa_storage::SqliteWorldStorage::create(path, WorldId::new())?
+        };
+        let parts = prepare_scope_runtime(&self.engine, storage, schemas)?;
+        let data = ActiveWorldData {
+            client: parts.runtime.client(),
+            command_owners: parts.command_owners,
+        };
+        self.world_data
+            .state
+            .lock()
+            .map_err(|_| HostError::WorldSessionControlUnavailable)?
+            .baseline = Some(data);
+        self.baseline_runtime = Some(parts.runtime);
+        Ok(())
+    }
+
+    fn stop_baseline_data(&mut self) -> HostResult<()> {
+        self.world_data
+            .state
+            .lock()
+            .map_err(|_| HostError::WorldSessionControlUnavailable)?
+            .baseline = None;
+        if let Some(runtime) = self.baseline_runtime.as_mut() {
+            runtime.shutdown_timeout(Duration::from_secs(5))?;
+            self.baseline_runtime = None;
+        }
+        Ok(())
     }
 
     /// Returns the selected active provider of the platform Host Shell role.
@@ -3159,6 +3304,7 @@ impl HostRuntime {
         }
         // Baseline providers remain available while any World still drains.
         if self.active_worlds.is_empty() && self.pending_world_cleanup.is_empty() {
+            self.stop_baseline_data()?;
             if let Some(watch) = &mut self.baseline_watch {
                 cleanup_failures.extend(watch.cleanup.cleanup(&mut self.engine));
             }
@@ -3343,6 +3489,14 @@ fn prepare_world_runtime(
 ) -> HostResult<ActiveWorldRuntimeParts> {
     let storage = home.open_world_storage(world_id)?;
     let schemas = installed_world_schemas(&host.engine, instance_ids)?;
+    prepare_scope_runtime(&host.engine, storage, schemas)
+}
+
+fn prepare_scope_runtime(
+    engine: &ExtensionEngine,
+    storage: rintawa_storage::SqliteWorldStorage,
+    schemas: Vec<InstalledWorldSchema>,
+) -> HostResult<ActiveWorldRuntimeParts> {
     let property_definitions: Vec<_> = schemas
         .iter()
         .filter(|schema| schema.kind == SchemaKind::Property)
@@ -3355,6 +3509,7 @@ fn prepare_world_runtime(
                     schema.owner.clone(),
                     schema.definition.clone(),
                 ),
+                schema.visibility,
             )
         })
         .collect();
@@ -3379,12 +3534,12 @@ fn prepare_world_runtime(
         .iter()
         .filter(|schema| schema.kind == SchemaKind::Command)
     {
-        let target = host.engine.active_component_principal(&schema.declarer)?;
+        let target = engine.active_component_principal(&schema.declarer)?;
         command_owners
             .entry(schema.key.clone())
             .or_default()
             .insert(target.clone());
-        let endpoint = host.engine.world_system_endpoint(&schema.declarer)?;
+        let endpoint = engine.world_system_endpoint(&schema.declarer)?;
         builder.register_system(
             target,
             WasmWorldSystem {
@@ -3394,7 +3549,7 @@ fn prepare_world_runtime(
         )?;
     }
     let runtime = builder.start()?;
-    runtime.register_property_definitions(&property_definitions)?;
+    runtime.register_visible_properties(&property_definitions)?;
 
     Ok(ActiveWorldRuntimeParts {
         runtime,
@@ -3690,6 +3845,7 @@ struct InstalledWorldSchema {
     owner: ExtensionId,
     declarer: ComponentRef,
     shared: bool,
+    visibility: PropertyVisibility,
     authority_tag: String,
     definition: serde_json::Value,
 }
@@ -3739,6 +3895,7 @@ fn installed_world_schemas(
                 owner: registered.extension_id().clone(),
                 declarer: ComponentRef::new(instance_id.clone(), registered.component_id().clone()),
                 shared,
+                visibility: contribution.visibility(),
                 authority_tag,
                 definition,
             });
@@ -3779,6 +3936,7 @@ fn installed_world_schemas(
     for adjacent in schemas.windows(2) {
         if adjacent[0].key == adjacent[1].key
             && (adjacent[0].authority_tag != adjacent[1].authority_tag
+                || adjacent[0].visibility != adjacent[1].visibility
                 || adjacent[0].kind != adjacent[1].kind
                 || adjacent[0].definition != adjacent[1].definition
                 || (!adjacent[0].shared && adjacent[0].declarer != adjacent[1].declarer))
@@ -4578,6 +4736,7 @@ runtime = ["http-request", "background-task"]
 
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -4669,6 +4828,7 @@ runtime = ["http-request", "background-task"]
 
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -5011,11 +5171,14 @@ runtime = ["http-request", "background-task"]
                 // Another component in the exact same instance shares property authority.
                 components.push(Box::new(WorldSchemaComponent {
                     id: ComponentId::new("schema-owner"),
-                    schemas: vec![WorldSchemaContribution::new(
-                        property.clone(),
-                        SchemaKind::Property,
-                        r#"{"type":"integer"}"#,
-                    )],
+                    schemas: vec![
+                        WorldSchemaContribution::new(
+                            property.clone(),
+                            SchemaKind::Property,
+                            r#"{"type":"integer"}"#,
+                        )
+                        .with_visibility(PropertyVisibility::Private),
+                    ],
                 }));
             }
             engine.register_extension_instance(
@@ -5028,6 +5191,7 @@ runtime = ["http-request", "background-task"]
         }
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -5174,6 +5338,7 @@ runtime = ["http-request", "background-task"]
 
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -5205,12 +5370,12 @@ runtime = ["http-request", "background-task"]
         assert!(
             first
                 .load_property(item, &"rintawa.test.second-property@1".parse()?)
-                .is_err()
+                .is_ok()
         );
         assert!(
             second
                 .load_property(item, &"rintawa.test.first-property@1".parse()?)
-                .is_err()
+                .is_ok()
         );
         parts.runtime.shutdown()?;
         host.shutdown()?;
@@ -5251,6 +5416,7 @@ runtime = ["http-request", "background-task"]
 
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),
@@ -5305,6 +5471,7 @@ runtime = ["http-request", "background-task"]
 
         let mut host = HostRuntime {
             _runtime_lease: None,
+            baseline_runtime: None,
             baseline_watch: None,
             baseline_artifacts: BTreeMap::new(),
             active_worlds: BTreeMap::new(),

@@ -47,6 +47,17 @@ Host binds schema ownership from installed artifacts. Exclusive ownership is the
 default; matching verified artifact/component copies may explicitly share a data
 domain. Shared properties have no per-copy row isolation.
 
+Active owners choose public (default) or private reads independently of the
+stored schema. Other components can read public keys in their scope. Writes
+and cascading deletions still require ownership. Baseline uses a separate
+local database when components register data schemas. A separate approval
+per source enables public property queries against an active World or Baseline.
+
+Folder and cross-scope grants are local to an exact recipient build, component,
+instance and scope. They are checked in addition to runtime permissions and
+excluded from templates. See [SDK resource access](../crates/sdk/README.md#reading-another-scope)
+for the WASM calls and local administration commands.
+
 A command targets an exact component activation. The World writer evaluates its
 System against a scoped snapshot, validates the proposed changes and commits one
 SQLite transaction. Queue admission and commit are separate results. Command tickets
