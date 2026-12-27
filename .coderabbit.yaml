@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+tone_instructions: "Prioritize actionable correctness findings. Identify the affected callers, the failure scenario, and a focused regression check."
+reviews:
+  profile: chill
+  auto_approvals:
+    enabled: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - '^dev$'
+    auto_pause_after_reviewed_commits: 0
+  path_instructions:
+    - path: 'crates/**'
+      instructions: |
+        Check public contracts, Host and WASM isolation, scope enforcement, and
+        resource cleanup on failure or concurrent lifecycle changes. Flag coupling
+        to specific extensions. For persistence changes, check atomicity and recovery.
+    - path: 'apps/**'
+      instructions: |
+        Check affected launchers for consistent behavior across supported platforms.
+        Review startup, restart, and updater failures for safe recovery.
