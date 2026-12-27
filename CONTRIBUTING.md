@@ -34,8 +34,8 @@ If you already use nix-direnv, run `direnv allow` once for automatic entry.
 Install the native build and check tools for your platform:
 
 - **Ubuntu, Debian, or Ubuntu under WSL2** — run
-  `sudo apt install build-essential git curl python3 lld`.
-- **Fedora** — run `sudo dnf install gcc gcc-c++ make git curl python3 lld`.
+  `sudo apt install build-essential git curl python3 lld pkg-config libwayland-dev`.
+- **Fedora** — run `sudo dnf install gcc gcc-c++ make git curl python3 lld pkgconf-pkg-config wayland-devel`.
 - **macOS** — install the compiler and Git with `xcode-select --install`.
   With Homebrew, run `brew install bash python lld` and ensure
   `$(brew --prefix)/bin` is on your PATH before `/bin`. The checks use Bash 4 or newer.

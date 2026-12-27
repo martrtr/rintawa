@@ -31,7 +31,7 @@
         {
           default = pkgs.mkShell {
             packages = [ rustToolchain pkgs.lld pkgs.git pkgs.python3 pkgs.curl pkgs.bash ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.jq pkgs.openssl pkgs.util-linux ];
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.jq pkgs.openssl pkgs.util-linux pkgs.pkg-config pkgs.wayland ];
           };
         });
     };
