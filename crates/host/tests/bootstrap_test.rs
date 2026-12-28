@@ -788,6 +788,97 @@ fn test_should_activate_same_exact_rtw_in_independent_world_overlays() -> anyhow
 }
 
 #[test]
+fn different_world_builds_remain_isolated_during_update() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = build_task_runtime(root.path(), true)?;
+    let home = HostHome::open(root.path().join("home"))?;
+    let build_a = home
+        .import_rtw_bytes(&fs::read(artifact)?)?
+        .digest()
+        .clone();
+    let source = root.path().join("task-runtime-source-requested");
+    let manifest_path = source.join("manifest.toml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    let build_version = |version: &str| -> anyhow::Result<_> {
+        fs::write(&manifest_path, manifest.replace("0.1.0", version))?;
+        let archive = root.path().join(format!("task-runtime-{version}.rtw"));
+        pack_directory(&source, &archive, RtwLimits::default())?;
+        Ok(home.import_rtw_bytes(&fs::read(archive)?)?.digest().clone())
+    };
+    let build_b = build_version("0.2.0")?;
+    let build_update = build_version("0.3.0")?;
+    assert!(build_a != build_b && build_a != build_update && build_b != build_update);
+
+    let world_a = home.create_world()?.id;
+    let world_b = home.create_world()?.id;
+    let selection_a = home.select_world_stored_rtw(world_a, &build_a, Some(true))?;
+    let selection_b = home.select_world_stored_rtw(world_b, &build_b, Some(true))?;
+    assert_eq!(selection_a.subject, selection_b.subject);
+    assert_ne!(selection_a.instance_id, selection_b.instance_id);
+    let owner_a = ComponentRef::new(selection_a.instance_id.clone(), "runtime");
+    let owner_b = ComponentRef::new(selection_b.instance_id.clone(), "runtime");
+    for (selection, owner) in [(&selection_a, &owner_a), (&selection_b, &owner_b)] {
+        home.grant_runtime_permission(
+            selection.scope_id.clone(),
+            owner.clone(),
+            RuntimePermission::BackgroundTask,
+        )?;
+    }
+
+    let mut runtime = HostRuntime::start(&home)?;
+    runtime.activate_world(&home, world_a)?;
+    runtime.activate_world(&home, world_b)?;
+    let live_a = |runtime: &HostRuntime| {
+        runtime
+            .secret_consumer_target(&selection_a.scope_id, &owner_a)
+            .expect("World A should expose a live verified component")
+    };
+    let live_b = |runtime: &HostRuntime| {
+        runtime
+            .secret_consumer_target(&selection_b.scope_id, &owner_b)
+            .expect("World B should expose a live verified component")
+    };
+    let running_a = live_a(&runtime);
+    let running_b = live_b(&runtime);
+    assert_eq!(running_a.artifact, build_a.to_string());
+    assert_eq!(running_b.artifact, build_b.to_string());
+
+    runtime.deactivate_world(world_a)?;
+    assert!(!runtime.is_world_active(world_a));
+    assert!(runtime.active_component_principal(&owner_a).is_err());
+    let updated = runtime.configure_world_activation_group(
+        &home,
+        world_a,
+        &[WorldActivationEdit {
+            subject: selection_a.subject.clone(),
+            slot: None,
+            expected: Some(WorldActivationExpectation {
+                instance_id: selection_a.instance_id.clone(),
+                artifact: build_a,
+                enabled: true,
+            }),
+            selection: Some((build_update.clone(), true)),
+        }],
+    )?;
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].instance_id, selection_a.instance_id);
+    assert_eq!(updated[0].artifact, build_update);
+    assert_eq!(live_b(&runtime), running_b);
+
+    runtime.activate_world(&home, world_a)?;
+    let restarted_a = live_a(&runtime);
+    assert_eq!(restarted_a.artifact, build_update.to_string());
+    assert_eq!(restarted_a.instance_id, running_a.instance_id);
+    assert_ne!(restarted_a.activation, running_a.activation);
+    assert!(runtime.is_world_active(world_b));
+    assert_eq!(live_b(&runtime), running_b);
+    assert_eq!(home.list_world_activations(world_b)?, vec![selection_b]);
+
+    runtime.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn test_should_reject_cross_world_preferred_provider_identity() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let artifact = build_task_runtime(root.path(), false)?;
