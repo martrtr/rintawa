@@ -542,7 +542,8 @@ impl ExtensionEngine {
     /// The returned native job owns no guest state, permission grants, or World
     /// resources and can run outside the cooperative runtime pump.
     /// # Errors
-    /// Returns compiler initialization errors; the job returns artifact or compilation errors.
+    /// Returns compiler initialization errors; the job returns artifact, compilation,
+    /// or built-in WASM import-binding errors without executing guest code.
     pub fn wasm_precompile_job(
         &self,
         store_root: std::path::PathBuf,

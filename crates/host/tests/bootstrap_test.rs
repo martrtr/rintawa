@@ -220,6 +220,58 @@ fn build_http_runtime(root: &std::path::Path) -> anyhow::Result<std::path::PathB
     Ok(artifact)
 }
 
+#[test]
+fn host_selection_rejects_missing_wasm_import_before_saving() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let valid = build_task_runtime(root.path(), true)?;
+    let source = root.path().join("task-runtime-source-requested");
+    let incompatible = root.path().join("missing-host-import.rtw");
+    fs::write(
+        source.join("task.wasm"),
+        r#"(component (import "missing-host-function" (func)))"#,
+    )?;
+    pack_directory(&source, &incompatible, RtwLimits::default())?;
+    let home = HostHome::open(root.path().join("home"))?;
+    // A broken optional cache must neither prevent a valid install nor skip linking.
+    #[cfg(target_os = "linux")]
+    fs::write(home.root().join(".wasmtime-cache"), b"unavailable")?;
+    let active = home.install_local_rtw(&valid, Some(true))?.activation;
+    home.grant_runtime_permission(
+        RuntimeScopeId::new(HOST_SCOPE),
+        ComponentRef::new(active.instance_id.clone(), "runtime"),
+        RuntimePermission::BackgroundTask,
+    )?;
+    let digest = home
+        .import_rtw_bytes(&fs::read(incompatible)?)?
+        .digest()
+        .clone();
+    let profile_path = root
+        .path()
+        .join("home/profiles")
+        .join(rintawa_host::BASELINE_PROFILE_FILE);
+    let before = fs::read(&profile_path)?;
+    let error = home.select_stored_rtw(&digest, None).unwrap_err();
+    assert!(
+        error.to_string().contains("missing-host-function"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&profile_path)?, before);
+    assert_eq!(home.list_activations()?[0].digest, active.digest);
+
+    // Disabling, staging and removal remain available for recovery.
+    home.set_enabled(&active.subject, false)?;
+    home.select_stored_rtw(&digest, None)?;
+    let disabled = fs::read(&profile_path)?;
+    assert!(home.set_enabled(&active.subject, true).is_err());
+    assert_eq!(fs::read(&profile_path)?, disabled);
+    assert!(!home.list_activations()?[0].enabled);
+    home.remove_activation(&active.subject)?;
+    assert!(home.list_activations()?.is_empty());
+    home.select_stored_rtw(&active.digest, Some(true))?;
+    assert_eq!(home.list_activations()?[0].digest, active.digest);
+    Ok(())
+}
+
 fn build_target_dependent(root: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     let source = root.join("target-dependent-source");
     fs::create_dir_all(&source)?;

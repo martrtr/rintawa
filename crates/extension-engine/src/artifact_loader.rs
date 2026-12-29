@@ -210,7 +210,16 @@ impl RtwExtensionLoader {
                 let mut source = RtwComponentSource::new(&mut archive, &manifest_path);
                 let artifact_path = source.resolve_component_entry(entry)?;
                 let bytes = source.read(&artifact_path)?;
-                compiler.precompile(&descriptor.id, &bytes)?;
+                compiler.precompile(&descriptor.id, &bytes).inspect_err(|error| {
+                    // The guest-facing selection API only reports a rejection. Keep
+                    // bounded, escaped diagnostics on the native side.
+                    let reason = match error {
+                        EngineError::WasmRuntime(source) => format!("{source:#}"),
+                        other => other.to_string(),
+                    };
+                    tracing::warn!(%digest, extension = %manifest.id, component = %descriptor.id,
+                        reason = ?reason.chars().take(512).collect::<String>(), "WASM preflight failed");
+                })?;
             }
         }
         Ok(())

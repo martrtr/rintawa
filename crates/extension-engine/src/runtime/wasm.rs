@@ -2566,7 +2566,8 @@ impl WasmCompiler {
             });
         }
         let started = Instant::now();
-        let (_, cache_hit) = self.compile(bytes)?;
+        let (component, cache_hit) = self.compile(bytes)?;
+        component_linker(&self.engine)?.instantiate_pre(&component)?;
         tracing::trace!(target: "rintawa_world_start_timing", stage="wasm_precompile", component=%id, cache_hit, elapsed_us=started.elapsed().as_micros() as u64);
         Ok(())
     }
@@ -2602,6 +2603,12 @@ impl WasmCompiler {
     }
 }
 
+fn component_linker(engine: &Engine) -> EngineResult<Linker<WasmHostState>> {
+    let mut linker = Linker::new(engine);
+    Plugin::add_to_linker(&mut linker, |state: &mut WasmHostState| state)?;
+    Ok(linker)
+}
+
 #[cfg(test)]
 #[test]
 fn compiled_cache_reuses_only_successful_identical_bytes() {
@@ -2611,6 +2618,31 @@ fn compiled_cache_reuses_only_successful_identical_bytes() {
     assert!(!compiler.compile(b"(component (core module))").unwrap().1);
     assert!(compiler.compile(b"invalid wasm").is_err());
     assert_eq!(compiler.entries.lock().unwrap().len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn precompile_checks_imports_even_for_cached_components() {
+    let compiler = WasmCompiler::new().unwrap();
+    let id = ComponentId::new("probe");
+    // Instantiating this component would run its trapping start function.
+    let compatible = b"(component
+        (core module $m (func $trap unreachable) (start $trap))
+        (core instance (instantiate $m)))";
+    compiler.precompile(&id, compatible).unwrap();
+    compiler.precompile(&id, compatible).unwrap();
+
+    let incompatible = b"(component (import \"missing-host-function\" (func)))";
+    assert!(!compiler.compile(incompatible).unwrap().1);
+    for _ in 0..2 {
+        assert!(
+            compiler
+                .precompile(&id, incompatible)
+                .unwrap_err()
+                .to_string()
+                .contains("missing-host-function")
+        );
+    }
 }
 
 /// The engine manager for compiled WebAssembly components.
@@ -2760,9 +2792,7 @@ impl WasmRuntimeEngine {
             .component_type()
             .get_export(&self.engine, WORLD_SYSTEM_EXPORT_NAME)
             .is_some();
-        let mut linker = Linker::new(&self.engine);
-
-        Plugin::add_to_linker(&mut linker, |state: &mut WasmHostState| state)?;
+        let linker = component_linker(&self.engine)?;
 
         let world_system_active = Arc::new(AtomicBool::new(false));
         Ok(WasmComponent {

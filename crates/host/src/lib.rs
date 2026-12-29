@@ -1018,6 +1018,7 @@ impl HostHome {
     ///
     /// Existing activations keep their enabled state unless `enabled` explicitly
     /// overrides it. New activations default to enabled.
+    /// A failed WASM import check leaves the artifact stored and the profile unchanged.
     pub fn install_local_rtw(
         &self,
         source: impl AsRef<Path>,
@@ -1052,6 +1053,7 @@ impl HostHome {
     /// Selects one already-stored exact RTW artifact in the baseline profile.
     ///
     /// Existing selections preserve their enabled state unless `enabled` overrides it.
+    /// Newly active builds must link their built-in WASM components before saving.
     pub fn select_stored_rtw(
         &self,
         digest: &ArtifactDigest,
@@ -1154,6 +1156,7 @@ impl HostHome {
         let _profile_lock = self.lock_composition_scope(&scope)?;
         let mut candidate = self.load_composition_for_scope_locked(&scope)?;
         let mut edited = std::collections::HashSet::new();
+        let mut host_wasm = Vec::new();
         for (edit, grants) in edits {
             if edit
                 .slot
@@ -1206,6 +1209,14 @@ impl HostHome {
                         return Err(HostError::InvalidTemplate(
                             "activation artifact declares another package".into(),
                         ));
+                    }
+                    if scope.as_str() == HOST_SCOPE
+                        && *enabled
+                        && existing
+                            .as_ref()
+                            .is_none_or(|old| !old.enabled || old.artifact != *digest)
+                    {
+                        host_wasm.push(digest.clone());
                     }
                     let instance_id = existing.map_or_else(
                         || {
@@ -1288,6 +1299,8 @@ impl HostHome {
         }
         candidate.validate_scope(&scope)?;
         candidate.validate()?;
+        // The callback may already persist dependent Worlds' exact requirements.
+        self.preflight_wasm_artifacts(host_wasm)?;
         preflight(&candidate)?;
         self.save_composition_for_scope(&scope, &candidate)?;
         Ok(candidate.activations)
@@ -1320,22 +1333,18 @@ impl HostHome {
         let manifest =
             RtwExtensionLoader::new().read_stored_manifest(&engine, &self.store, digest)?;
         let composition_scope = self.persisted_composition_scope(&scope_id)?;
-        // Native CLI installation and direct selection of a previously imported
-        // exact extension use the same preparation path as package transfers.
-        self.prepare_wasm_artifacts([digest.clone()]);
         let mut profile = self.load_composition_for_scope_locked(&scope_id)?;
         let subject = manifest.id.to_string();
+        let existing = profile.activations.iter().find(|activation| {
+            activation.scope_id == scope_id
+                && activation.subject == subject
+                && activation.slot.is_none()
+        });
+        let already_active = existing.is_some_and(|old| old.enabled && old.artifact == *digest);
         let instance_id = match composition_scope {
             PersistedCompositionScope::Baseline => ExtensionInstanceId::new(subject.clone()),
             PersistedCompositionScope::DefaultWorld | PersistedCompositionScope::World(_) => {
-                profile
-                    .activations
-                    .iter()
-                    .find(|activation| {
-                        activation.scope_id == scope_id
-                            && activation.subject == subject
-                            && activation.slot.is_none()
-                    })
+                existing
                     .map(|activation| activation.instance_id.clone())
                     .unwrap_or_else(|| ExtensionInstanceId::new(Uuid::now_v7().to_string()))
             }
@@ -1352,6 +1361,14 @@ impl HostHome {
             },
             enabled,
         );
+        if matches!(composition_scope, PersistedCompositionScope::Baseline)
+            && enabled
+            && !already_active
+        {
+            self.preflight_wasm_artifacts(vec![digest.clone()])?;
+        } else {
+            self.prepare_wasm_artifacts([digest.clone()]);
+        }
         profile.runtime_permissions.retain(|grant| {
             if grant.scope_id != scope_id || grant.instance_id != instance_id {
                 return true;
@@ -1474,6 +1491,7 @@ impl HostHome {
     }
 
     /// Changes the baseline enabled state for one handler-defined activation subject.
+    /// Enabling checks WASM imports before saving. Disabling remains available for recovery.
     pub fn set_enabled(&self, subject: &str, enabled: bool) -> HostResult<()> {
         self.set_enabled_in_scope(&RuntimeScopeId::new(HOST_SCOPE), subject, enabled)
     }
@@ -1621,7 +1639,11 @@ impl HostHome {
             None
         };
         profile.set_enabled(subject, enabled)?;
-        self.prepare_wasm_artifacts(prepare);
+        if scope_id.as_str() == HOST_SCOPE {
+            self.preflight_wasm_artifacts(prepare.into_iter().collect())?;
+        } else {
+            self.prepare_wasm_artifacts(prepare);
+        }
         self.save_composition_for_scope(scope_id, &profile)
     }
 

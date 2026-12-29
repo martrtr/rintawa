@@ -2469,28 +2469,32 @@ pub struct HostRuntime {
 }
 
 impl HostHome {
-    // Best-effort preparation at package installation/selection, never a new
-    // authority or prerequisite for activation. Only exact stored extensions.
+    // A cache miss may slow a check down, but must never decide compatibility.
+    fn preflight_engine(&self) -> ExtensionEngine {
+        #[allow(unused_mut)]
+        let mut engine = ExtensionEngine::new();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Err(error) = configure_local_wasm_cache(&mut engine, self) {
+            tracing::warn!(%error, "WASM compilation disk cache unavailable during preflight");
+        }
+        engine
+    }
+
+    pub(crate) fn preflight_wasm_artifacts(&self, digests: Vec<ArtifactDigest>) -> HostResult<()> {
+        if !digests.is_empty() {
+            let job = self
+                .preflight_engine()
+                .wasm_precompile_job(self.artifact_store().root().to_owned(), digests)?;
+            job()?;
+        }
+        Ok(())
+    }
+
+    // Staging packages and preparing World artifacts remain best-effort.
     pub(crate) fn prepare_wasm_artifacts(&self, digests: impl IntoIterator<Item = ArtifactDigest>) {
         #[cfg(target_os = "linux")]
-        {
-            let digests: BTreeSet<_> = digests.into_iter().collect();
-            if digests.is_empty() {
-                return;
-            }
-            let result = (|| -> HostResult<()> {
-                let mut engine = ExtensionEngine::new();
-                configure_local_wasm_cache(&mut engine, self)?;
-                let job = engine.wasm_precompile_job(
-                    self.artifact_store().root().to_owned(),
-                    digests.into_iter().collect(),
-                )?;
-                job()?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                tracing::warn!(%error, "WASM preparation unavailable; activation can compile on demand");
-            }
+        if let Err(error) = self.preflight_wasm_artifacts(digests.into_iter().collect()) {
+            tracing::warn!(%error, "WASM preparation unavailable; activation can compile on demand");
         }
         #[cfg(not(target_os = "linux"))]
         let _ = digests;
@@ -3356,13 +3360,7 @@ pub(crate) fn preflight_world_composition(
     profile: &CompositionProfile,
     world_id: WorldId,
 ) -> HostResult<()> {
-    #[allow(unused_mut)]
-    let mut engine = ExtensionEngine::new();
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(error) = configure_local_wasm_cache(&mut engine, home) {
-        tracing::warn!(%error, "WASM compilation disk cache unavailable during preflight");
-    }
-    preflight_world_composition_with_engine(home, profile, world_id, engine)
+    preflight_world_composition_with_engine(home, profile, world_id, home.preflight_engine())
 }
 
 fn preflight_world_composition_with_engine(
@@ -4216,6 +4214,13 @@ runtime = ["http-request", "background-task"]
         let next = pack("next.rtw")?;
         std::fs::write(&manifest, text.replace("backend", "renamed"))?;
         let bad = pack("bad.rtw")?;
+        std::fs::write(&manifest, &text)?;
+        std::fs::write(
+            source.join("component.wasm"),
+            r#"(component (import "rintawa:engine/scoped-composition@0.0.2"
+                (instance (export "missing-host-function" (func)))))"#,
+        )?;
+        let unlinked = pack("unlinked.rtw")?;
         let worlds = [
             home.create_world()?.id,
             home.create_world()?.id,
@@ -4248,6 +4253,7 @@ runtime = ["http-request", "background-task"]
         };
         assert!(apply(world_runtime_scope_id(worlds[0]).as_str(), &old, &next).is_err());
         assert!(apply("host", &old, &bad).is_err());
+        assert!(apply("host", &old, &unlinked).is_err());
         assert!(apply("host", &next, &old).is_err());
         let lock = home.lock_world_lifecycle(worlds[1])?;
         assert!(apply("host", &old, &next).is_err());

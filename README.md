@@ -83,6 +83,11 @@ configured composition:
 ./target/release/rintawa run
 ```
 
+Before enabling or replacing an active Host build, Rintawa checks whether
+its WASM components can import the functions provided by this Core. If the
+check fails, your previous selection and permissions stay in place. You can
+still disable or remove a build to recover.
+
 A World can require an exact Host build for an execution target. The CLI
 warns on standard error when you disable or replace that build. You can
 still recover with `enable` or `install` using the original RTW. The World
