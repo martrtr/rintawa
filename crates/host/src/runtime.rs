@@ -4214,7 +4214,11 @@ runtime = ["http-request", "background-task"]
         let next = pack("next.rtw")?;
         std::fs::write(&manifest, text.replace("backend", "renamed"))?;
         let bad = pack("bad.rtw")?;
-        std::fs::write(&manifest, &text)?;
+        std::fs::write(
+            &manifest,
+            text.replace("fixture.reusable", "fixture.second"),
+        )?;
+        let second = pack("second.rtw")?;
         std::fs::write(
             source.join("component.wasm"),
             r#"(component (import "rintawa:engine/scoped-composition@0.0.2"
@@ -4243,30 +4247,76 @@ runtime = ["http-request", "background-task"]
         }
         let mut host = HostRuntime::start(&home)?;
         let access = host.host_access.clone().unwrap();
-        let apply = |scope: &str, from: &ArtifactDigest, to: &ArtifactDigest| {
-            access.apply_selections(serde_json::from_value(json!({
-                "scopeId":scope,"updateRequirements":true,"selections":[{
-                    "subject":"fixture.reusable","previous":{"instanceId":installed.instance_id,"artifact":from,"enabled":true},
-                    "artifact":to,"grants":[]
-                }]
-            })).unwrap())
+        let apply = |scope: &str, selections: Vec<serde_json::Value>| {
+            access.apply_selections(
+                serde_json::from_value(json!({
+                    "scopeId": scope,
+                    "updateRequirements": true,
+                    "selections": selections,
+                }))
+                .unwrap(),
+            )
         };
-        assert!(apply(world_runtime_scope_id(worlds[0]).as_str(), &old, &next).is_err());
-        assert!(apply("host", &old, &bad).is_err());
-        assert!(apply("host", &old, &unlinked).is_err());
-        assert!(apply("host", &next, &old).is_err());
-        let lock = home.lock_world_lifecycle(worlds[1])?;
-        assert!(apply("host", &old, &next).is_err());
-        drop(lock);
-        assert_eq!(home.load_profile()?.activations[0].artifact, old);
+        let replacement = |from: &ArtifactDigest, to: &ArtifactDigest| {
+            json!({
+                "subject": "fixture.reusable",
+                "previous": {"instanceId": installed.instance_id, "artifact": from, "enabled": true},
+                "artifact": to,
+                "grants": [],
+            })
+        };
+        let pair = |artifact: &ArtifactDigest| {
+            let mut change = replacement(&old, &next);
+            change["grants"] = json!([{"componentId": "backend", "permission": "background-task"}]);
+            vec![
+                change,
+                json!({"subject": "fixture.second", "artifact": artifact, "grants": []}),
+            ]
+        };
+        let paths = [
+            home.profile_path.clone(),
+            home.world_composition_path(worlds[0])?,
+            home.world_composition_path(worlds[1])?,
+        ];
+        let read_profiles = || {
+            paths
+                .iter()
+                .map(std::fs::read)
+                .collect::<std::io::Result<Vec<_>>>()
+        };
+        let before = read_profiles()?;
         assert_eq!(
-            home.load_world_composition(worlds[0])?
-                .execution_requirements[0]
-                .artifact,
-            old
+            apply("host", pair(&unlinked)),
+            Err(HostAccessError::Rejected)
         );
-        assert_eq!(apply("host", &old, &next), Ok(()));
-        assert_eq!(home.load_profile()?.activations[0].artifact, next);
+        assert_eq!(read_profiles()?, before);
+
+        assert!(
+            apply(
+                world_runtime_scope_id(worlds[0]).as_str(),
+                vec![replacement(&old, &next)]
+            )
+            .is_err()
+        );
+        assert!(apply("host", vec![replacement(&old, &bad)]).is_err());
+        assert!(apply("host", vec![replacement(&next, &old)]).is_err());
+        let lock = home.lock_world_lifecycle(worlds[1])?;
+        assert!(apply("host", vec![replacement(&old, &next)]).is_err());
+        drop(lock);
+        assert_eq!(read_profiles()?, before);
+
+        assert_eq!(apply("host", pair(&second)), Ok(()));
+        let profile = home.load_profile()?;
+        assert_eq!(profile.activations[0].artifact, next);
+        assert_eq!(profile.activations[1].artifact, second);
+        assert_eq!(
+            profile.runtime_permissions,
+            vec![crate::RuntimePermissionGrant::new(
+                RuntimeScopeId::new(HOST_SCOPE),
+                ComponentRef::new(installed.instance_id, "backend"),
+                RuntimePermission::BackgroundTask,
+            )]
+        );
         for world in &worlds[..2] {
             let requirements = home.load_world_composition(*world)?.execution_requirements;
             assert_eq!(requirements[0].artifact, next);
