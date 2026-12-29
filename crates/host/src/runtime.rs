@@ -11,13 +11,13 @@ use std::{
 use rintawa_artifacts::{ArtifactDigest, AssetDigest, AssetMediaType, AssetRef};
 use rintawa_extension_engine::{
     ActivationPlanError, ArtifactStoreAccess, AssetStoreAccess, CompositionAccess,
-    CompositionActivation, EngineError, ExtensionEngine, HostAccessError, HostAccessResult,
-    ImportedArtifact, ImportedAsset, LivePolicyChange, LivePolicyControl, LivePolicyDelta,
-    PreferenceAccess, RtwExtensionLoadOutcome, RtwExtensionLoader, RuntimeArtifactPolicy,
-    RuntimeContextAccess, RuntimeHttpOriginGrant, RuntimePolicyAccess, RuntimePolicyComponent,
-    RuntimePolicyRequest, UnresolvedContractReason, UserResourceAccess, UserResourceRef,
-    WasmWorldSystemEndpoint, WorldDataAccess, WorldSessionAccess, WorldSessionAssetRef,
-    WorldSessionSummary,
+    CompositionActivation, CompositionExecutionRequirement, EngineError, ExtensionEngine,
+    HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset, LivePolicyChange,
+    LivePolicyControl, LivePolicyDelta, PreferenceAccess, RtwExtensionLoadOutcome,
+    RtwExtensionLoader, RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant,
+    RuntimePolicyAccess, RuntimePolicyComponent, RuntimePolicyRequest, UnresolvedContractReason,
+    UserResourceAccess, UserResourceRef, WasmWorldSystemEndpoint, WorldDataAccess,
+    WorldSessionAccess, WorldSessionAssetRef, WorldSessionSummary,
 };
 use rintawa_sdk::{
     contracts::{
@@ -2177,6 +2177,27 @@ impl CompositionAccess for LocalHostAccess {
         self.remove_activation_in_scope(HOST_SCOPE, subject, None)
     }
 
+    fn list_execution_requirements(
+        &self,
+        scope_id: &str,
+    ) -> HostAccessResult<Vec<CompositionExecutionRequirement>> {
+        let world = canonical_scope_world_id(&RuntimeScopeId::new(scope_id))
+            .ok_or(HostAccessError::Rejected)?;
+        let profile = self
+            .home()?
+            .load_world_composition(world)
+            .map_err(map_host_access_error)?;
+        Ok(profile
+            .execution_requirements
+            .into_iter()
+            .map(|requirement| CompositionExecutionRequirement {
+                artifact: requirement.artifact.to_string(),
+                component_id: requirement.component_id.to_string(),
+                target: requirement.target,
+            })
+            .collect())
+    }
+
     fn list_activations_in_scope(
         &self,
         scope_id: &str,
@@ -4109,6 +4130,61 @@ runtime = ["http-request", "background-task"]
             rintawa_artifacts::RtwLimits::default(),
         )?;
         Ok(package)
+    }
+
+    #[test]
+    fn world_requirements_are_saved_references_even_during_recovery() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = HostHome::open(root.path().join("home"))?;
+        let installed = home
+            .install_local_rtw(&permission_fixture(&root)?, Some(true))?
+            .activation;
+        let world = home.create_world()?.id;
+        let scope = world_runtime_scope_id(world);
+        let mut host = HostRuntime::start(&home)?;
+        let access = host.host_access.clone().unwrap();
+        let read = || access.list_execution_requirements(scope.as_str());
+        for invalid in ["host", "default-world", "world:bad", &world.to_string()] {
+            assert!(matches!(
+                access.list_execution_requirements(invalid),
+                Err(HostAccessError::Rejected)
+            ));
+        }
+        assert!(read().unwrap().is_empty());
+        let mut profile = home.load_world_composition(world)?;
+        profile
+            .execution_requirements
+            .push(crate::HostExecutionRequirement {
+                component_id: rintawa_sdk::types::ComponentId::new("backend"),
+                artifact: installed.digest.clone(),
+                target: "example.execution@1".into(),
+            });
+        home.save_world_composition(world, &profile)?;
+        let path = home.world_composition_path(world)?;
+        let before = std::fs::read(&path)?;
+        // A live World already owns this lease. Reading its saved requirements
+        // must not need to stop it or infer target availability from the engine.
+        let _lifecycle = home.lock_world_lifecycle(world)?;
+        let requirements = read().unwrap();
+        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements[0].artifact, installed.digest.to_string());
+        assert_eq!(requirements[0].component_id, "backend");
+        assert_eq!(requirements[0].target, "example.execution@1");
+        assert_eq!(access.set_enabled(&installed.subject, false), Ok(()));
+        assert_eq!(read().unwrap(), requirements);
+        assert!(
+            home.resolve_execution_requirements(&profile.execution_requirements)
+                .is_err()
+        );
+        assert_eq!(access.set_enabled(&installed.subject, true), Ok(()));
+        assert_eq!(
+            home.resolve_execution_requirements(&profile.execution_requirements)?
+                .len(),
+            1
+        );
+        assert_eq!(std::fs::read(path)?, before);
+        host.shutdown()?;
+        Ok(())
     }
 
     #[test]

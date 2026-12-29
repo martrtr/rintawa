@@ -886,6 +886,14 @@ interface scoped-composition {
     use composition.{activation, error};
 
     list-activations: func(scope-id: string) -> result<list<activation>, error>;
+    /// Exact persisted Host execution prerequisites for one saved World.
+    /// Requires composition-read. The scope must name a canonical World.
+    record execution-requirement {
+        artifact: string,
+        component-id: string,
+        target: string,
+    }
+    list-execution-requirements: func(scope-id: string) -> result<list<execution-requirement>, error>;
     select-artifact: func(
         scope-id: string,
         digest: string,

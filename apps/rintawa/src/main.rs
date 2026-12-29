@@ -429,8 +429,15 @@ fn init_tracing(managed: bool) {
 }
 
 fn install(home: &HostHome, path: PathBuf, disabled: bool) -> Result<()> {
+    let previous = home.load_profile().ok();
     let result = home.install_local_rtw(path, disabled.then_some(false))?;
     let activation = result.activation;
+    warn_worlds_requiring(
+        home,
+        previous,
+        &activation.subject,
+        activation.enabled.then_some(&activation.digest),
+    );
     println!("subject = {}", activation.subject);
     println!("content = {}", activation.content);
     println!("name = {}", activation.name);
@@ -470,9 +477,61 @@ fn list(home: &HostHome) -> Result<()> {
 }
 
 fn set_enabled(home: &HostHome, id: String, enabled: bool) -> Result<()> {
+    if !enabled {
+        warn_worlds_requiring(home, home.load_profile().ok(), &id, None);
+    }
     home.set_enabled(&id, enabled)?;
     println!("{id}: {}", if enabled { "enabled" } else { "disabled" });
     Ok(())
+}
+
+// Advisory only. An unreadable World must not block CLI recovery.
+fn warn_worlds_requiring(
+    home: &HostHome,
+    previous: Option<rintawa_host::CompositionProfile>,
+    subject: &str,
+    replacement: Option<&ArtifactDigest>,
+) {
+    let Some(old) = previous.and_then(|profile| {
+        profile.activations.into_iter().find(|row| {
+            row.slot.is_none()
+                && row.subject == subject
+                && row.enabled
+                && Some(&row.artifact) != replacement
+        })
+    }) else {
+        return;
+    };
+    let digest = old.artifact;
+    let worlds = match home.list_worlds() {
+        Ok(worlds) => worlds,
+        Err(error) => {
+            eprintln!("Warning: could not inspect saved Worlds for Host build {digest}: {error}");
+            return;
+        }
+    };
+    for world in worlds {
+        let profile = match home.load_world_composition(world.id) {
+            Ok(profile) => profile,
+            Err(error) => {
+                eprintln!(
+                    "Warning: could not inspect saved World {}: {error}",
+                    world.id
+                );
+                continue;
+            }
+        };
+        for requirement in profile
+            .execution_requirements
+            .iter()
+            .filter(|requirement| requirement.artifact == digest)
+        {
+            eprintln!(
+                "Warning: World {:?} ({}) requires Host build {} for {} (component {}). Restore that build or update the World requirement before starting it.",
+                world.title, world.id, digest, requirement.target, requirement.component_id
+            );
+        }
+    }
 }
 
 fn set_world_default(home: &HostHome, id: String, enabled: bool) -> Result<()> {

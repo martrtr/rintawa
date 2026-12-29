@@ -4,10 +4,10 @@ use super::*;
 use crate::{
     host_access::{
         ArtifactStoreAccess, AssetStoreAccess, CompositionAccess, CompositionActivation,
-        HostAccessError, HostAccessResult, ImportedArtifact, ImportedAsset, PreferenceAccess,
-        RuntimeArtifactPolicy, RuntimeContextAccess, RuntimeHttpOriginGrant, RuntimePolicyAccess,
-        RuntimePolicyComponent, UserResourceAccess, UserResourceRef, WorldSessionAccess,
-        WorldSessionSummary,
+        CompositionExecutionRequirement, HostAccessError, HostAccessResult, ImportedArtifact,
+        ImportedAsset, PreferenceAccess, RuntimeArtifactPolicy, RuntimeContextAccess,
+        RuntimeHttpOriginGrant, RuntimePolicyAccess, RuntimePolicyComponent, UserResourceAccess,
+        UserResourceRef, WorldSessionAccess, WorldSessionSummary,
     },
     secrets::InMemorySecretVault,
 };
@@ -247,6 +247,7 @@ type HttpOriginPolicyWrite = (String, String, String, String, bool);
 #[derive(Default)]
 struct RecordingScopedHostAccess {
     composition_reads: Mutex<Vec<String>>,
+    execution_requirement_reads: Mutex<Vec<String>>,
     composition_writes: Mutex<Vec<String>>,
     preferred_provider_writes: Mutex<Vec<PreferredProviderWrite>>,
     preferred_provider_clears: Mutex<Vec<PreferredProviderClear>>,
@@ -540,6 +541,21 @@ impl CompositionAccess for RecordingScopedHostAccess {
             scope_id: scope_id.to_string(),
             enabled: true,
             world_default: false,
+        }])
+    }
+
+    fn list_execution_requirements(
+        &self,
+        scope_id: &str,
+    ) -> HostAccessResult<Vec<CompositionExecutionRequirement>> {
+        self.execution_requirement_reads
+            .lock()
+            .expect("test requirement-read lock must stay healthy")
+            .push(scope_id.to_string());
+        Ok(vec![CompositionExecutionRequirement {
+            artifact: format!("sha256:{}", "a".repeat(64)),
+            component_id: String::from("runtime"),
+            target: String::from("example.runtime@1"),
         }])
     }
 
@@ -1457,6 +1473,10 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
         Err(CompositionError::PermissionDenied)
     ));
     assert!(matches!(
+        ScopedCompositionHost::list_execution_requirements(&mut state, scope.clone()),
+        Err(CompositionError::PermissionDenied)
+    ));
+    assert!(matches!(
         ScopedCompositionHost::select_artifact(
             &mut state,
             scope.clone(),
@@ -1494,6 +1514,35 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
     let activations = ScopedCompositionHost::list_activations(&mut state, scope.clone()).unwrap();
     assert_eq!(activations.len(), 1);
     assert_eq!(activations[0].scope_id, scope);
+    // Reject oversized arguments before dispatch and bound the complete reply.
+    let limit = state.max_host_message_bytes;
+    state.max_host_message_bytes = scope.len() - 1;
+    assert!(matches!(
+        ScopedCompositionHost::list_execution_requirements(&mut state, scope.clone()),
+        Err(CompositionError::Rejected)
+    ));
+    assert!(
+        access
+            .execution_requirement_reads
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    state.max_host_message_bytes = scope.len();
+    assert!(matches!(
+        ScopedCompositionHost::list_execution_requirements(&mut state, scope.clone()),
+        Err(CompositionError::Rejected)
+    ));
+    state.max_host_message_bytes = limit;
+    let requirements =
+        ScopedCompositionHost::list_execution_requirements(&mut state, scope.clone()).unwrap();
+    assert_eq!(requirements.len(), 1);
+    assert_eq!(
+        requirements[0].artifact,
+        format!("sha256:{}", "a".repeat(64))
+    );
+    assert_eq!(requirements[0].component_id, "runtime");
+    assert_eq!(requirements[0].target, "example.runtime@1");
 
     state
         .runtime_permissions
@@ -1553,6 +1602,14 @@ fn test_should_route_scoped_composition_and_runtime_policy_access() {
             .expect("test composition-read lock must stay healthy")
             .as_slice(),
         std::slice::from_ref(&scope)
+    );
+    assert_eq!(
+        access
+            .execution_requirement_reads
+            .lock()
+            .expect("test requirement-read lock must stay healthy")
+            .as_slice(),
+        [scope.clone(), scope.clone()]
     );
     assert_eq!(
         access

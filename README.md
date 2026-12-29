@@ -83,6 +83,11 @@ configured composition:
 ./target/release/rintawa run
 ```
 
+A World can require an exact Host build for an execution target. The CLI
+warns on standard error when you disable or replace that build. You can
+still recover with `enable` or `install` using the original RTW. The World
+keeps its saved requirements until you explicitly update them.
+
 You can approve an extension’s access just for this World or remember it in Home
 and all Worlds that use the same build. See [managing permissions](docs/engineering/public-api-guide.md#live-runtime-permission-administration)
 to review or revoke saved approvals.

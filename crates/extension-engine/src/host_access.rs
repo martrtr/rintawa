@@ -107,6 +107,17 @@ pub struct CompositionActivation {
     pub world_default: bool,
 }
 
+/// One exact persisted Host execution prerequisite in a World composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositionExecutionRequirement {
+    /// Exact immutable Host artifact digest.
+    pub artifact: String,
+    /// Component in the Host activation.
+    pub component_id: String,
+    /// Versioned execution target supplied by the component.
+    pub target: String,
+}
+
 /// Pending or failed Host baseline application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineChange {
@@ -814,6 +825,14 @@ pub trait CompositionAccess: Send + Sync {
         &self,
         _scope_id: &str,
     ) -> HostAccessResult<Vec<CompositionActivation>> {
+        Err(HostAccessError::Rejected)
+    }
+
+    /// Lists exact persisted Host execution prerequisites for one World.
+    fn list_execution_requirements(
+        &self,
+        _scope_id: &str,
+    ) -> HostAccessResult<Vec<CompositionExecutionRequirement>> {
         Err(HostAccessError::Rejected)
     }
 

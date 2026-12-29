@@ -192,7 +192,9 @@ use bindings::rintawa::engine::{
         Host as RuntimePolicyHost, HttpOriginGrant as WitRuntimeHttpOriginGrant,
     },
     runtime_tasks::{Error as RuntimeTaskError, Host as RuntimeTasksHost},
-    scoped_composition::Host as ScopedCompositionHost,
+    scoped_composition::{
+        ExecutionRequirement as WitExecutionRequirement, Host as ScopedCompositionHost,
+    },
     scoped_runtime_policy::Host as ScopedRuntimePolicyHost,
     secrets::{Error as SecretError, Host as SecretsHost},
     transport::{

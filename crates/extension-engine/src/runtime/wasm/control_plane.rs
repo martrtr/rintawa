@@ -16,9 +16,9 @@ use crate::{
         PublishedPreferenceWriteError, RuntimePermissionCheck, RuntimePolicyError,
         RuntimePolicyHost, ScopedCompositionHost, ScopedRuntimePolicyHost, UserResourceError,
         UserResourcesHost, WasmHostState, WitAssetRef, WitBaselineChange, WitCompositionActivation,
-        WitImportedArtifact, WitRuntimeArtifactPolicy, WitRuntimeHttpOriginGrant,
-        WitRuntimePolicyComponent, WitRuntimePolicyRequest, WitUserResourceRef, WitWorldSummary,
-        WorldSessionError, WorldSessionsHost,
+        WitExecutionRequirement, WitImportedArtifact, WitRuntimeArtifactPolicy,
+        WitRuntimeHttpOriginGrant, WitRuntimePolicyComponent, WitRuntimePolicyRequest,
+        WitUserResourceRef, WitWorldSummary, WorldSessionError, WorldSessionsHost,
     },
 };
 
@@ -2119,6 +2119,38 @@ impl ScopedCompositionHost for WasmHostState {
             .list_activations_in_scope(&scope_id)
             .map_err(map_composition_access_error)?;
         self.bound_composition_activations(activations)
+    }
+
+    fn list_execution_requirements(
+        &mut self,
+        scope_id: String,
+    ) -> Result<Vec<WitExecutionRequirement>, CompositionError> {
+        self.require_composition_read()?;
+        if scope_id.len() > self.max_host_message_bytes {
+            return Err(CompositionError::Rejected);
+        }
+        let requirements = self
+            .host_access
+            .composition
+            .list_execution_requirements(&scope_id)
+            .map_err(map_composition_access_error)?;
+        let message_bytes = requirements.iter().fold(0_usize, |total, requirement| {
+            total
+                .saturating_add(requirement.artifact.len())
+                .saturating_add(requirement.component_id.len())
+                .saturating_add(requirement.target.len())
+        });
+        if message_bytes > self.max_host_message_bytes {
+            return Err(CompositionError::Rejected);
+        }
+        Ok(requirements
+            .into_iter()
+            .map(|requirement| WitExecutionRequirement {
+                artifact: requirement.artifact,
+                component_id: requirement.component_id,
+                target: requirement.target,
+            })
+            .collect())
     }
 
     fn select_artifact(
