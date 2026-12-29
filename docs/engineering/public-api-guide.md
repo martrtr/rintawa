@@ -341,7 +341,7 @@ shell inspects the target with `live-component-policy` and sends the approved
 The selected Host shell with `runtime-policy-write` can also approve runtime
 access before first start. Call `begin-selection` with JSON `{scopeId, selections}`.
 Poll the returned ticket with `poll-selection` from the same shell activation.
-Only true confirms a save. Preflight runs after the callback returns. Only one
+Only true confirms completion. Preflight runs after the callback returns. Only one
 request can be pending. A new submission replaces the previous result. On
 timeout, inspect the selection before trying again. Select `host` or
 one stopped World. Each of the 1–64 entries contains `subject`, `slot` (null in
@@ -353,6 +353,15 @@ invalid grant rejects the entire group. Matching local permissions and enabled
 states are retained. New selections start enabled. The profile is saved once
 before live reconciliation. Check baseline status for pending restarts.
 This operation cannot create reusable grants, native bindings or secret paths.
+
+Before stopping Worlds or splitting an update across several saves, submit
+the full Host group with `checkOnly: true`. Include `updateRequirements: true`
+if the update will move World pins. This Host-only check validates the exact
+selections, grants and new active WASM imports. When moving pins, it also checks
+the required components in saved profiles, including running Worlds. A true
+poll result confirms only the check. It saves no profiles or permissions and
+reserves nothing. Stop on failure, including rejection by an older Core.
+Omit `checkOnly` to apply. Each save checks again and can fail independently.
 
 For a coordinated Host update, include `updateRequirements: true` in the
 `begin-selection` object. Explain the effect on Worlds during review. Stop

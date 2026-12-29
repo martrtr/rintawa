@@ -599,6 +599,8 @@ struct ReviewedSelections {
     selections: Vec<ReviewedSelection>,
     #[serde(default)]
     update_requirements: bool,
+    #[serde(default)]
+    check_only: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -609,6 +611,45 @@ struct ReviewedSelection {
     previous: Option<crate::WorldActivationExpectation>,
     artifact: ArtifactDigest,
     grants: Vec<crate::ReviewedGrant>,
+}
+
+// Compute the exact pin changes on an in-memory profile, including for a
+// running World during a Host check. Publication rechecks under lifecycle locks.
+fn retarget_requirements(
+    home: &HostHome,
+    edits: &[(crate::WorldActivationEdit, Vec<crate::ReviewedGrant>)],
+    requirements: &mut [crate::HostExecutionRequirement],
+) -> HostResult<()> {
+    for requirement in requirements {
+        let Some((edit, _)) = edits.iter().find(|(edit, _)| {
+            edit.expected
+                .as_ref()
+                .is_some_and(|old| old.enabled && old.artifact == requirement.artifact)
+        }) else {
+            continue;
+        };
+        let Some((digest, true)) = &edit.selection else {
+            return Err(HostError::InvalidTemplate(
+                "disabled Host prerequisite".into(),
+            ));
+        };
+        let old = home.extension_manifest(&requirement.artifact)?;
+        let new = home.extension_manifest(digest)?;
+        if !old.components.iter().any(|before| {
+            before.id == requirement.component_id
+                && new.components.iter().any(|after| {
+                    before.id == after.id
+                        && before.kind == after.kind
+                        && before.target == after.target
+                })
+        }) {
+            return Err(HostError::InvalidTemplate(
+                "incompatible Host prerequisite".into(),
+            ));
+        }
+        requirement.artifact = digest.clone();
+    }
+    Ok(())
 }
 
 // The caller holds World session admission. Keep publication and affected
@@ -628,35 +669,7 @@ fn replace_host_dependencies(
             continue;
         }
         let mut next = original.clone();
-        for requirement in &mut next.execution_requirements {
-            let Some((edit, _)) = edits.iter().find(|(edit, _)| {
-                edit.expected
-                    .as_ref()
-                    .is_some_and(|old| old.enabled && old.artifact == requirement.artifact)
-            }) else {
-                continue;
-            };
-            let Some((digest, true)) = &edit.selection else {
-                return Err(HostError::InvalidTemplate(
-                    "disabled Host prerequisite".into(),
-                ));
-            };
-            let old = home.extension_manifest(&requirement.artifact)?;
-            let new = home.extension_manifest(digest)?;
-            if !old.components.iter().any(|before| {
-                before.id == requirement.component_id
-                    && new.components.iter().any(|after| {
-                        before.id == after.id
-                            && before.kind == after.kind
-                            && before.target == after.target
-                    })
-            }) {
-                return Err(HostError::InvalidTemplate(
-                    "incompatible Host prerequisite".into(),
-                ));
-            }
-            requirement.artifact = digest.clone();
-        }
+        retarget_requirements(home, edits, &mut next.execution_requirements)?;
         if next.execution_requirements != original.execution_requirements {
             locks.push((lifecycle, lock));
             changes.push((world.id, original, next));
@@ -770,7 +783,7 @@ impl LocalHostAccess {
     fn apply_selections(&self, request: ReviewedSelections) -> HostAccessResult<()> {
         let scope = request.scope_id;
         let world = canonical_scope_world_id(&scope);
-        if request.update_requirements && world.is_some()
+        if (request.update_requirements || request.check_only) && world.is_some()
             || !(1..=64).contains(&request.selections.len())
             || (world.is_none() && scope.as_str() != HOST_SCOPE)
         {
@@ -794,6 +807,26 @@ impl LocalHostAccess {
             ));
         }
         let staged = edits.iter().map(|(edit, grants)| (edit, grants.as_slice()));
+        if request.check_only {
+            {
+                let _lock = home
+                    .lock_composition_scope(&scope)
+                    .map_err(map_host_access_error)?;
+                home.prepare_activation_group_locked(&scope, staged)
+                    .map_err(map_host_access_error)?;
+            }
+            // Never hold the Host profile while acquiring World profile locks.
+            if request.update_requirements {
+                for world in home.list_worlds().map_err(map_host_access_error)? {
+                    let mut profile = home
+                        .load_world_composition(world.id)
+                        .map_err(map_host_access_error)?;
+                    retarget_requirements(&home, &edits, &mut profile.execution_requirements)
+                        .map_err(map_host_access_error)?;
+                }
+            }
+            return Ok(());
+        }
         if let Some(id) = world {
             let factory = self.registration_preflight_factory()?;
             let state = self
@@ -4285,6 +4318,50 @@ runtime = ["http-request", "background-task"]
                 .collect::<std::io::Result<Vec<_>>>()
         };
         let before = read_profiles()?;
+        let owner = ComponentPrincipal {
+            instance_id: ExtensionInstanceId::new("test.shell"),
+            component_id: rintawa_sdk::types::ComponentId::new("shell"),
+            activation: 1,
+        };
+        let check = |scope: &str, selections: Vec<serde_json::Value>, update: bool| {
+            let raw = json!({
+                "scopeId":scope, "selections":selections, "checkOnly":true,
+                "updateRequirements":update,
+            })
+            .to_string();
+            let ticket = access.begin_selection(&owner, &raw)?;
+            assert_eq!(access.poll_selection(&owner, ticket), Ok(false));
+            access.pump_selection();
+            access.poll_selection(&owner, ticket)
+        };
+        // A check must work even when a World holds its lifecycle lease.
+        let running = home.lock_world_lifecycle(worlds[0])?;
+        assert_eq!(check("host", pair(&second), true), Ok(true));
+        assert_eq!(read_profiles()?, before);
+        assert_eq!(
+            check("host", pair(&unlinked), true),
+            Err(HostAccessError::Rejected)
+        );
+        let mut invalid_grant = pair(&second);
+        invalid_grant[0]["grants"][0]["permission"] = json!("websocket-connect");
+        assert!(check("host", invalid_grant, false).is_err());
+        assert!(check("host", vec![replacement(&next, &old)], false).is_err());
+        assert!(
+            check(
+                world_runtime_scope_id(worlds[0]).as_str(),
+                pair(&second),
+                false
+            )
+            .is_err()
+        );
+        // Renaming a pinned component matters only when moving the World pins.
+        assert_eq!(
+            check("host", vec![replacement(&old, &bad)], false),
+            Ok(true)
+        );
+        assert!(check("host", vec![replacement(&old, &bad)], true).is_err());
+        assert_eq!(read_profiles()?, before);
+        drop(running);
         assert_eq!(
             apply("host", pair(&unlinked)),
             Err(HostAccessError::Rejected)
@@ -4306,6 +4383,7 @@ runtime = ["http-request", "background-task"]
         assert_eq!(read_profiles()?, before);
 
         assert_eq!(apply("host", pair(&second)), Ok(()));
+        assert!(check("host", pair(&second), true).is_err());
         let profile = home.load_profile()?;
         assert_eq!(profile.activations[0].artifact, next);
         assert_eq!(profile.activations[1].artifact, second);

@@ -1154,7 +1154,19 @@ impl HostHome {
         preflight: impl FnOnce(&CompositionProfile) -> HostResult<()>,
     ) -> HostResult<Vec<ActivationRecord>> {
         let _profile_lock = self.lock_composition_scope(&scope)?;
-        let mut candidate = self.load_composition_for_scope_locked(&scope)?;
+        let candidate = self.prepare_activation_group_locked(&scope, edits)?;
+        // The callback may already persist dependent Worlds' exact requirements.
+        preflight(&candidate)?;
+        self.save_composition_for_scope(&scope, &candidate)?;
+        Ok(candidate.activations)
+    }
+
+    fn prepare_activation_group_locked<'a>(
+        &self,
+        scope: &RuntimeScopeId,
+        edits: impl IntoIterator<Item = (&'a WorldActivationEdit, &'a [ReviewedGrant])>,
+    ) -> HostResult<CompositionProfile> {
+        let mut candidate = self.load_composition_for_scope_locked(scope)?;
         let mut edited = std::collections::HashSet::new();
         let mut host_wasm = Vec::new();
         for (edit, grants) in edits {
@@ -1178,7 +1190,7 @@ impl HostHome {
                 .activations
                 .iter()
                 .find(|activation| {
-                    activation.scope_id == scope
+                    activation.scope_id == *scope
                         && match (&activation.slot, &edit.slot) {
                             (None, None) => activation.subject == edit.subject,
                             (Some(left), Some(right)) => left == right,
@@ -1297,13 +1309,10 @@ impl HostHome {
                 "empty activation group edit".into(),
             ));
         }
-        candidate.validate_scope(&scope)?;
+        candidate.validate_scope(scope)?;
         candidate.validate()?;
-        // The callback may already persist dependent Worlds' exact requirements.
         self.preflight_wasm_artifacts(host_wasm)?;
-        preflight(&candidate)?;
-        self.save_composition_for_scope(&scope, &candidate)?;
-        Ok(candidate.activations)
+        Ok(candidate)
     }
 
     fn select_stored_rtw_in_scope(
