@@ -975,6 +975,11 @@ impl WorldSessionsHost for WasmHostState {
         if request.len() > self.max_host_message_bytes.min(64 * 1024) {
             return Err(WorldSessionError::MessageTooLarge);
         }
+        if serde_json::from_str::<serde_json::Value>(&request)
+            .is_ok_and(|v| v.get("sharedBuilds").is_some())
+        {
+            self.require_world_session_permission(RuntimePermission::CompositionRead)?;
+        }
         let world = self
             .host_access
             .world_sessions

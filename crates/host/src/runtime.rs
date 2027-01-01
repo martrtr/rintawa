@@ -1576,7 +1576,13 @@ impl WorldSessionAccess for LocalHostAccess {
     fn template_review(&self, digest: &str) -> HostAccessResult<String> {
         let digest = ArtifactDigest::parse(digest).map_err(|_| HostAccessError::InvalidDigest)?;
         self.home()?
-            .template_review(&digest)
+            .template_review(&digest, false)
+            .map_err(map_host_access_error)
+    }
+    fn template_creation_review(&self, digest: &str) -> HostAccessResult<String> {
+        let digest = ArtifactDigest::parse(digest).map_err(|_| HostAccessError::InvalidDigest)?;
+        self.home()?
+            .template_review(&digest, true)
             .map_err(map_host_access_error)
     }
     fn create_from_template(

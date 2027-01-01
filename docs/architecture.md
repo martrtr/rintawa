@@ -83,6 +83,20 @@ capabilities. Named slots allow multiple copies of one package. Templates remap
 explicit instance references and retain portable data; local secret/network grants
 are configured separately.
 
+With `composition-read`, a Host template review also returns `sharedBuilds`
+for enabled components that need a baseline publisher. Each row contains the
+slot, display name and exact baseline artifact, or a null artifact if no
+match is available. A different build must be the only enabled selection for
+that package and match the entire manifest, including version and permissions,
+as well as the portability and contract declarations.
+
+To approve these builds for one new World, include the reviewed array in
+`create-from-template-with-permissions` and bind local grants to the selected
+digests. Core requires `composition-read` and explicit runtime approval,
+rechecks the selection before publication and rejects stale reviews.
+Omitting the array or a null artifact leaves the corresponding template
+builds unchanged. Shared settings still require an exact live publisher.
+
 The running Host applies baseline selections saved by the CLI or Package Manager.
 It unloads disabled or removed instances and starts the selected exact builds.
 A provider upgrade that also needs to restart active Host consumers asks for

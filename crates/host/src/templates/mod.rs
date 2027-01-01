@@ -4,6 +4,8 @@ mod format;
 mod instance_refs;
 mod publication;
 mod resources;
+mod shared;
+use shared::SharedBuild;
 
 use crate::{
     ActivationRecord, AuthoritativeProviderSelection, CompositionEntry, CompositionProfile,
@@ -89,6 +91,7 @@ struct CreationRequest {
     title: String,
     approve_runtime_permissions: bool,
     permissions: Vec<CreationPermissions>,
+    shared_builds: Option<Vec<SharedBuild>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -329,7 +332,11 @@ impl HostHome {
         let data = descriptor(&mut archive)?;
         serde_json::to_string(&data).map_err(|error| invalid(error.to_string()))
     }
-    pub(crate) fn template_review(&self, digest: &ArtifactDigest) -> HostResult<String> {
+    pub(crate) fn template_review(
+        &self,
+        digest: &ArtifactDigest,
+        include_general: bool,
+    ) -> HostResult<String> {
         let mut archive = self.store.open_artifact(digest)?;
         let data = descriptor(&mut archive)?;
         // A template's artwork belongs to the seed manifest. Do not instantiate
@@ -362,8 +369,13 @@ impl HostHome {
             components: Vec<Slot>,
             requested_grants: Vec<Grant>,
             host_requirements: Vec<HostRequirement>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            shared_builds: Option<Vec<SharedBuild>>,
         }
         serde_json::to_string(&Review {
+            shared_builds: include_general
+                .then(|| self.shared_builds(&data))
+                .transpose()?,
             cover,
             components: data.components,
             requested_grants: data.composition.requested_grants,
@@ -386,6 +398,7 @@ impl HostHome {
             title,
             approve_runtime_permissions,
             &[],
+            None,
         )
     }
 
@@ -432,6 +445,7 @@ impl HostHome {
             Some(&request.title),
             request.approve_runtime_permissions,
             &request.permissions,
+            request.shared_builds.as_deref(),
         )
     }
 
@@ -442,10 +456,11 @@ impl HostHome {
         title: Option<&str>,
         approve_runtime_permissions: bool,
         permissions: &[CreationPermissions],
+        shared_builds: Option<&[SharedBuild]>,
     ) -> HostResult<CreatedTemplateWorld> {
         let stage = Stage::new(self)?;
         let mut archive = self.store.open_artifact(digest)?;
-        let prepared = self.prepare(&mut archive, &stage)?;
+        let mut prepared = self.prepare(&mut archive, &stage)?;
         self.check_host_requirements(&prepared.data)?;
         if !approve_runtime_permissions && !prepared.data.composition.requested_grants.is_empty() {
             return Err(HostError::TemplateApprovalRequired(
@@ -453,6 +468,28 @@ impl HostHome {
                     .map_err(|error| invalid(error.to_string()))?,
             ));
         }
+        // Hold the saved General selection stable until publication. No mutation
+        // of the original archive, previous Worlds, or General is involved.
+        let _baseline = if let Some(reviewed) = shared_builds {
+            let lock = CompositionProfile::try_lock(&self.profile_path)?;
+            if !approve_runtime_permissions || self.shared_builds(&prepared.data)? != reviewed {
+                return Err(invalid("shared builds changed or not approved"));
+            }
+            for build in reviewed {
+                if let Some(artifact) = &build.artifact {
+                    let slot = prepared
+                        .data
+                        .components
+                        .iter_mut()
+                        .find(|s| s.slot == build.slot)
+                        .ok_or_else(|| invalid("missing shared build slot"))?;
+                    slot.artifact = artifact.clone();
+                }
+            }
+            Some(lock)
+        } else {
+            None
+        };
         let recipe = recipe(&prepared.data, &prepared.manifests)?;
         let targets = creation_permission_targets(permissions, &prepared.manifests, &recipe)?;
         let source_manifest = match &prepared.seed {

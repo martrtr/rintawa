@@ -367,3 +367,142 @@ fn template_creation_permissions_fail_before_publication_if_profile_cannot_save(
     );
     Ok(())
 }
+
+#[test]
+fn shared_builds_are_reviewed_against_general_before_world_publication() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = HostHome::open(root.path())?;
+    let manifest = br#"
+id = "fixture.shared"
+name = "Shared"
+version = "0.1.0"
+sdk = "^0.0"
+[[components]]
+id = "service"
+kind = "runtime"
+target = "rintawa.runtime.wasm-component@1"
+entry = "service.wasm"
+published-preference = "fixture.shared.catalog"
+[components.permissions]
+runtime = ["http-request", "published-preference-read"]
+[[components]]
+id = "personas"
+kind = "runtime"
+target = "rintawa.runtime.wasm-component@1"
+entry = "service.wasm"
+published-preference = "fixture.world.catalog"
+[components.permissions]
+runtime = ["world-session-read", "published-preference-read"]
+"#;
+    let build = |code: &[u8], contracts: &[u8]| -> anyhow::Result<ArtifactDigest> {
+        let bytes = package(
+            "rintawa.extension@1",
+            "manifest.toml",
+            &[
+                ("manifest.toml", manifest),
+                ("service.wasm", code),
+                ("contracts.json", contracts),
+            ],
+        )?;
+        Ok(home.store.import_bytes(&bytes)?.digest().clone())
+    };
+    let original = build(b"template", b"{}")?;
+    let general = build(b"general", b"{}")?;
+    let changed = build(b"other", br#"{"provides":["other@1"]}"#)?;
+    let descriptor = serde_json::to_vec(&json!({
+        "format":1,"name":"Shared settings",
+        "components":[
+            {"slot":"reader","artifact":original,"enabled":true,"packageId":"ignored.hint"},
+            {"slot":"off","artifact":original,"enabled":false,"defaultSlot":false},
+            {"slot":"peer","artifact":original,"enabled":true,"defaultSlot":false}
+        ],
+        "composition":{"requestedGrants":[
+            {"slot":"reader","componentId":"service","permission":"published-preference-read"},
+            {"slot":"reader","componentId":"service","permission":"http-request"},
+            {"slot":"off","componentId":"service","permission":"published-preference-read"},
+            {"slot":"peer","componentId":"personas","permission":"published-preference-read"}
+        ]}
+    }))?;
+    let template = package(CONTENT, "template.json", &[("template.json", &descriptor)])?;
+    let digest = home.store.import_bytes(&template)?.digest().clone();
+    let review = |general: bool| -> anyhow::Result<Value> {
+        Ok(serde_json::from_str(
+            &home.template_review(&digest, general)?,
+        )?)
+    };
+    let set_general = |builds: &[(&ArtifactDigest, bool)]| -> anyhow::Result<()> {
+        let mut profile = CompositionProfile::default();
+        for (i, (artifact, enabled)) in builds.iter().enumerate() {
+            profile.activations.push(ActivationRecord {
+                subject: "fixture.shared".into(),
+                slot: Some(format!("owner-{i}")),
+                content: ContentType::parse("rintawa.extension@1")?,
+                artifact: (*artifact).clone(),
+                instance_id: ExtensionInstanceId::new(format!("instance-{i}")),
+                scope_id: RuntimeScopeId::new("host"),
+                enabled: *enabled,
+            });
+        }
+        profile.save(&home.profile_path)?;
+        Ok(())
+    };
+    assert!(review(false)?.get("sharedBuilds").is_none());
+    for builds in [
+        vec![],
+        vec![(&general, false)],
+        vec![(&changed, true)],
+        vec![(&general, true), (&changed, true)],
+        vec![(&original, true), (&original, true)],
+    ] {
+        set_general(&builds)?;
+        assert_eq!(
+            review(true)?["sharedBuilds"],
+            json!([{"slot":"reader","name":"Shared","artifact":null}])
+        );
+    }
+    set_general(&[(&general, true)])?;
+    let plan = review(true)?["sharedBuilds"].clone();
+    assert_eq!(
+        plan,
+        json!([{"slot":"reader","name":"Shared","artifact":general}])
+    );
+    let mut request = json!({
+        "worldId":WorldId::new().to_string(), "digest":digest,"title":"Test",
+        "approveRuntimePermissions":true,"sharedBuilds":plan,
+        "permissions":[{"slot":"reader","componentId":"service","artifact":general,
+            "httpOrigins":["http://localhost:5000"],"secretRead":[]}]
+    });
+    let create = |v: &Value| home.create_world_from_template_with_permissions(&v.to_string());
+    request["approveRuntimePermissions"] = json!(false);
+    assert!(create(&request).is_err());
+    request["approveRuntimePermissions"] = json!(true);
+    request["sharedBuilds"] = json!([plan[0], plan[0]]);
+    assert!(create(&request).is_err());
+    request["sharedBuilds"] = plan;
+    request["permissions"][0]["artifact"] = json!(original);
+    assert!(create(&request).is_err());
+    request["permissions"][0]["artifact"] = json!(general);
+    set_general(&[(&original, true)])?;
+    assert!(create(&request).is_err());
+    assert!(home.list_worlds()?.is_empty());
+    set_general(&[(&general, true)])?;
+    let world = create(&request)?.world.id;
+    let profile = home.load_world_composition(world)?;
+    assert_eq!(profile.activations[0].artifact, general);
+    assert_eq!(profile.activations[1].artifact, original);
+    assert!(!profile.activations[1].enabled);
+    assert_eq!(
+        profile.http_loopback_origins[0].instance_id,
+        profile.activations[0].instance_id
+    );
+    assert_eq!(review(true)?["components"][0]["artifact"], json!(original));
+    let exact = home
+        .create_world_from_template(&digest, None, true)?
+        .world
+        .id;
+    assert_eq!(
+        home.load_world_composition(exact)?.activations[0].artifact,
+        original
+    );
+    Ok(())
+}

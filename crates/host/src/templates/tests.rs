@@ -33,7 +33,7 @@ fn review_exposes_only_the_seed_cover_before_creation() -> anyhow::Result<()> {
     std::fs::write(&path, fixture(root.path())?.bytes)?;
     let source = home.install_package(&path)?;
     let review = |id| -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::from_str(&home.template_review(&id)?)?)
+        Ok(serde_json::from_str(&home.template_review(&id, false)?)?)
     };
     assert!(review(source.digest.clone())?["cover"].is_null());
     let world = home

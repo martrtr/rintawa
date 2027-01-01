@@ -509,6 +509,10 @@ pub trait WorldSessionAccess: Send + Sync {
     fn template_review(&self, _digest: &str) -> HostAccessResult<String> {
         Err(HostAccessError::Unavailable)
     }
+    /// Includes eligible General builds only for callers with composition read access.
+    fn template_creation_review(&self, digest: &str) -> HostAccessResult<String> {
+        self.template_review(digest)
+    }
     /// Atomically creates an independent World from an installed exact template.
     fn create_from_template(
         &self,

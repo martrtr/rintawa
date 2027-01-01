@@ -107,7 +107,16 @@ impl WasmHostState {
             .filter(|t| t.context == context)
             .ok_or(WorldSessionError::NotFound)?
             .permission;
-        if let Err(error) = self.require_world_session_permission(permission) {
+        // Creation reviews disclose General selections in addition to template metadata.
+        let authorized = self
+            .require_world_session_permission(permission)
+            .and_then(|()| {
+                if permission == RuntimePermission::CompositionRead {
+                    self.require_world_session_permission(RuntimePermission::WorldSessionRead)?;
+                }
+                Ok(())
+            });
+        if let Err(error) = authorized {
             if matches!(error, WorldSessionError::PermissionDenied) {
                 self.package_transfers
                     .retain(|_, t| t.context != context || t.permission != permission);
@@ -275,8 +284,20 @@ impl WasmHostState {
             return Err(WorldSessionError::Rejected);
         }
         let access = self.host_access.world_sessions.clone();
-        self.transfer_download(context, RuntimePermission::WorldSessionRead, move |path| {
+        let creation = matches!(source, TemplateMetadata::Review(_))
+            && self
+                .require_world_session_permission(RuntimePermission::CompositionRead)
+                .is_ok();
+        let permission = if creation {
+            RuntimePermission::CompositionRead
+        } else {
+            RuntimePermission::WorldSessionRead
+        };
+        self.transfer_download(context, permission, move |path| {
             let snapshot = match source {
+                TemplateMetadata::Review(digest) if creation => {
+                    access.template_creation_review(&digest)
+                }
                 TemplateMetadata::Catalog => access.list_templates(),
                 TemplateMetadata::Review(digest) => access.template_review(&digest),
                 TemplateMetadata::Descriptor(digest) => access.template_info(&digest),
@@ -411,6 +432,12 @@ mod tests {
         installed: AtomicUsize,
     }
     impl WorldSessionAccess for Files {
+        fn template_review(&self, _: &str) -> HostAccessResult<String> {
+            Ok("template".into())
+        }
+        fn template_creation_review(&self, _: &str) -> HostAccessResult<String> {
+            Ok("general".into())
+        }
         fn list_templates(&self) -> HostAccessResult<String> {
             Ok("a".repeat(CHUNK * 3 + 1))
         }
@@ -515,6 +542,36 @@ mod tests {
             WorldSessionsHost::read_package_transfer(s, id, 0, 1),
             Err(WorldSessionError::PermissionDenied)
         ));
+        for (general, expected) in [(false, "template"), (true, "general")] {
+            s.runtime_permissions
+                .grant(owner.clone(), RuntimePermission::WorldSessionRead)
+                .unwrap();
+            if general {
+                s.runtime_permissions
+                    .grant(owner.clone(), RuntimePermission::CompositionRead)
+                    .unwrap();
+            }
+            let source = TemplateMetadata::Review(format!("sha256:{}", "a".repeat(64)));
+            let id = WorldSessionsHost::begin_template_metadata(s, source).unwrap();
+            assert!(matches!(terminal(s, id), TransferStatus::Download(_)));
+            assert_eq!(
+                WorldSessionsHost::read_package_transfer(s, id, 0, 32).unwrap(),
+                expected.as_bytes()
+            );
+            s.runtime_permissions
+                .revoke_component(&owner, &s.transport.contexts);
+            if general {
+                s.runtime_permissions
+                    .grant(owner.clone(), RuntimePermission::CompositionRead)
+                    .unwrap();
+            }
+            assert!(matches!(
+                WorldSessionsHost::read_package_transfer(s, id, 0, 1),
+                Err(WorldSessionError::PermissionDenied)
+            ));
+            s.runtime_permissions
+                .revoke_component(&owner, &s.transport.contexts);
+        }
         assert!(s.package_transfers.is_empty());
     }
     fn grant(s: &mut WasmHostState) {
