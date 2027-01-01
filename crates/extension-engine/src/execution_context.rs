@@ -653,18 +653,34 @@ impl ExecutionContexts {
             .scopes
             .get(&executing.scope)
             .ok_or(TransportError::Unavailable)?;
-        let definition = scope
-            .definitions
-            .get(contract)
-            .ok_or(TransportError::InvalidName)?;
-        let owners = resolve_contract_providers(
+        let preferred = scope.preferred.get(contract);
+        let Some(definition) = scope.definitions.get(contract) else {
+            // Optional contracts are often defined by the provider itself.
+            if preferred.is_none()
+                && !scope
+                    .providers
+                    .iter()
+                    .any(|p| p.provider.contract == *contract)
+            {
+                return Ok(Vec::new());
+            }
+            return Err(TransportError::InvalidName);
+        };
+        let owners = match resolve_contract_providers(
             contract,
             definition.resolution,
             &scope.providers,
-            scope.preferred.get(contract),
+            preferred,
             secrets,
-        )
-        .map_err(|_| TransportError::InvalidName)?;
+        ) {
+            Ok(owners) => owners,
+            Err(crate::composition::UnresolvedContractReason::NoProvider)
+                if preferred.is_none() =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(_) => return Err(TransportError::InvalidName),
+        };
         if owners.len() > 64 {
             return Err(TransportError::LimitExceeded);
         }
@@ -693,6 +709,42 @@ impl ExecutionContexts {
 mod tests {
     use super::*;
     use rintawa_sdk::contracts::{ContractProvider, ContractResolutionPolicy, ContractVersion};
+
+    #[test]
+    fn optional_selection_distinguishes_absence_from_broken_preference()
+    -> Result<(), TransportError> {
+        let contexts = ExecutionContexts::default();
+        let scope = RuntimeScopeId::new("world");
+        let caller = ComponentRef::new("observer", "backend");
+        let key = ContractKey::new("fixture.optional", ContractVersion::new(1));
+        contexts.begin(caller.clone(), scope.clone())?;
+        contexts.activate_instance(&caller.instance_id);
+        let current = contexts.context(&caller, false)?;
+        let secrets = SecretManager::default();
+        let mut selection = ScopeSelection::default();
+        contexts.replace_selection(HashMap::from([(scope.clone(), ScopeSelection::default())]));
+        assert!(contexts.selected(&current, &key, &secrets)?.is_empty());
+        selection.definitions.insert(
+            key.clone(),
+            ContractDefinition::new(key.clone(), ContractResolutionPolicy::Single),
+        );
+        contexts.replace_selection(HashMap::from([(scope.clone(), selection)]));
+        assert!(contexts.selected(&current, &key, &secrets)?.is_empty());
+        let mut selection = ScopeSelection::default();
+        selection.definitions.insert(
+            key.clone(),
+            ContractDefinition::new(key.clone(), ContractResolutionPolicy::Single),
+        );
+        selection
+            .preferred
+            .insert(key.clone(), ComponentRef::new("missing", "backend"));
+        contexts.replace_selection(HashMap::from([(scope, selection)]));
+        assert!(matches!(
+            contexts.selected(&current, &key, &secrets),
+            Err(TransportError::InvalidName)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn launcher_requires_the_live_host_shell_or_its_bound_target() -> Result<(), TransportError> {

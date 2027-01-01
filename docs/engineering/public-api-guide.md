@@ -260,7 +260,10 @@ an activation discriminator. Configuration stores stable references; admitted op
 Their tokens remain bound to that activation. Schema identity, package digest, selected role and permission are
 separate checks.
 
-`selected-providers` answers a default-role question. `resolve-provider` checks an
+`selected-providers` answers a default-role question. A missing optional
+contract or a role with no providers returns an empty list. A configured but
+unavailable preference or a failed eligibility check remains an error.
+`resolve-provider` checks an
 explicit eligible live provider. Neither authorizes its domain operations.
 Sourced discovery identifies the responder. Directed authoritative/peer calls choose
 the recipient before application data is delivered; checking a reply after broadcast
